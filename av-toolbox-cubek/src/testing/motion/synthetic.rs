@@ -472,6 +472,7 @@ fn render_frame(spec: &ClipSpec, clip_index: usize, render: (usize, f64), noisy:
 ///
 /// A noisy clip's noise is added only when `noisy` is true. It is drawn for `render`, so renders with
 /// different numbers have independent noise.
+#[expect(dead_code, reason = "used by qtgmc testing module once ungated")]
 pub(crate) fn render_at(name: &str, time: f64, render: usize, noisy: bool) -> [Vec<i32>; 3] {
     let (clip_index, spec) = CLIPS
         .iter()

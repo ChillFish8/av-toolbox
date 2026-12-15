@@ -26,9 +26,7 @@ mod deblock;
 
 // Slice 1H: motion + degrain
 
-#[cfg(any())]
 mod degrain;
-#[cfg(any())]
 mod motion;
 
 // Slice 1D: resize + retinex + warp

@@ -18,9 +18,8 @@ use av_toolbox_cubek::testing::{
     reference_sad_mask,
     reference_search,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32, upload_u32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32, upload_u32};
 
 /// A SAD on 8-bit, 8x8 blocks well past saturation at `ml = 10`.
 const SATURATED: f32 = 1.0;
@@ -60,58 +59,42 @@ impl Case {
     }
 }
 
-/// Works out every case's mask on the device.
-struct MaskRun {
-    cases: Vec<Case>,
-}
-
-impl BuildTask for MaskRun {
-    type Output = Vec<Vec<f32>>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
-
-        let mut outputs = Vec::with_capacity(self.cases.len());
-        for case in &self.cases {
-            let (vector_width, vector_height) = case.grid.vector_dims();
-            let (sad_width, sad_height) = case.grid.sad_dims();
-            let vectors = empty(client, case.grid.blocks() * 2 * size_of::<i32>());
-            let sads = upload_f32(client, &case.sads);
-            let flags = upload_u32(client, &[u32::from(case.flagged)]);
-            let samples = (case.width * case.height) as usize;
-            let output = empty(client, samples * size_of::<f32>());
-
-            let field = MotionField {
-                planes: FieldPlanes {
-                    vectors: plane(&vectors, vector_width, vector_height),
-                    sads: plane(&sads, sad_width, sad_height),
-                    confidence: None,
-                },
-                grid: case.grid,
-                pel: 1,
-            };
-            let flag = SceneFlag {
-                flags: plane(&flags, 1, 1),
-                index: 0,
-            };
-            let output_plane = plane(&output, case.width, case.height);
-            let tables = SadMaskTables::new(client, &case.grid, case.ml, (case.width, case.height));
-            sad_mask(client, &sizing, &field, flag, &tables, output_plane);
-
-            outputs.push(read_f32(client, &output));
-        }
-
-        outputs
-    }
-}
-
 fn run_cases(cases: &[Case]) -> Vec<Vec<f32>> {
-    let run = MaskRun {
-        cases: cases.to_vec(),
-    };
+    let backend = backend();
+    let client = backend.client();
 
-    backend().build(run)
+    let mut outputs = Vec::with_capacity(cases.len());
+    for case in cases {
+        let (vector_width, vector_height) = case.grid.vector_dims();
+        let (sad_width, sad_height) = case.grid.sad_dims();
+        let vectors = empty(client, case.grid.blocks() * 2 * size_of::<i32>());
+        let sads = upload_f32(client, &case.sads);
+        let flags = upload_u32(client, &[u32::from(case.flagged)]);
+        let samples = (case.width * case.height) as usize;
+        let output = empty(client, samples * size_of::<f32>());
+
+        let field = MotionField {
+            planes: FieldPlanes {
+                vectors: plane(&vectors, vector_width, vector_height),
+                sads: plane(&sads, sad_width, sad_height),
+                confidence: None,
+            },
+            grid: case.grid,
+            pel: 1,
+        };
+        let flag = SceneFlag {
+            flags: plane(&flags, 1, 1),
+            index: 0,
+        };
+        let output_plane = plane(&output, case.width, case.height);
+        let tables = SadMaskTables::new(client, &case.grid, case.ml, (case.width, case.height))
+            .expect("sad mask tables should upload");
+        sad_mask(client, &field, flag, &tables, output_plane).expect("sad_mask should succeed");
+
+        outputs.push(read_f32(client, &output));
+    }
+
+    outputs
 }
 
 /// Panics where the device mask of any case differs from the reference.

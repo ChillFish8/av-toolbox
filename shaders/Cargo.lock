@@ -121,6 +121,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-toolbox-shaders-degrain"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
+name = "av-toolbox-shaders-motion"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
 name = "av-toolbox-shaders-neighbourhood"
 version = "0.1.0"
 dependencies = [

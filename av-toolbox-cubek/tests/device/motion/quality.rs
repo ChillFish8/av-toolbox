@@ -15,7 +15,6 @@ use av_toolbox_cubek::testing::{
 
 use super::compensate::{Case, CompensateRun};
 use crate::degrain::{DegrainRun, Frames};
-use crate::support::backend;
 
 /// The frame the vector and compensation measurements centre on, against its next frame.
 const CENTRE: usize = 3;
@@ -34,8 +33,7 @@ fn clip_named(name: &str) -> MotionClip {
 fn centre_field(clip: &MotionClip, motion: MotionSettings) -> (Vec<i32>, BlockGrid) {
     let frames = Frames::new(clip, CENTRE, &[CENTRE + 1]);
     let grid = BlockGrid::new(&motion, frames.width, frames.height);
-    let run = DegrainRun::new(frames, motion, DegrainSettings::default());
-    let mut outputs = backend().build(run);
+    let mut outputs = DegrainRun::new(frames, motion, DegrainSettings::default()).run();
     let field = outputs.fields.remove(0);
 
     (field.vectors, grid)
@@ -64,7 +62,7 @@ fn compensated_psnr(clip: &MotionClip, pel: u32, overlap: u32) -> f64 {
     let neighbour = normalised(&clip.frames[CENTRE + 1][0], clip.bits);
     let size = (clip.width as u32, clip.height as u32);
     let case = Case::new(neighbour, size, vectors, grid).pel(pel);
-    let mut outputs = backend().build(CompensateRun { cases: vec![case] });
+    let mut outputs = CompensateRun { cases: vec![case] }.run();
     let compensated = outputs.remove(0);
     let truth = normalised(&clip.clean[CENTRE][0], clip.bits);
 
@@ -97,8 +95,7 @@ impl Degrained {
                 .chain(centre + 1..=centre + radius)
                 .collect();
             let frames = Frames::new(clip, centre, &around);
-            let run = DegrainRun::new(frames, motion, settings);
-            let outputs = backend().build(run);
+            let outputs = DegrainRun::new(frames, motion, settings).run();
 
             let noisy = normalised(&clip.frames[centre][0], clip.bits);
             let clean = normalised(&clip.clean[centre][0], clip.bits);

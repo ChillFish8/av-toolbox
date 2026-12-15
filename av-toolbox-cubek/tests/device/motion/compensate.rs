@@ -18,13 +18,9 @@ use av_toolbox_cubek::testing::{
     reference_compensate,
     reference_nlm_mc_warp,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
 
 use super::CHROMA;
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32, upload_u32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32, upload_u32};
 
 /// How far the device may sit from the CPU on a window weight.
 const WEIGHT_TOLERANCE: f32 = 1e-6;
@@ -96,19 +92,19 @@ pub(crate) struct CompensateRun {
     pub(crate) cases: Vec<Case>,
 }
 
-impl BuildTask for CompensateRun {
-    type Output = Vec<Vec<f32>>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
+impl CompensateRun {
+    pub(crate) fn run(self) -> Vec<Vec<f32>> {
+        let backend = backend();
+        let client = backend.client();
 
         let mut outputs = Vec::new();
         for case in &self.cases {
             let centre = upload_f32(client, &case.centre);
             let neighbour = upload_f32(client, &case.neighbour);
             let flags = upload_u32(client, &[u32::from(case.flagged)]);
-            let vectors = client.create_from_slice(i32::as_bytes(&case.vectors));
+            let vectors = client
+                .upload(&case.vectors)
+                .expect("the device should upload i32 vectors");
             let samples = (case.width * case.height) as usize;
             let output = empty(client, samples * size_of::<f32>());
 
@@ -134,7 +130,7 @@ impl BuildTask for CompensateRun {
                 flags: plane(&flags, 1, 1),
                 index: 0,
             };
-            compensate(client, &sizing, planes, &field, flag, case.scale);
+            compensate(client, planes, &field, flag, case.scale).expect("compensate should succeed");
 
             outputs.push(read_f32(client, &output));
         }
@@ -209,7 +205,7 @@ fn every_clip_matches_the_reference_at_every_setting() {
 
     let expected: Vec<Vec<f32>> = cases.iter().map(Case::reference).collect();
     let widths: Vec<u32> = cases.iter().map(|case| case.width).collect();
-    let found = backend().build(CompensateRun { cases });
+    let found = CompensateRun { cases }.run();
 
     let mut largest = 0.0f32;
     for (index, (output, wanted)) in found.iter().zip(&expected).enumerate() {
@@ -258,7 +254,7 @@ fn zero_overlap_is_the_plain_warp() {
         ));
     }
 
-    let found = backend().build(CompensateRun { cases });
+    let found = CompensateRun { cases }.run();
 
     assert_eq!(found, expected, "the compensation differs from the plain warp");
 }
@@ -275,7 +271,7 @@ fn an_edge_block_clamps_its_reads() {
     vectors[last] = 10;
     vectors[last + 1] = 10;
     let case = Case::new(neighbour.clone(), (width, height), vectors, grid);
-    let found = backend().build(CompensateRun { cases: vec![case] }).remove(0);
+    let found = CompensateRun { cases: vec![case] }.run().remove(0);
 
     let corner = neighbour[(width * height - 1) as usize];
     for y in 16..height {
@@ -298,7 +294,7 @@ fn a_vector_past_the_frame_compensates_from_its_edge() {
         .into_iter()
         .map(|pel| Case::new(neighbour.clone(), size, vectors.clone(), grid).pel(pel))
         .collect();
-    let found = backend().build(CompensateRun { cases });
+    let found = CompensateRun { cases }.run();
 
     for (pel, output) in [1, 2].into_iter().zip(&found) {
         let label = format!("pel {pel}");
@@ -346,7 +342,7 @@ fn device_ramp(blksize: u32, overlap: u32, transposed: bool) -> (Vec<f32>, u32) 
     }
 
     let case = Case::new(neighbour, (width, height), vectors, grid);
-    let output = backend().build(CompensateRun { cases: vec![case] }).remove(0);
+    let output = CompensateRun { cases: vec![case] }.run().remove(0);
 
     (output, step)
 }
@@ -404,7 +400,7 @@ fn a_flagged_neighbour_compensates_to_the_centre() {
     }
 
     let expected: Vec<Vec<f32>> = cases.iter().map(|case| case.centre.clone()).collect();
-    let found = backend().build(CompensateRun { cases });
+    let found = CompensateRun { cases }.run();
 
     assert_eq!(found, expected, "a flagged field should compensate to the centre");
 }

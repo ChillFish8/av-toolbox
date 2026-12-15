@@ -1,6 +1,5 @@
 mod chain;
 mod fields;
-mod fixtures;
 mod reference;
 #[cfg(test)]
 mod tests;
@@ -19,7 +18,6 @@ pub use self::chain::{
     reference_qtgmc_run,
 };
 pub use self::fields::{FieldClip, ProgressiveClip, badly_clips, field_clips};
-pub use self::fixtures::{FixturePlane, QtgmcFixture, qtgmc_fixture, write_qtgmc_inputs};
 pub use self::reference::{
     reference_back_blend,
     reference_blur_and_spread,
@@ -36,3 +34,4 @@ pub use self::reference::{
     reference_tr0,
     reference_vertical_blur,
 };
+pub use super::qtgmc_fixtures::{FixturePlane, QtgmcFixture, qtgmc_fixture, write_qtgmc_inputs};

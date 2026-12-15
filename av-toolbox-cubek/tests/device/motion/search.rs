@@ -26,10 +26,9 @@ use av_toolbox_cubek::testing::{
     reference_refine_seed,
     reference_search,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{DevicePyramid, assert_same_field, read_field};
-use crate::support::{Sizing, backend};
+use crate::support::backend;
 
 /// A chained field and the seed it was refined from.
 struct Chained {
@@ -77,14 +76,10 @@ impl MotionRun {
             scores: setting.scores,
         }
     }
-}
 
-impl BuildTask for MotionRun {
-    type Output = Outputs;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
+    fn run(self) -> Outputs {
+        let backend = backend();
+        let client = backend.client();
         let grid = BlockGrid::new(&self.settings, self.width, self.height);
         let levels = self.settings.pyramid_levels;
         let frames = self.frames.len();
@@ -95,7 +90,7 @@ impl BuildTask for MotionRun {
             .map(|luma| DevicePyramid::upload(client, luma, self.width, self.height, levels))
             .collect();
         for device_pyramid in &device_pyramids {
-            build_pyramid(client, &sizing, &device_pyramid.pyramid());
+            build_pyramid(client, &device_pyramid.pyramid()).expect("build_pyramid should succeed");
         }
 
         let pyramids = device_pyramids
@@ -104,20 +99,20 @@ impl BuildTask for MotionRun {
             .collect();
 
         let direct_with = |centre: usize, neighbour: usize, scored: bool, settings: &MotionSettings| {
-            let field = FieldBuffers::new(client, &grid);
+            let field = FieldBuffers::new(client, &grid).expect("field buffers should allocate");
             let centre_pyramid = device_pyramids[centre].pyramid();
             let neighbour_pyramid = device_pyramids[neighbour].pyramid();
             let device_field = field.field(settings.pel, scored);
             let scores = scored.then_some(self.scores);
             search(
                 client,
-                &sizing,
                 &centre_pyramid,
                 &neighbour_pyramid,
                 &device_field,
                 settings,
                 scores,
-            );
+            )
+            .expect("search should succeed");
             field
         };
         let direct = |centre: usize, neighbour: usize, scored: bool| {
@@ -133,15 +128,15 @@ impl BuildTask for MotionRun {
             let middle = (centre + neighbour) / 2;
             let first = direct_with(centre, middle, false, &whole_pixels);
             let second = direct_with(middle, neighbour, false, &whole_pixels);
-            let field = FieldBuffers::new(client, &grid);
+            let field = FieldBuffers::new(client, &grid).expect("field buffers should allocate");
             let seed_field = field.field(1, scored);
             chain(
                 client,
-                &sizing,
                 &first.field(1, false),
                 &second.field(1, false),
                 &seed_field,
-            );
+            )
+            .expect("chain should succeed");
             let seed = read_field(client, &field, false).vectors;
 
             let centre_pyramid = device_pyramids[centre].pyramid();
@@ -149,15 +144,16 @@ impl BuildTask for MotionRun {
             let scores = scored.then_some(self.scores);
             refine_seed(
                 client,
-                &sizing,
                 &centre_pyramid,
                 &neighbour_pyramid,
                 &seed_field,
                 self.refine_radius,
                 scores,
-            );
+            )
+            .expect("refine_seed should succeed");
             if self.settings.pel == 2 {
-                refine_half_pel(client, &sizing, &centre_pyramid, &neighbour_pyramid, &seed_field);
+                refine_half_pel(client, &centre_pyramid, &neighbour_pyramid, &seed_field)
+                    .expect("refine_half_pel should succeed");
             }
 
             let refined = read_field(client, &field, scored);
@@ -206,10 +202,7 @@ fn every_run() -> Vec<(MotionClip, Vec<(&'static SettingFixture, Outputs)>)> {
             let runs = fixture
                 .settings
                 .iter()
-                .map(|setting| {
-                    let task = MotionRun::of_clip(&clip, setting);
-                    (setting, backend().build(task))
-                })
+                .map(|setting| (setting, MotionRun::of_clip(&clip, setting).run()))
                 .collect();
             (clip, runs)
         })
@@ -423,8 +416,7 @@ fn cropped(clip: &MotionClip, width: usize, height: usize) -> MotionClip {
 
 /// Runs `settings` over `clip` on the device and checks every output against the CPU.
 fn assert_device_matches(clip: &MotionClip, setting: &SettingFixture) {
-    let task = MotionRun::of_clip(clip, setting);
-    let outputs = backend().build(task);
+    let outputs = MotionRun::of_clip(clip, setting).run();
     let pyramids = reference_clip_pyramids(clip, setting.settings.pyramid_levels);
     let settings = &setting.settings;
     let across = BlockGrid::new(settings, clip.width as u32, clip.height as u32).across;
@@ -542,7 +534,7 @@ fn pel_two_finds_the_half_pixel_pan() {
     let clip = pan_8();
     let setting = half_pel(&MOTION_FIXTURES[0].settings[0]);
     let grid = BlockGrid::new(&setting.settings, clip.width as u32, clip.height as u32);
-    let outputs = backend().build(MotionRun::of_clip(&clip, &setting));
+    let outputs = MotionRun::of_clip(&clip, &setting).run();
 
     let share = interior_share(&outputs.direct_1, &grid, (3, 1));
 
@@ -578,7 +570,7 @@ fn a_whole_pixel_motion_keeps_its_vector() {
         refine_radius: setting.refine_radius,
         scores: setting.scores,
     };
-    let outputs = backend().build(task);
+    let outputs = task.run();
 
     let share = interior_share(&outputs.direct_1, &grid, (4, 0));
 

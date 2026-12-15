@@ -23,12 +23,10 @@ mod qed;
 
 // Slice 1H: motion + degrain
 
-#[cfg(any())]
 mod degrain;
-#[cfg(any())]
 mod motion;
-#[cfg(any())]
 mod normalise;
+mod qtgmc_fixtures;
 
 // Slice 1D: resize + retinex + warp
 
@@ -130,7 +128,6 @@ pub use self::cnn::{SyntheticLayer, reference_layer, reference_relu, synthetic_l
 // Re-exports for Slice 1E: deband + deblock
 pub use self::deband::{reference_deband, reference_deband_codes};
 // Re-exports for Slice 1H: motion + degrain
-#[cfg(any())]
 pub use self::degrain::{ReferenceNeighbour, reference_degrain, reference_scene_changed};
 // Re-exports for Slice 1F: dehalo
 #[cfg(any())]
@@ -252,7 +249,6 @@ pub use self::matrix::{
     encode_samples,
     reference_matrix,
 };
-#[cfg(any())]
 pub use self::motion::{
     Interlace,
     MOTION_FIXTURES,
@@ -278,6 +274,7 @@ pub use self::motion::{
     reference_pyramid,
     reference_refine_half_pel,
     reference_refine_seed,
+    reference_sad_mask,
     reference_search,
     vector_accuracy,
     write_luma_y4m,
@@ -296,7 +293,6 @@ pub use self::neighbourhood::{
     reference_spread,
     reference_spread_with_edge,
 };
-#[cfg(any())]
 pub use self::normalise::reference_normalise;
 pub use self::padding::{reference_crop, reference_pad};
 pub use self::pp7::{
@@ -372,6 +368,7 @@ pub use self::qtgmc::{
     reference_vertical_blur,
     write_qtgmc_inputs,
 };
+pub use self::qtgmc_fixtures::{FixturePlane, QtgmcFixture, qtgmc_fixture, write_qtgmc_inputs};
 // Re-exports for Slice 1D: resize + retinex + warp
 #[cfg(any())]
 pub use self::resize::{

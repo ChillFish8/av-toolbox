@@ -33,9 +33,17 @@ pub(crate) mod deband;
 pub(crate) mod deblock;
 
 // Slice 1H: motion + degrain
-//
-// pub(crate) mod degrain;
-// pub(crate) mod motion;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod degrain;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod motion;
 
 // Slice 1D: resize + retinex + warp
 //
@@ -95,10 +103,8 @@ mod tests {
             super::deband::ALL,
             super::deblock::ALL,
             // Slice 1H: motion + degrain
-            //
-            // super::degrain::ALL,
-            // super::motion::ALL,
-
+            super::degrain::ALL,
+            super::motion::ALL,
             // Slice 1D: resize + retinex + warp
             //
             // super::resize::ALL,

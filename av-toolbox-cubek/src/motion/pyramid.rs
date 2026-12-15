@@ -1,8 +1,19 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::motion as motion_shaders;
+use crate::{DevicePlane, assert_plane};
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DownscalePush {
+    source_width: u32,
+    source_height: u32,
+    width: u32,
+    samples: u32,
+    row_stride: u32,
+}
 
 /// The size of pyramid `level` for a frame `width` by `height`, each level half the one before and
 /// never under 1.
@@ -34,41 +45,11 @@ impl Pyramid<'_> {
     }
 }
 
-#[cube(launch_unchecked)]
-fn downscale_kernel(
-    source: &[f32],
-    output: &mut [f32],
-    #[comptime] source_width: u32,
-    #[comptime] source_height: u32,
-    #[comptime] width: u32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let x = position % width;
-    let y = position / width;
-
-    let sx = x * 2;
-    let sy = y * 2;
-    let sx1 = if sx + 1 < source_width { sx + 1 } else { sx };
-    let sy1 = if sy + 1 < source_height { sy + 1 } else { sy };
-
-    let s00 = source[(sy * source_width + sx) as usize];
-    let s10 = source[(sy * source_width + sx1) as usize];
-    let s01 = source[(sy1 * source_width + sx) as usize];
-    let s11 = source[(sy1 * source_width + sx1) as usize];
-
-    let average = (s00 + s10 + s01 + s11) * 0.25f32;
-    output[ABSOLUTE_POS] = average;
-}
-
 /// Fills every level of `pyramid` after the first from the level before it.
 ///
 /// Each sample is the mean of a 2x2 group, the last row or column repeated where the group runs past the
 /// edge.
-pub fn build_pyramid(client: &Client, dispatch: &impl Dispatch, pyramid: &Pyramid<'_>) {
+pub fn build_pyramid(client: &GpuClient, pyramid: &Pyramid<'_>) -> Result<(), GpuError> {
     let width = pyramid.width();
     let height = pyramid.height();
     for (level, plane) in pyramid.levels.iter().enumerate() {
@@ -77,28 +58,25 @@ pub fn build_pyramid(client: &Client, dispatch: &impl Dispatch, pyramid: &Pyrami
         assert_plane(plane, level_width, level_height, &name);
     }
 
+    let max_workgroups = client.properties().max_workgroups;
+    let workgroup_x = motion_shaders::DOWNSCALE.workgroup[0];
+
     for pair in pyramid.levels.windows(2) {
         let source = &pair[0];
         let output = &pair[1];
+        let samples = output.samples();
+        let (groups, row_stride) = row_stride_1d(samples, workgroup_x, max_workgroups);
+        let push = DownscalePush {
+            source_width: source.width(),
+            source_height: source.height(),
+            width: output.width(),
+            samples: samples as u32,
+            row_stride,
+        };
+        let bindings = [source.range(), output.range()];
 
-        let cubes = dispatch.cube_count(output.samples());
-        let unit = dispatch.cube_dim();
-        let source_array = source.array();
-        let output_array = output.array();
-
-        // Safety: each level holds its own size of f32 values, and each unit reads a 2x2 group of the
-        // level before, clamped to it, and writes its own sample.
-        unsafe {
-            downscale_kernel::launch_unchecked(
-                client,
-                cubes,
-                unit,
-                source_array,
-                output_array,
-                source.width(),
-                source.height(),
-                output.width(),
-            );
-        }
+        launch_groups(client, &motion_shaders::DOWNSCALE, &[], &push, &bindings, groups)?;
     }
+
+    Ok(())
 }

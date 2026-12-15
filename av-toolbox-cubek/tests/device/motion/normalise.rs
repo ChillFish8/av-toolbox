@@ -1,8 +1,7 @@
 use av_toolbox_cubek::motion::normalise;
 use av_toolbox_cubek::testing::{assert_same_plane, qtgmc_fixture, reference_normalise};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// How far white may sit from `256 / 255`, a few ulps.
 const WHITE_TOLERANCE: f32 = 1e-6;
@@ -14,37 +13,28 @@ struct Luma {
     bits: u32,
 }
 
-/// Normalises each plane on the device.
-struct NormaliseRun {
-    planes: Vec<Luma>,
-}
+fn run_normalise(planes: &[Luma]) -> Vec<Vec<f32>> {
+    let backend = backend();
+    let client = backend.client();
 
-impl BuildTask for NormaliseRun {
-    type Output = Vec<Vec<f32>>;
+    let mut outputs = Vec::new();
+    for luma in planes {
+        let height = luma.samples.len() as u32 / luma.width;
+        let input = upload_f32(client, &luma.samples);
+        let output = empty(client, luma.samples.len() * size_of::<f32>());
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
+        normalise(
+            client,
+            plane(&input, luma.width, height),
+            plane(&output, luma.width, height),
+            luma.bits,
+        )
+        .expect("normalise should succeed");
 
-        let mut outputs = Vec::new();
-        for luma in &self.planes {
-            let height = luma.samples.len() as u32 / luma.width;
-            let input = upload_f32(client, &luma.samples);
-            let output = empty(client, luma.samples.len() * size_of::<f32>());
-
-            normalise(
-                client,
-                &sizing,
-                plane(&input, luma.width, height),
-                plane(&output, luma.width, height),
-                luma.bits,
-            );
-
-            outputs.push(read_f32(client, &output));
-        }
-
-        outputs
+        outputs.push(read_f32(client, &output));
     }
+
+    outputs
 }
 
 fn codes(samples: &[i32]) -> Vec<f32> {
@@ -70,9 +60,7 @@ fn normalise_matches_dither_luma_rebuild() {
         }
     }
 
-    let found = backend().build(NormaliseRun {
-        planes: planes.iter().map(clone_luma).collect(),
-    });
+    let found = run_normalise(&planes);
 
     for (index, ((codes_wanted, scale, clip), luma)) in wanted.iter().zip(&planes).enumerate() {
         let reference = reference_normalise(&luma.samples, luma.bits);
@@ -86,14 +74,6 @@ fn normalise_matches_dither_luma_rebuild() {
                 "{label} sample {sample} is {rounded}, the fixture has {code}"
             );
         }
-    }
-}
-
-fn clone_luma(luma: &Luma) -> Luma {
-    Luma {
-        samples: luma.samples.clone(),
-        width: luma.width,
-        bits: luma.bits,
     }
 }
 
@@ -111,7 +91,7 @@ fn normalise_clamps_outside_the_tv_range() {
         });
     }
 
-    let found = backend().build(NormaliseRun { planes });
+    let found = run_normalise(&planes);
 
     let white = 256.0f32 / 255.0;
     for (found_plane, bits) in found.iter().zip([8, 16]) {

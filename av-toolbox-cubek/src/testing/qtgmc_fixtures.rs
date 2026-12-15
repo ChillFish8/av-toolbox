@@ -47,15 +47,7 @@ macro_rules! fixture_file {
             clip: $clip,
             planes: $planes,
             frames_per_input: $frames_per_input,
-            bytes: include_bytes!(concat!(
-                "../fixtures/qtgmc/",
-                $step,
-                "/",
-                $clip,
-                ".",
-                $name,
-                ".u16"
-            )),
+            bytes: include_bytes!(concat!("fixtures/qtgmc/", $step, "/", $clip, ".", $name, ".u16")),
         }
     };
 }
@@ -78,7 +70,7 @@ macro_rules! input_file {
             clip: $clip,
             planes: Planes::Full,
             frames_per_input: 1,
-            bytes: include_bytes!(concat!("../fixtures/qtgmc/inputs/", $clip, ".u16")),
+            bytes: include_bytes!(concat!("fixtures/qtgmc/inputs/", $clip, ".u16")),
         }
     };
 }
@@ -115,9 +107,9 @@ const FILES: &[[FixtureFile; 3]] = &[
 /// The width, height, bit depth and frame count the input listing gives for `clip`.
 fn input_shape(clip: &str) -> (usize, usize, u32, usize) {
     let listing = match clip {
-        "pan_8" => include_str!("../fixtures/qtgmc/inputs/pan_8.txt"),
-        "cut_8" => include_str!("../fixtures/qtgmc/inputs/cut_8.txt"),
-        "noisy_10" => include_str!("../fixtures/qtgmc/inputs/noisy_10.txt"),
+        "pan_8" => include_str!("fixtures/qtgmc/inputs/pan_8.txt"),
+        "cut_8" => include_str!("fixtures/qtgmc/inputs/cut_8.txt"),
+        "noisy_10" => include_str!("fixtures/qtgmc/inputs/noisy_10.txt"),
         other => panic!("{other} is not a QTGMC fixture clip"),
     };
     let words: Vec<usize> = listing

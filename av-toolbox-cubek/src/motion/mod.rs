@@ -26,15 +26,11 @@ mod scene;
 mod search;
 mod subpel;
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
 use thiserror::Error;
 
 pub use self::buffers::{FieldBuffers, SceneFlags};
 pub use self::chain::chain;
 pub use self::compensate::{CompensatePlanes, PlaneScale, compensate, window_weight};
-pub(crate) use self::compensate::{block_window, half_pel_component, upper_block};
 pub use self::confidence::ConfidenceScores;
 pub use self::mask::{PROGRESSIVE_SAD_MASK, SadMaskTables, sad_mask};
 #[cfg(any(test, feature = "test-support"))]
@@ -51,7 +47,6 @@ pub use self::pyramid::{Pyramid, build_pyramid, level_dims};
 pub use self::scene::{SceneChange, SceneFlag, scene_change_flags};
 pub(crate) use self::scene::{assert_flag, normalised_threshold};
 pub use self::search::{refine_seed, search};
-pub(crate) use self::subpel::half_pel_sample;
 pub use self::subpel::refine_half_pel;
 use crate::DevicePlane;
 
@@ -290,18 +285,6 @@ pub(crate) fn assert_blocks(grid: &BlockGrid, (width, height): (u32, u32), scale
         end_x >= width && end_y >= height,
         "the grid covers {end_x}x{end_y}, short of the {width}x{height} plane"
     );
-}
-
-/// `value` clamped into `0..limit`.
-#[cube]
-fn clamp_i32(value: i32, limit: i32) -> i32 {
-    let mut result = value;
-    if value < 0 {
-        result = 0;
-    } else if value >= limit {
-        result = limit - 1;
-    }
-    result
 }
 
 #[cfg(test)]

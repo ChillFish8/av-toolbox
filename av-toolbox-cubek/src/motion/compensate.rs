@@ -1,12 +1,30 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use super::subpel::half_pel_sample;
 use super::{MotionField, SceneFlag, assert_blocks, assert_field, assert_flag};
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::motion as motion_shaders;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CompensatePush {
+    flag_index: u32,
+    width: u32,
+    height: u32,
+    samples: u32,
+    row_stride: u32,
+    blksize: u32,
+    step: u32,
+    across: u32,
+    down: u32,
+    pel: u32,
+    shift_x: u32,
+    shift_y: u32,
+}
 
 /// The planes `compensate` reads and writes, both the same size and holding f32.
+#[derive(Debug, Clone, Copy)]
 pub struct CompensatePlanes<'a> {
     pub centre: DevicePlane<'a>,
     pub neighbour: DevicePlane<'a>,
@@ -71,172 +89,6 @@ pub fn window_weight(position: u32, length: u32, overlap: u32, first: bool, last
     weight
 }
 
-/// The same weight as [window_weight], computed with the same operations on the device.
-#[cube]
-pub(super) fn device_window_weight(position: u32, length: u32, overlap: u32, first: bool, last: bool) -> f32 {
-    let pi = comptime!(std::f32::consts::PI);
-    let mut weight = 1.0f32;
-
-    if overlap > 0 {
-        if !first && position < overlap {
-            let phase = (position as f32 + 0.5f32) / overlap as f32;
-            weight *= 0.5f32 - 0.5f32 * f32::cos(pi * phase);
-        }
-
-        if !last && position >= length - overlap {
-            let from_end = length - 1 - position;
-            let phase = (from_end as f32 + 0.5f32) / overlap as f32;
-            weight *= 0.5f32 - 0.5f32 * f32::cos(pi * phase);
-        }
-    }
-
-    weight
-}
-
-/// The last block along one axis that can cover the sample at `position`, on a plane scaled by `shift`.
-///
-/// Only that block and the one before it can cover the sample, as the blocks are at least half a block apart.
-#[cube]
-pub(crate) fn upper_block(position: u32, step: u32, count: u32, #[comptime] shift: u32) -> u32 {
-    ((((position + 1) << shift) - 1) / step).min(count - 1)
-}
-
-/// One component of a block's vector, shifted onto a plane scaled by `shift` and put in half pixels.
-///
-/// The vector is in units of `1 / pel` pixel, and the shift rounds towards negative infinity.
-#[cube]
-pub(crate) fn half_pel_component(vector: i32, #[comptime] shift: u32, #[comptime] pel: u32) -> i32 {
-    let half_units = comptime!((2 / pel) as i32);
-
-    (vector >> shift as i32) * half_units
-}
-
-/// The window weight of block `block_x`, `block_y` at the sample `x`, `y`, or 0 where the block does not
-/// cover it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a kernel helper takes each position and setting as its own argument"
-)]
-#[cube]
-pub(crate) fn block_window(
-    x: u32,
-    y: u32,
-    block_x: u32,
-    block_y: u32,
-    #[comptime] blksize: u32,
-    #[comptime] step: u32,
-    #[comptime] across: u32,
-    #[comptime] down: u32,
-    #[comptime] shift_x: u32,
-    #[comptime] shift_y: u32,
-) -> f32 {
-    let overlap = comptime!(blksize - step);
-    let length_x = comptime!(blksize >> shift_x);
-    let length_y = comptime!(blksize >> shift_y);
-    let overlap_x = comptime!(overlap >> shift_x);
-    let overlap_y = comptime!(overlap >> shift_y);
-
-    let start_x = (block_x * step) >> shift_x;
-    let start_y = (block_y * step) >> shift_y;
-
-    let mut window = 0.0f32;
-    let covered_x = x >= start_x && x < start_x + length_x;
-    let covered_y = y >= start_y && y < start_y + length_y;
-    if covered_x && covered_y {
-        let weight_x = device_window_weight(
-            x - start_x,
-            length_x,
-            overlap_x,
-            block_x == 0,
-            block_x == across - 1,
-        );
-        let weight_y = device_window_weight(
-            y - start_y,
-            length_y,
-            overlap_y,
-            block_y == 0,
-            block_y == down - 1,
-        );
-        window = weight_x * weight_y;
-    }
-
-    window
-}
-
-/// Builds each output sample from the blocks covering it, weighting their reads by their windows.
-///
-/// A flagged field writes the centre unchanged.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a kernel takes each plane and setting as its own argument"
-)]
-#[cube(launch_unchecked)]
-fn compensate_kernel(
-    centre: &[f32],
-    neighbour: &[f32],
-    vectors: &[i32],
-    flags: &[u32],
-    output: &mut [f32],
-    flag_index: u32,
-    #[comptime] width: u32,
-    #[comptime] height: u32,
-    #[comptime] blksize: u32,
-    #[comptime] step: u32,
-    #[comptime] across: u32,
-    #[comptime] down: u32,
-    #[comptime] pel: u32,
-    #[comptime] shift_x: u32,
-    #[comptime] shift_y: u32,
-) {
-    let samples = comptime!(width * height);
-    if ABSOLUTE_POS >= samples as usize {
-        terminate!();
-    }
-
-    if flags[flag_index as usize] != 0u32 {
-        output[ABSOLUTE_POS] = centre[ABSOLUTE_POS];
-        terminate!();
-    }
-
-    let x = ABSOLUTE_POS as u32 % width;
-    let y = ABSOLUTE_POS as u32 / width;
-
-    let upper_x = upper_block(x, step, across, shift_x);
-    let upper_y = upper_block(y, step, down, shift_y);
-
-    let mut weight_sum = 0.0f32;
-    let mut value_sum = 0.0f32;
-    for back_y in 0..2u32 {
-        for back_x in 0..2u32 {
-            if upper_x >= back_x && upper_y >= back_y {
-                let block_x = upper_x - back_x;
-                let block_y = upper_y - back_y;
-                let weight = block_window(
-                    x, y, block_x, block_y, blksize, step, across, down, shift_x, shift_y,
-                );
-
-                if weight > 0.0f32 {
-                    let slot = ((block_y * across + block_x) * 2) as usize;
-                    let vector_x = half_pel_component(vectors[slot], shift_x, pel);
-                    let vector_y = half_pel_component(vectors[slot + 1], shift_y, pel);
-                    let value = half_pel_sample(
-                        neighbour,
-                        2 * x as i32 + vector_x,
-                        2 * y as i32 + vector_y,
-                        width,
-                        height,
-                    );
-
-                    weight_sum += weight;
-                    value_sum += weight * value;
-                }
-            }
-        }
-    }
-
-    output[ABSOLUTE_POS] = value_sum / weight_sum;
-}
-
 /// Lines `neighbour` up with the centre frame by the luma motion `field`.
 ///
 /// If `flag` marks the field as a scene change, the output is `centre` unchanged.
@@ -250,18 +102,16 @@ fn compensate_kernel(
 /// blocks and overlap by the same shifts, and each vector is shifted right by them, rounding towards
 /// negative infinity.
 pub fn compensate(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: CompensatePlanes<'_>,
     field: &MotionField<'_>,
     flag: SceneFlag<'_>,
     scale: PlaneScale,
-) {
+) -> Result<(), GpuError> {
     assert_field(field);
     assert_flag(&flag);
 
     let grid = &field.grid;
-    let pel = field.pel;
     let width = planes.neighbour.width();
     let height = planes.neighbour.height();
     crate::assert_plane(&planes.centre, width, height, "centre");
@@ -269,39 +119,33 @@ pub fn compensate(
     crate::assert_plane(&planes.output, width, height, "output");
     assert_blocks(grid, (width, height), scale);
 
-    let cubes = dispatch.cube_count(planes.output.samples());
-    let unit = dispatch.cube_dim();
-    let centre = planes.centre.array();
-    let neighbour = planes.neighbour.array();
-    let vectors = field.planes.vectors.array();
-    let flags = flag.flags.array();
-    let output = planes.output.array();
+    let samples = planes.output.samples();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) =
+        row_stride_1d(samples, motion_shaders::COMPENSATE.workgroup[0], max_workgroups);
+    let push = CompensatePush {
+        flag_index: flag.index,
+        width,
+        height,
+        samples: samples as u32,
+        row_stride,
+        blksize: grid.blksize,
+        step: grid.step,
+        across: grid.across,
+        down: grid.down,
+        pel: field.pel,
+        shift_x: scale.shift_x,
+        shift_y: scale.shift_y,
+    };
+    let bindings = [
+        planes.centre.range(),
+        planes.neighbour.range(),
+        field.planes.vectors.range(),
+        flag.flags.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: the planes hold `width` by `height` samples that every read clamps into, the vectors hold a
-    // pair for each block of `grid`, the flag index is inside its plane, and each unit
-    // writes only its own sample of `output`.
-    unsafe {
-        compensate_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            centre,
-            neighbour,
-            vectors,
-            flags,
-            output,
-            flag.index,
-            width,
-            height,
-            grid.blksize,
-            grid.step,
-            grid.across,
-            grid.down,
-            pel,
-            scale.shift_x,
-            scale.shift_y,
-        );
-    }
+    launch_groups(client, &motion_shaders::COMPENSATE, &[], &push, &bindings, groups)
 }
 
 #[cfg(test)]
