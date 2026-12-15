@@ -1,29 +1,5 @@
 use super::Eedi3Parameters;
-
-/// A small fixed-seed generator, so every run draws the same planes.
-pub struct SplitMix(pub u64);
-
-impl SplitMix {
-    pub fn draw(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-
-        mixed ^ (mixed >> 31)
-    }
-
-    pub fn below(&mut self, bound: u32) -> u32 {
-        let drawn = self.draw() % u64::from(bound);
-        drawn as u32
-    }
-
-    /// A value between 0 and 1, in steps of 2^-24.
-    pub fn unit(&mut self) -> f32 {
-        let drawn = self.draw() >> 40;
-        drawn as f32 / (1u32 << 24) as f32
-    }
-}
+use crate::testing::SplitMix;
 
 /// EEDI3 arguments drawn over their whole ranges, for a plane of `bits` per sample.
 pub fn random_eedi3_parameters(random: &mut SplitMix, bits: u32) -> Eedi3Parameters {

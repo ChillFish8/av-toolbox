@@ -89,6 +89,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-toolbox-shaders-aa"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
 name = "av-toolbox-shaders-analysis"
 version = "0.1.0"
 dependencies = [

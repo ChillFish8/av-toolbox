@@ -1,60 +1,30 @@
 use av_toolbox_cubek::aa::{SangnomPlanes, sangnom_aaf, sangnom_field, sangnom_max, sangnom_scratch};
 use av_toolbox_cubek::testing::{SANGNOM_FIXTURES, assert_same_plane, reference_sangnom_field};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
-
-/// Both field passes of one plane, sharing one scratch.
-struct FieldPasses {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-    aaf: f32,
-    max: f32,
-}
-
-impl BuildTask for FieldPasses {
-    type Output = [Vec<f32>; 2];
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-        let smoothed_bytes = sangnom_scratch(self.width, self.height);
-
-        let input = upload_f32(client, &self.input);
-        let smoothed = empty(client, smoothed_bytes);
-        let outputs = [empty(client, bytes), empty(client, bytes)];
-
-        for (offset, output) in outputs.iter().enumerate() {
-            let planes = SangnomPlanes {
-                input: plane(&input, self.width, self.height),
-                output: plane(output, self.width, self.height),
-                smoothed: &smoothed,
-            };
-            sangnom_field(client, &sizing, planes, offset as u32, self.aaf, self.max);
-        }
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-        outputs.map(|output| read_f32(client, &output))
-    }
-}
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 fn on_device(input: &[f32], width: u32, height: u32, aaf: f32, max: f32) -> [Vec<f32>; 2] {
-    let task = FieldPasses {
-        input: input.to_vec(),
-        width,
-        height,
-        aaf,
-        max,
-    };
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
+    let smoothed_bytes = sangnom_scratch(width, height);
 
-    backend().build(task)
+    let input_buffer = upload_f32(client, input);
+    let smoothed = empty(client, smoothed_bytes);
+    let outputs = [empty(client, bytes), empty(client, bytes)];
+
+    for (offset, output) in outputs.iter().enumerate() {
+        let planes = SangnomPlanes {
+            input: plane(&input_buffer, width, height),
+            output: plane(output, width, height),
+            smoothed: &smoothed,
+        };
+        sangnom_field(client, planes, offset as u32, aaf, max).expect("sangnom_field should succeed");
+    }
+
+    outputs.map(|output| read_f32(client, &output))
 }
 
-/// A deterministic hash of a sample's position, for noise.
 fn scramble(column: u32, row: u32) -> u32 {
     let mut state = column.wrapping_mul(0x9e37_79b1) ^ row.wrapping_mul(0x85eb_ca77);
     state ^= state >> 15;
@@ -124,7 +94,6 @@ fn a_ten_bit_pass_may_exceed_the_peak() {
     let mut input = Vec::new();
     for row in 0..height {
         for column in 0..width {
-            // Edges that curve away from the vertical, cut between 0 and the 10-bit peak.
             let curve = (column * column + 3 * row) / 11;
             let value = if curve % 2 == 0 { 0.0 } else { 1023.0 };
             input.push(value);
@@ -163,38 +132,26 @@ fn a_two_row_plane_copies_each_kept_row() {
     assert_matches_reference(&input, width, height, aaf, 255.0, "7x2");
 }
 
-/// One field pass given a `smoothed` scratch one value short.
-struct UndersizedScratch;
-
-impl BuildTask for UndersizedScratch {
-    type Output = ();
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let width = 8;
-        let height = 6;
-        let samples = (width * height) as usize;
-        let input_values = vec![0.0; samples];
-        let needed = sangnom_scratch(width, height);
-        let short_bytes = needed - size_of::<f32>();
-
-        let input = upload_f32(client, &input_values);
-        let output = empty(client, samples * size_of::<f32>());
-        let smoothed = empty(client, short_bytes);
-
-        let planes = SangnomPlanes {
-            input: plane(&input, width, height),
-            output: plane(&output, width, height),
-            smoothed: &smoothed,
-        };
-        sangnom_field(client, &sizing, planes, 0, 63.0, 255.0);
-    }
-}
-
 #[test]
 #[should_panic(expected = "the smoothed scratch holds 860 bytes, expected 864")]
 fn an_undersized_scratch_is_refused() {
-    backend().build(UndersizedScratch);
+    let backend = backend();
+    let client = backend.client();
+    let width = 8;
+    let height = 6;
+    let samples = (width * height) as usize;
+    let input_values = vec![0.0; samples];
+    let needed = sangnom_scratch(width, height);
+    let short_bytes = needed - size_of::<f32>();
+
+    let input = upload_f32(client, &input_values);
+    let output = empty(client, samples * size_of::<f32>());
+    let smoothed = empty(client, short_bytes);
+
+    let planes = SangnomPlanes {
+        input: plane(&input, width, height),
+        output: plane(&output, width, height),
+        smoothed: &smoothed,
+    };
+    let _ = sangnom_field(client, planes, 0, 63.0, 255.0);
 }

@@ -22,11 +22,9 @@ use av_toolbox_cubek::testing::{
     reference_smooth,
     transposed_plane,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
-use cubecl::prelude::Client;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient};
 
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 const DEPTHS: [u32; 3] = [8, 10, 16];
 
@@ -53,27 +51,10 @@ struct Job {
     step: Step,
 }
 
-struct StepJobs(Vec<Job>);
-
-impl BuildTask for StepJobs {
-    type Output = Vec<Vec<f32>>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-
-        self.0
-            .into_iter()
-            .map(|job| run_job(client, &sizing, job))
-            .collect()
-    }
-}
-
-fn run_job(client: &Client, sizing: &Sizing, job: Job) -> Vec<f32> {
+fn run_job(client: &GpuClient, job: Job) -> Vec<f32> {
     let width = job.width;
     let height = job.height;
-    let handles: Vec<Handle> = job.inputs.iter().map(|input| upload_f32(client, input)).collect();
+    let handles: Vec<GpuBuffer> = job.inputs.iter().map(|input| upload_f32(client, input)).collect();
     let samples = (width * height) as usize;
     let bytes = samples * size_of::<f32>();
 
@@ -83,7 +64,8 @@ fn run_job(client: &Client, sizing: &Sizing, job: Job) -> Vec<f32> {
             let input_plane = plane(&handles[0], width, height);
             let output_plane = plane(&output, width, height);
 
-            binarize_prewitt(client, sizing, input_plane, output_plane, threshold, peak);
+            binarize_prewitt(client, input_plane, output_plane, threshold, peak)
+                .expect("binarize_prewitt should succeed");
             output
         },
         Step::Mclip { mask_peak } => {
@@ -91,7 +73,7 @@ fn run_job(client: &Client, sizing: &Sizing, job: Job) -> Vec<f32> {
             let mask_plane = plane(&handles[0], width, height);
             let output_plane = plane(&output, 2 * width, 2 * height);
 
-            double_mclip(client, sizing, mask_plane, output_plane, mask_peak);
+            double_mclip(client, mask_plane, output_plane, mask_peak).expect("double_mclip should succeed");
             output
         },
         Step::BoxHalve => {
@@ -99,8 +81,8 @@ fn run_job(client: &Client, sizing: &Sizing, job: Job) -> Vec<f32> {
             let half_height = height / 2;
             let across_taps = centred_taps(width, half_width, &Kernel::Box);
             let down_taps = centred_taps(height, half_height, &Kernel::Box);
-            let across = upload(client, &across_taps);
-            let down = upload(client, &down_taps);
+            let across = upload(client, &across_taps).expect("upload should succeed");
+            let down = upload(client, &down_taps).expect("upload should succeed");
             let scratch = empty(client, bytes / 2);
             let output = empty(client, bytes / 4);
             let input_plane = plane(&handles[0], width, height);
@@ -112,7 +94,7 @@ fn run_job(client: &Client, sizing: &Sizing, job: Job) -> Vec<f32> {
                 output: output_plane,
             };
 
-            apply_float(client, sizing, planes, &across, &down);
+            apply_float(client, planes, &across, &down).expect("apply_float should succeed");
             output
         },
         Step::Blend { keep } => {
@@ -122,15 +104,8 @@ fn run_job(client: &Client, sizing: &Sizing, job: Job) -> Vec<f32> {
             let down_plane = plane(&handles[2], width, height);
             let output_plane = plane(&output, width, height);
 
-            pscale_blend(
-                client,
-                sizing,
-                aa_plane,
-                luma_plane,
-                down_plane,
-                output_plane,
-                keep,
-            );
+            pscale_blend(client, aa_plane, luma_plane, down_plane, output_plane, keep)
+                .expect("pscale_blend should succeed");
             output
         },
         Step::Median => {
@@ -140,19 +115,11 @@ fn run_job(client: &Client, sizing: &Sizing, job: Job) -> Vec<f32> {
             let third_plane = plane(&handles[2], width, height);
             let output_plane = plane(&output, width, height);
 
-            median_of_three(
-                client,
-                sizing,
-                first_plane,
-                second_plane,
-                third_plane,
-                output_plane,
-            );
+            median_of_three(client, first_plane, second_plane, third_plane, output_plane)
+                .expect("median_of_three should succeed");
             output
         },
     };
-
-    cubecl::future::block_on(client.sync()).expect("the device should finish");
 
     read_f32(client, &output)
 }
@@ -165,9 +132,10 @@ fn assert_job(output: &[f32], reference: &[f32], width: u32, job: usize) {
 }
 
 fn on_device(jobs: Vec<Job>) -> Vec<Vec<f32>> {
-    let task = StepJobs(jobs);
+    let backend = backend();
+    let client = backend.client();
 
-    backend().build(task)
+    jobs.into_iter().map(|job| run_job(client, job)).collect()
 }
 
 /// One random plane of each kind.
@@ -347,43 +315,29 @@ fn double_mclip_matches_the_reference_exactly() {
     }
 }
 
-/// The plain doubled clip of a mask, and the turned call's doubled and turned clips of the same mask.
-struct TurnedClip {
-    mask: Vec<f32>,
-    width: u32,
-    height: u32,
-}
+fn run_turned_clip(mask: &[f32], width: u32, height: u32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let backend = backend();
+    let client = backend.client();
+    let bytes = 4 * mask.len() * size_of::<f32>();
 
-impl BuildTask for TurnedClip {
-    type Output = (Vec<f32>, Vec<f32>, Vec<f32>);
+    let mask_buffer = upload_f32(client, mask);
+    let plain = empty(client, bytes);
+    let output = empty(client, bytes);
+    let turned = empty(client, bytes);
+    let mask_plane = plane(&mask_buffer, width, height);
+    let plain_plane = plane(&plain, 2 * width, 2 * height);
+    let output_plane = plane(&output, 2 * width, 2 * height);
+    let turned_plane = plane(&turned, 2 * height, 2 * width);
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let width = self.width;
-        let height = self.height;
-        let bytes = 4 * self.mask.len() * size_of::<f32>();
+    double_mclip(client, mask_plane, plain_plane, 255.0).expect("double_mclip should succeed");
+    double_mclip_turned(client, mask_plane, output_plane, turned_plane, 255.0)
+        .expect("double_mclip_turned should succeed");
 
-        let mask = upload_f32(client, &self.mask);
-        let plain = empty(client, bytes);
-        let output = empty(client, bytes);
-        let turned = empty(client, bytes);
-        let mask_plane = plane(&mask, width, height);
-        let plain_plane = plane(&plain, 2 * width, 2 * height);
-        let output_plane = plane(&output, 2 * width, 2 * height);
-        let turned_plane = plane(&turned, 2 * height, 2 * width);
+    let plain_clip = read_f32(client, &plain);
+    let output_clip = read_f32(client, &output);
+    let turned_clip = read_f32(client, &turned);
 
-        double_mclip(client, &sizing, mask_plane, plain_plane, 255.0);
-        double_mclip_turned(client, &sizing, mask_plane, output_plane, turned_plane, 255.0);
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-        let plain_clip = read_f32(client, &plain);
-        let output_clip = read_f32(client, &output);
-        let turned_clip = read_f32(client, &turned);
-
-        (plain_clip, output_clip, turned_clip)
-    }
+    (plain_clip, output_clip, turned_clip)
 }
 
 #[test]
@@ -392,9 +346,8 @@ fn the_turned_clip_is_the_doubled_clip_transposed() {
 
     for (width, height) in [(5, 3), (40, 17), (97, 64)] {
         let mask = random_eedi3_mask(&mut random, width, height);
-        let task = TurnedClip { mask, width, height };
 
-        let (plain, output, turned) = backend().build(task);
+        let (plain, output, turned) = run_turned_clip(&mask, width, height);
 
         let expected = transposed_plane(&plain, 2 * width, 2 * height);
         assert_eq!(output, plain, "{width}x{height} doubled clip");
@@ -408,9 +361,8 @@ fn the_turned_clip_is_the_doubled_clip_transposed_on_a_mask_too_wide_to_tile() {
     let height = 1;
     let mut random = SplitMix(29);
     let mask = random_eedi3_mask(&mut random, width, height);
-    let task = TurnedClip { mask, width, height };
 
-    let (plain, output, turned) = backend().build(task);
+    let (plain, output, turned) = run_turned_clip(&mask, width, height);
 
     let expected = transposed_plane(&plain, 2 * width, 2 * height);
     assert!(output == plain, "the doubled clip differs from the plain clip");

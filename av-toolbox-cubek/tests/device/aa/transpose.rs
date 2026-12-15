@@ -1,47 +1,24 @@
 use av_toolbox_cubek::aa::transpose;
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::aa::transposed_plane;
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
-
-struct Transpose {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-}
-
-impl BuildTask for Transpose {
-    type Output = (Vec<f32>, Vec<f32>);
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let output = empty(client, bytes);
-        let round_trip = empty(client, bytes);
-        let input_plane = plane(&input, self.width, self.height);
-        let output_plane = plane(&output, self.height, self.width);
-        let round_trip_plane = plane(&round_trip, self.width, self.height);
-
-        transpose(client, &sizing, input_plane, output_plane);
-        transpose(client, &sizing, output_plane, round_trip_plane);
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-        (read_f32(client, &output), read_f32(client, &round_trip))
-    }
-}
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 fn on_device(input: &[f32], width: u32, height: u32) -> (Vec<f32>, Vec<f32>) {
-    let task = Transpose {
-        input: input.to_vec(),
-        width,
-        height,
-    };
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
 
-    backend().build(task)
+    let input_buffer = upload_f32(client, input);
+    let output = empty(client, bytes);
+    let round_trip = empty(client, bytes);
+    let input_plane = plane(&input_buffer, width, height);
+    let output_plane = plane(&output, height, width);
+    let round_trip_plane = plane(&round_trip, width, height);
+
+    transpose(client, input_plane, output_plane).expect("transpose should succeed");
+    transpose(client, output_plane, round_trip_plane).expect("transpose round trip should succeed");
+
+    (read_f32(client, &output), read_f32(client, &round_trip))
 }
 
 #[test]

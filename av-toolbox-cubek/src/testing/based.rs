@@ -1,11 +1,12 @@
 use super::bilateral::clamped_index;
-use super::edges::prewitt_gradients;
+#[cfg(any())]
+use super::reference_artcnn;
 use super::resize::reference_resize_float;
 use super::{
     Eedi3Antialias,
     Eedi3Clips,
     Eedi3Parameters,
-    reference_artcnn,
+    prewitt_gradients,
     reference_bilateral,
     reference_clamped_merge,
     reference_eedi3_antialias,
@@ -15,6 +16,7 @@ use super::{
     transposed_plane,
 };
 use crate::aa::prewitt_threshold;
+#[cfg(any())]
 use crate::artcnn::Weights;
 use crate::bilateral::{BilateralSettings, positions};
 use crate::neighbourhood::{Extreme, Shape, Smooth, median_of_three_sample};
@@ -215,7 +217,7 @@ pub(super) enum HorizontalSclip {
     /// The transposed supersampled luma.
     Supersampled,
     /// The horizontal pass's own input.
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[expect(dead_code, reason = "constructed by based tests once artcnn is migrated")]
     PassInput,
 }
 
@@ -527,6 +529,7 @@ fn bilateral_reach(marks: &[bool], width: u32, height: u32) -> Vec<bool> {
 }
 
 /// ArtCNN's doubled `luma` on the CPU in f64, rounded to code values as its last layer rounds.
+#[cfg(any())]
 pub fn reference_supersample(
     luma: &[f32],
     width: u32,

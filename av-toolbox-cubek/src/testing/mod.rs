@@ -44,15 +44,9 @@ mod bwdif;
 mod ivtc;
 mod qtgmc;
 
-// Slice 1I: aa
-
-#[cfg(any())]
 mod based;
-#[cfg(any())]
 mod eedi2;
-#[cfg(any())]
 mod eedi3;
-#[cfg(any())]
 mod sangnom;
 
 // Wave 2: CNN networks
@@ -79,8 +73,8 @@ pub use self::artcnn::{
     reference_silu,
     synthetic_weights,
 };
-// Re-exports for Slice 1I: aa
 #[cfg(any())]
+pub use self::based::reference_supersample;
 pub use self::based::{
     BOUND_MASK_PEAK,
     BasedFinish,
@@ -96,7 +90,6 @@ pub use self::based::{
     reference_double_mclip,
     reference_median_of_three,
     reference_pscale_blend,
-    reference_supersample,
 };
 // Re-exports for Slice 1C: blur + neighbourhood
 pub use self::bilateral::{reference_bilateral, reference_range_weight};
@@ -118,7 +111,6 @@ pub use self::dehalo::{
 pub use self::depth::{reference_depth, reference_float_depth};
 pub use self::dering::{reference_hq_dering, reference_ring_mask};
 pub use self::edges::{reference_add_capped, reference_binarize, reference_edges};
-#[cfg(any())]
 pub use self::eedi2::{
     EEDI2_FIXTURES,
     Eedi2Fixture,
@@ -129,7 +121,6 @@ pub use self::eedi2::{
     reference_eedi2_field_stages,
     reference_fill_round,
 };
-#[cfg(any())]
 pub use self::eedi3::{
     CheckOrder,
     CloseDecisionTally,
@@ -346,7 +337,6 @@ pub use self::retinex::{
     reference_retinex,
 };
 pub use self::rgvs::{reference_remove_grain, reference_repair};
-#[cfg(any())]
 pub use self::sangnom::{
     SANGNOM_FIXTURES,
     SangnomFixture,

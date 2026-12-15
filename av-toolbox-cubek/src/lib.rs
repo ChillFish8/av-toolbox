@@ -56,9 +56,6 @@ pub mod dehalo;
 pub mod deinterlace;
 pub mod ivtc;
 
-// Slice 1I: aa
-
-#[cfg(any())]
 pub mod aa;
 
 // Wave 2: CNN networks

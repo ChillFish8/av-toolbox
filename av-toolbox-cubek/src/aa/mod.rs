@@ -5,8 +5,6 @@ mod merge;
 mod sangnom;
 mod transpose;
 
-use cubecl::prelude::{CubeCount, CubeDim};
-
 pub use self::based::{binarize_prewitt, double_mclip, double_mclip_turned, prewitt_threshold, pscale_blend};
 pub use self::eedi2::{
     EEDI2_MAX_WIDTH,
@@ -39,23 +37,15 @@ pub use self::merge::merge_fields;
 pub use self::sangnom::{SangnomPlanes, sangnom_aaf, sangnom_field, sangnom_max, sangnom_scratch};
 pub use self::transpose::transpose;
 
-/// The cubes that give each of `rows` rows a cube of its own.
-///
-/// The cubes are laid out 65535 to a line, the least every device allows.
-fn row_cubes(rows: u32) -> CubeCount {
-    let across = u32::min(rows, 65535);
+/// Returns `[groups_x, groups_y, 1]` and `row_stride` (`groups_x`) for one workgroup per row.
+fn row_groups(rows: u32, max_workgroups: [u32; 3]) -> ([u32; 3], u32) {
+    if rows == 0 {
+        return ([0, 0, 0], 0);
+    }
+
+    let limit = max_workgroups[0].clamp(1, 65535);
+    let across = rows.min(limit);
     let lines = rows.div_ceil(across);
 
-    CubeCount::Static(across, lines, 1)
-}
-
-/// The cubes and cube shape that launch one unit per row, `rows` in all.
-///
-/// Each unit walks a whole row, branching on its content, so every row gets a cube of its own and never
-/// waits on another row's branches.
-fn row_launch(rows: u32) -> (CubeCount, CubeDim) {
-    let count = row_cubes(rows);
-    let shape = CubeDim::new_1d(1);
-
-    (count, shape)
+    ([across, lines, 1], across)
 }

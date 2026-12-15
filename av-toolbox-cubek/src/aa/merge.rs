@@ -1,55 +1,42 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::plane::assert_plane;
+use crate::shaders::aa::MERGE_FIELDS_KERNEL;
 
-#[cube(launch_unchecked)]
-fn merge_fields_kernel(first: &[f32], second: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let total = first[ABSOLUTE_POS] + second[ABSOLUTE_POS] + 1.0;
-    output[ABSOLUTE_POS] = f32::floor(total * 0.5);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MergeFieldsPush {
+    samples: u32,
+    row_stride: u32,
 }
 
 /// Averages two planes of integer code values as `floor((first + second + 1) / 2)`.
 ///
 /// The result is exact for values held in f32 up to 65535. `output` may be `first`, which merges in place.
 pub fn merge_fields(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     first: DevicePlane<'_>,
     second: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let width = output.width();
     let height = output.height();
 
-    assert!(
-        first.width() == width && first.height() == height,
-        "the first plane is {}x{}, expected {width}x{height}",
-        first.width(),
-        first.height(),
-    );
-    assert!(
-        second.width() == width && second.height() == height,
-        "the second plane is {}x{}, expected {width}x{height}",
-        second.width(),
-        second.height(),
-    );
+    assert_plane(&first, width, height, "first");
+    assert_plane(&second, width, height, "second");
+    assert_plane(&output, width, height, "output");
 
     let samples = output.samples();
-    let first_array = first.array();
-    let second_array = second.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, MERGE_FIELDS_KERNEL.workgroup[0], max_workgroups);
+    let push = MergeFieldsPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [first.range(), second.range(), output.range()];
 
-    // Safety: all three planes hold `samples` elements, and each unit reads only its own sample
-    // before writing it.
-    unsafe {
-        merge_fields_kernel::launch_unchecked(client, cubes, unit, first_array, second_array, output_array);
-    }
+    launch_groups(client, &MERGE_FIELDS_KERNEL, &[], &push, &bindings, groups)
 }

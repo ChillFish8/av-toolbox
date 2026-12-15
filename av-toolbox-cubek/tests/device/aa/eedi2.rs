@@ -17,9 +17,8 @@ use av_toolbox_cubek::testing::{
     reference_eedi2_field_stages,
     reference_fill_round,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// The intermediates of the fills, the lattice and `pp` that the device tests compare.
 ///
@@ -68,73 +67,6 @@ fn is_gap_stage(stage: Eedi2Stage) -> bool {
     )
 }
 
-/// Every stage of one field pass, each run from pass 1 into one shared scratch.
-struct StagePasses {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-    offset: u32,
-    settings: Eedi2Settings,
-    stages: &'static [Eedi2Stage],
-}
-
-impl BuildTask for StagePasses {
-    type Output = Vec<Vec<f32>>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let sizes = eedi2_scratch(self.width, self.height);
-        let field_rows = self.height as usize / 2;
-        let field_samples = field_rows * self.width as usize;
-        let gap_samples = (field_rows - 1) * self.width as usize;
-
-        let input = upload_f32(client, &self.input);
-        let edges = empty(client, sizes.edges);
-        let working = empty(client, sizes.working);
-        let directions = empty(client, sizes.directions);
-        let spare = empty(client, sizes.spare);
-        let candidates = empty(client, sizes.candidates);
-        let rebuilt = empty(client, sizes.rebuilt);
-        let scratch = Eedi2Scratch {
-            edges: &edges,
-            working: &working,
-            directions: &directions,
-            spare: &spare,
-            candidates: &candidates,
-            rebuilt: &rebuilt,
-        };
-
-        let mut outputs = Vec::new();
-        for stage in self.stages.iter().copied() {
-            let input_plane = plane(&input, self.width, self.height);
-            let handle = eedi2_passes_through(
-                client,
-                &sizing,
-                input_plane,
-                scratch,
-                self.offset,
-                &self.settings,
-                stage,
-            );
-
-            cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-            let mut values = read_f32(client, handle);
-            let length = if is_gap_stage(stage) {
-                gap_samples
-            } else {
-                field_samples
-            };
-            values.truncate(length);
-            outputs.push(values);
-        }
-
-        outputs
-    }
-}
-
 fn on_device(
     input: &[f32],
     width: u32,
@@ -143,16 +75,47 @@ fn on_device(
     parameters: &Eedi2Parameters,
     stages: &'static [Eedi2Stage],
 ) -> Vec<Vec<f32>> {
-    let task = StagePasses {
-        input: input.to_vec(),
-        width,
-        height,
-        offset,
-        settings: settings_for(parameters),
-        stages,
+    let backend = backend();
+    let client = backend.client();
+    let settings = settings_for(parameters);
+    let sizes = eedi2_scratch(width, height);
+    let field_rows = height as usize / 2;
+    let field_samples = field_rows * width as usize;
+    let gap_samples = (field_rows - 1) * width as usize;
+
+    let input_buffer = upload_f32(client, input);
+    let edges = empty(client, sizes.edges);
+    let working = empty(client, sizes.working);
+    let directions = empty(client, sizes.directions);
+    let spare = empty(client, sizes.spare);
+    let candidates = empty(client, sizes.candidates);
+    let rebuilt = empty(client, sizes.rebuilt);
+    let scratch = Eedi2Scratch {
+        edges: &edges,
+        working: &working,
+        directions: &directions,
+        spare: &spare,
+        candidates: &candidates,
+        rebuilt: &rebuilt,
     };
 
-    backend().build(task)
+    let mut outputs = Vec::new();
+    for stage in stages.iter().copied() {
+        let input_plane = plane(&input_buffer, width, height);
+        let handle = eedi2_passes_through(client, input_plane, scratch, offset, &settings, stage)
+            .expect("eedi2_passes_through should succeed");
+
+        let mut values = read_f32(client, handle);
+        let length = if is_gap_stage(stage) {
+            gap_samples
+        } else {
+            field_samples
+        };
+        values.truncate(length);
+        outputs.push(values);
+    }
+
+    outputs
 }
 
 fn expected_stage(stages: &Eedi2Stages, stage: Eedi2Stage) -> &[f32] {
@@ -285,124 +248,86 @@ fn a_sixteen_bit_chroma_plane_matches() {
     assert_matches_reference(&input, width, height, &parameters, "16-bit chroma");
 }
 
-/// Passes 1 to 12 given a `spare` scratch one value short.
-struct UndersizedScratch;
-
-impl BuildTask for UndersizedScratch {
-    type Output = ();
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let width = 8;
-        let height = 14;
-        let samples = (width * height) as usize;
-        let input_values = vec![0.0; samples];
-        let sizes = eedi2_scratch(width, height);
-        let short_bytes = sizes.spare - size_of::<f32>();
-        let parameters = Eedi2Parameters::default();
-        let settings = settings_for(&parameters);
-
-        let input = upload_f32(client, &input_values);
-        let edges = empty(client, sizes.edges);
-        let working = empty(client, sizes.working);
-        let directions = empty(client, sizes.directions);
-        let spare = empty(client, short_bytes);
-        let candidates = empty(client, sizes.candidates);
-        let rebuilt = empty(client, sizes.rebuilt);
-        let scratch = Eedi2Scratch {
-            edges: &edges,
-            working: &working,
-            directions: &directions,
-            spare: &spare,
-            candidates: &candidates,
-            rebuilt: &rebuilt,
-        };
-
-        let input_plane = plane(&input, width, height);
-        eedi2_passes_through(
-            client,
-            &sizing,
-            input_plane,
-            scratch,
-            0,
-            &settings,
-            Eedi2Stage::ExpandedGaps,
-        );
-    }
-}
-
 #[test]
 #[should_panic(expected = "the spare scratch holds 188 bytes, expected 192")]
 fn an_undersized_scratch_is_refused() {
-    backend().build(UndersizedScratch);
-}
+    let backend = backend();
+    let client = backend.client();
+    let width = 8;
+    let height = 14;
+    let samples = (width * height) as usize;
+    let input_values = vec![0.0; samples];
+    let sizes = eedi2_scratch(width, height);
+    let short_bytes = sizes.spare - size_of::<f32>();
+    let parameters = Eedi2Parameters::default();
+    let settings = settings_for(&parameters);
 
-/// Both field passes of one plane, sharing one scratch.
-struct FieldPasses {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-    settings: Eedi2Settings,
-}
+    let input = upload_f32(client, &input_values);
+    let edges = empty(client, sizes.edges);
+    let working = empty(client, sizes.working);
+    let directions = empty(client, sizes.directions);
+    let spare = empty(client, short_bytes);
+    let candidates = empty(client, sizes.candidates);
+    let rebuilt = empty(client, sizes.rebuilt);
+    let scratch = Eedi2Scratch {
+        edges: &edges,
+        working: &working,
+        directions: &directions,
+        spare: &spare,
+        candidates: &candidates,
+        rebuilt: &rebuilt,
+    };
 
-impl BuildTask for FieldPasses {
-    type Output = [Vec<f32>; 2];
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-        let sizes = eedi2_scratch(self.width, self.height);
-
-        let input = upload_f32(client, &self.input);
-        let edges = empty(client, sizes.edges);
-        let working = empty(client, sizes.working);
-        let directions = empty(client, sizes.directions);
-        let spare = empty(client, sizes.spare);
-        let candidates = empty(client, sizes.candidates);
-        let rebuilt = empty(client, sizes.rebuilt);
-        let scratch = Eedi2Scratch {
-            edges: &edges,
-            working: &working,
-            directions: &directions,
-            spare: &spare,
-            candidates: &candidates,
-            rebuilt: &rebuilt,
-        };
-        let outputs = [empty(client, bytes), empty(client, bytes)];
-
-        for (offset, output) in outputs.iter().enumerate() {
-            let input_plane = plane(&input, self.width, self.height);
-            let output_plane = plane(output, self.width, self.height);
-            eedi2_field(
-                client,
-                &sizing,
-                input_plane,
-                output_plane,
-                scratch,
-                offset as u32,
-                &self.settings,
-            );
-        }
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-        outputs.map(|output| read_f32(client, &output))
-    }
+    let input_plane = plane(&input, width, height);
+    let _ = eedi2_passes_through(
+        client,
+        input_plane,
+        scratch,
+        0,
+        &settings,
+        Eedi2Stage::ExpandedGaps,
+    );
 }
 
 fn fields_on_device(input: &[f32], width: u32, height: u32, parameters: &Eedi2Parameters) -> [Vec<f32>; 2] {
-    let task = FieldPasses {
-        input: input.to_vec(),
-        width,
-        height,
-        settings: settings_for(parameters),
-    };
+    let backend = backend();
+    let client = backend.client();
+    let settings = settings_for(parameters);
+    let bytes = size_of_val(input);
+    let sizes = eedi2_scratch(width, height);
 
-    backend().build(task)
+    let input_buffer = upload_f32(client, input);
+    let edges = empty(client, sizes.edges);
+    let working = empty(client, sizes.working);
+    let directions = empty(client, sizes.directions);
+    let spare = empty(client, sizes.spare);
+    let candidates = empty(client, sizes.candidates);
+    let rebuilt = empty(client, sizes.rebuilt);
+    let scratch = Eedi2Scratch {
+        edges: &edges,
+        working: &working,
+        directions: &directions,
+        spare: &spare,
+        candidates: &candidates,
+        rebuilt: &rebuilt,
+    };
+    let outputs = [empty(client, bytes), empty(client, bytes)];
+
+    for (offset, output) in outputs.iter().enumerate() {
+        let input_plane = plane(&input_buffer, width, height);
+        let output_plane = plane(output, width, height);
+        eedi2_field(
+            client,
+            input_plane,
+            output_plane,
+            scratch,
+            offset as u32,
+            &settings,
+        )
+        .expect("eedi2_field should succeed");
+    }
+
+    outputs.map(|output| read_f32(client, &output))
 }
 
 fn assert_fields_match_reference(
@@ -656,26 +581,6 @@ fn exact_fill_round(difference: i64, length: i64, step: i64) -> i64 {
     (2 * step * difference + length) / (2 * length)
 }
 
-/// The device `FILLROUND` over a set of cases.
-struct FillRounds(FillRoundCases);
-
-impl BuildTask for FillRounds {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let cases = self.0;
-
-        let results = eedi2_fill_round(client, &sizing, &cases.differences, &cases.lengths, &cases.steps);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-        read_f32(client, &results)
-    }
-}
-
 #[test]
 fn fill_round_matches_the_reference_on_the_device() {
     let cases = fill_round_cases();
@@ -711,16 +616,17 @@ fn fill_round_matches_the_reference_on_the_device() {
         "the cases should include ties where the plugin departs from exact arithmetic"
     );
 
-    let differences = cases.differences.clone();
-    let lengths = cases.lengths.clone();
-    let steps = cases.steps.clone();
-    let actual = backend().build(FillRounds(cases));
+    let backend = backend();
+    let client = backend.client();
+    let results = eedi2_fill_round(client, &cases.differences, &cases.lengths, &cases.steps)
+        .expect("eedi2_fill_round should succeed");
+    let actual = read_f32(client, &results);
     assert_eq!(actual.len(), expected.len(), "every case should have a result");
 
     for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
-        let difference = differences[index];
-        let length = lengths[index];
-        let step = steps[index];
+        let difference = cases.differences[index];
+        let length = cases.lengths[index];
+        let step = cases.steps[index];
         assert_eq!(*got as i64, *want, "FILLROUND({difference}, {length}, {step})");
     }
 }
