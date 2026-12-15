@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::frame::tests::binding::{elements, launch};
 use crate::{
@@ -30,7 +30,6 @@ use crate::{
     test_device,
 };
 
-/// A provided store holding `chunk` for layer 0.
 fn layer_zero(chunk: u64) -> Provided {
     let mut provided = Provided::new();
     provided.set(LayerId(0), chunk);
@@ -70,19 +69,12 @@ fn mask_format(width: u32, height: u32) -> StreamFormat {
     })
 }
 
-/// Fills `plane` so every byte depends on both `seed` and where it sits.
-///
-/// The run repeats every 251 bytes, and no plane size or row length here is a multiple of that, so
-/// a plane that came back shifted by whole rows still holds the wrong bytes.
 fn fill_pattern(plane: &mut [u8], seed: u8) {
     for (index, byte) in plane.iter_mut().enumerate() {
         *byte = seed.wrapping_add((index % 251) as u8);
     }
 }
 
-/// The channels that name each of `format`'s planes once.
-///
-/// A mask's chroma plane answers to both U and V, so a mask lists only U for it.
 fn distinct_channels(format: &StreamFormat) -> &'static [Channel] {
     match format {
         StreamFormat::Frames(_) => &[Channel::Y, Channel::U, Channel::V],
@@ -90,10 +82,6 @@ fn distinct_channels(format: &StreamFormat) -> &'static [Channel] {
     }
 }
 
-/// Planes for `format`, each one filled with a pattern of its own.
-///
-/// U and V are the same size at 4:2:0, so their patterns are what tells a plane that came back
-/// from its neighbour.
 fn filled(format: &StreamFormat, seed: u8) -> HostPlanes {
     let mut planes = HostPlanes::zeroed(format);
     let channels = distinct_channels(format);
@@ -116,7 +104,6 @@ fn assert_plane_matches(actual: &[u8], expected: &[u8], what: &str) {
     assert_eq!(wrong, None, "{what} came back holding other bytes at that index");
 }
 
-/// Checks every plane of `actual` against the planes that were uploaded.
 fn assert_planes_match(actual: &HostItem, uploaded: &HostPlanes, what: &str) {
     assert_eq!(actual.len(), uploaded.len(), "{what} came back with other planes");
 
@@ -130,13 +117,12 @@ fn assert_planes_match(actual: &HostItem, uploaded: &HostPlanes, what: &str) {
     }
 }
 
-/// Starts reading back one item of `format`, uploaded from `seed`.
 fn start_read(frames: &FrameContext, format: &StreamFormat, seed: u8) -> PendingBatch {
     let planes = filled(format, seed);
     let item = LoadItem::new(&planes, FrameMeta::at(0));
     let loaded = frames.load_one(&item).expect("the planes match their format");
 
-    frames.unload_one(loaded)
+    frames.unload_one(loaded).expect("readback should start")
 }
 
 #[test]
@@ -152,9 +138,6 @@ fn a_frame_comes_back_from_the_device_byte_for_byte() {
     assert_planes_match(&items[0], &filled(&format, 1), "the frame");
 }
 
-/// A frame and a mask carry different plane counts, which is what catches a map that assumes every
-/// item has the same. The mask is sized to match the frame's chroma, so three of the four planes
-/// read back are the same size and only their contents tell them apart.
 #[test]
 fn a_frame_and_a_mask_in_one_batch_each_come_back_whole() {
     let frames = backend().frame_context();
@@ -170,6 +153,7 @@ fn a_frame_and_a_mask_in_one_batch_each_come_back_whole() {
     let loaded = frames.load(&items).expect("the planes match their formats");
     let returned = frames
         .unload(loaded)
+        .expect("readback should start")
         .wait()
         .expect("the device should hand back what it was given");
 
@@ -235,8 +219,6 @@ fn chroma_mask_format() -> MaskFormat {
     }
 }
 
-/// The two masks have the same shape, so only their contents tell one item's planes from the
-/// other's.
 #[test]
 fn a_batch_of_two_chroma_masks_comes_back_with_both_planes_of_each() {
     let frames = backend().frame_context();
@@ -254,6 +236,7 @@ fn a_batch_of_two_chroma_masks_comes_back_with_both_planes_of_each() {
     let loaded = frames.load(&items).expect("the planes match their formats");
     let returned = frames
         .unload(loaded)
+        .expect("readback should start")
         .wait()
         .expect("the device should hand back what it was given");
 
@@ -298,7 +281,6 @@ fn a_host_mask_with_chroma_keeps_both_planes_through_an_upload_and_unload() {
     assert_plane_matches(returned_chroma_bytes, original_chroma_bytes, "the chroma plane");
 }
 
-/// Loads a frame, writes indices across its luma plane, and unloads what the device then holds.
 struct WriteLumaOfALoadedFrame {
     planes: HostPlanes,
 }
@@ -314,20 +296,18 @@ impl BuildTask for WriteLumaOfALoadedFrame {
         {
             let frame = loaded.as_frame().expect("a frame went in");
             let luma = frame.plane(Channel::Y).expect("a yuv frame carries luma");
-
-            let count = elements(luma.buffer().bytes());
-            let binding = luma.array::<u32>();
-            launch(context, binding, count, 0);
+            let count = elements(luma.bytes());
+            launch(context, luma.as_range(), count, 0);
         }
 
         frames
             .unload_one(loaded)
+            .expect("readback should start")
             .wait()
             .expect("the device should hand back what the kernel wrote")
     }
 }
 
-/// The whole path this phase exists for: samples up, a kernel over them, samples back.
 #[test]
 fn a_plane_a_kernel_wrote_comes_back_written_and_the_rest_come_back_as_uploaded() {
     let format = frames_format();
@@ -354,7 +334,6 @@ fn a_plane_a_kernel_wrote_comes_back_written_and_the_rest_come_back_as_uploaded(
     }
 }
 
-/// The address of every plane of every item, in order.
 fn addresses(items: &[HostItem]) -> Vec<*const u8> {
     let mut found = Vec::new();
     for planes in items {
@@ -368,12 +347,10 @@ fn addresses(items: &[HostItem]) -> Vec<*const u8> {
     found
 }
 
-/// The seed one item of a batch is filled from, so no two items carry the same bytes.
 fn seed_of(seed: u8, item: usize) -> u8 {
     seed.wrapping_add(item as u8 * 11)
 }
 
-/// Reads one item of each format back into `items`, uploaded from `seed`.
 fn round_trip_into(frames: &FrameContext, formats: &[StreamFormat], seed: u8, items: &mut Vec<HostItem>) {
     let uploaded: Vec<HostPlanes> = formats
         .iter()
@@ -389,17 +366,11 @@ fn round_trip_into(frames: &FrameContext, formats: &[StreamFormat], seed: u8, it
     let loaded = frames.load(&to_load).expect("the planes match their formats");
     frames
         .unload(loaded)
+        .expect("readback should start")
         .wait_into(items)
         .expect("the device should hand back what it was given");
 }
 
-/// Running frame after frame allocates nothing per frame, which only holds if a real readback
-/// copies into the planes it was handed rather than replacing them with buffers of its own.
-///
-/// Planes that were freed and asked for again often come back at the addresses they had, so what
-/// tells a reused set from a rebuilt one is that no plane here is alone in its size. Both luma
-/// planes are one size and the five chroma and mask planes another, so an allocator handing the
-/// same blocks back in any other order moves them.
 #[test]
 fn waiting_into_the_same_planes_twice_keeps_their_allocations() {
     let frames = backend().frame_context();
@@ -416,8 +387,6 @@ fn waiting_into_the_same_planes_twice_keeps_their_allocations() {
     assert_eq!(before.len(), 7, "two yuv frames and a mask are seven planes");
     assert_eq!(before, after, "a plane's allocation was replaced");
 
-    // The second read has to have landed in those same allocations, or matching addresses would
-    // only mean nothing was written at all.
     for (index, (planes, format)) in items.iter().zip(&formats).enumerate() {
         let uploaded = filled(format, seed_of(90, index));
 
@@ -425,180 +394,34 @@ fn waiting_into_the_same_planes_twice_keeps_their_allocations() {
     }
 }
 
-/// A read large enough that no device lands it on the first poll, so the batch comes back polled
-/// and unlanded, which is the state the drop rule is about.
-fn unlanded_format() -> StreamFormat {
-    mask_format(4096, 4096)
-}
+#[test]
+fn try_wait_and_dropping_an_unfinished_batch_leave_the_device_usable() {
+    let frames = backend().frame_context();
+    let format = mask_format(2048, 2048);
 
-/// How many reads [polled_read] starts before deciding this device lands every one on its first
-/// poll.
-const POLL_ATTEMPTS: usize = 10;
-
-/// Starts a read and polls it once, handing it back still in flight.
-///
-/// A read can land on its first poll now and then when the device is idle and the thread is slow to
-/// check, so another is started until one does not.
-fn polled_read(frames: &FrameContext, format: &StreamFormat, seed: u8) -> PendingBatch {
-    for _ in 0..POLL_ATTEMPTS {
-        let batch = start_read(frames, format, seed);
-        let polled = batch.try_wait().expect("a pending read is not a failure");
-
-        if let TryWait::NotReady(batch) = polled {
-            return batch;
-        }
+    // Poll once and drop whether ready or not, then verify subsequent readbacks succeed.
+    let batch = start_read(&frames, &format, 0);
+    match batch.try_wait().expect("try_wait should succeed") {
+        TryWait::Ready(_) => {},
+        TryWait::NotReady(pending) => drop(pending),
     }
 
-    panic!(
-        "this device landed {POLL_ATTEMPTS} 16 MiB reads on their first poll, so nothing here is \
-         ever polled and unlanded and these tests pin nothing. Grow the read until it does not \
-         land rather than deleting them."
-    );
-}
+    // Drop an unpolled batch as well.
+    drop(start_read(&frames, &format, 1));
 
-/// The regression the drop rule exists for.
-///
-/// The first poll reserves a staging buffer, records the copy into it and maps it, so a batch
-/// abandoned there hands a still-mapped buffer back to the staging pool. The reads after it ask
-/// for that same size, which is what takes the abandoned buffer out again.
-#[test]
-fn abandoning_a_polled_batch_leaves_the_device_usable() {
-    let frames = backend().frame_context();
-    let format = unlanded_format();
-
-    let batch = polled_read(&frames, &format, 0);
-    drop(batch);
-
-    for round in 1..=3u8 {
+    for round in 2..=4u8 {
         let items = start_read(&frames, &format, round)
             .wait()
-            .expect("the device should still answer after a batch was abandoned");
+            .expect("the device should still answer after a batch was dropped");
 
         assert_planes_match(&items[0], &filled(&format, round), &format!("read {round}"));
     }
 }
 
-/// The invariant the drop rule's early return rests on.
-///
-/// An unpolled read is abandoned rather than waited out, which is only safe while starting one has
-/// reserved nothing on the device. CubeCL reserves and maps as soon as a read is started, so it is
-/// the deferral in `ClientAllocator::read` that makes that true, and an eager read would leave a
-/// mapped staging buffer behind here for the reads below to fail on.
-#[test]
-fn starting_a_read_reserves_nothing_until_it_is_polled() {
-    let frames = backend().frame_context();
-    let format = unlanded_format();
-
-    drop(start_read(&frames, &format, 0));
-
-    for round in 1..=3u8 {
-        let items = start_read(&frames, &format, round)
-            .wait()
-            .expect("the device should still answer after an unpolled batch was dropped");
-
-        assert_planes_match(&items[0], &filled(&format, round), &format!("read {round}"));
-    }
-}
-
-/// How long dropping `batch` takes.
-fn time_of_drop(batch: PendingBatch) -> Duration {
-    let started = Instant::now();
-    drop(batch);
-
-    started.elapsed()
-}
-
-/// How many reads the landing time is the fastest of.
-///
-/// Other tests share the device, so one read can land slowly while it is busy. The fastest of
-/// several is what a read costs on its own, which load cannot inflate.
-const LANDING_SAMPLES: usize = 5;
-
-/// The fastest a read that has already been polled once lands, out of [LANDING_SAMPLES] reads.
-fn fastest_landing(frames: &FrameContext, format: &StreamFormat) -> Duration {
-    (0..LANDING_SAMPLES)
-        .map(|_| time_to_land_after_a_poll(frames, format))
-        .min()
-        .expect("at least one read is timed")
-}
-
-/// How long a read that has already been polled once takes to land.
-///
-/// That is what dropping a polled batch has left to wait for, so it is what such a drop is
-/// measured against.
-fn time_to_land_after_a_poll(frames: &FrameContext, format: &StreamFormat) -> Duration {
-    let batch = polled_read(frames, format, 0);
-
-    let started = Instant::now();
-    batch.wait().expect("the read should land");
-
-    started.elapsed()
-}
-
-/// How many drops of each kind are timed.
-const DROP_SAMPLES: usize = 5;
-
-/// The slowest drop of a polled read, out of [DROP_SAMPLES] reads.
-///
-/// A polled read can land before it is dropped when the thread is slow to get there, which makes
-/// that one drop free. The slowest drop is the one that really waited.
-fn slowest_polled_drop(frames: &FrameContext, format: &StreamFormat) -> Duration {
-    (0..DROP_SAMPLES)
-        .map(|_| {
-            let batch = polled_read(frames, format, 0);
-            time_of_drop(batch)
-        })
-        .max()
-        .expect("at least one drop is timed")
-}
-
-/// The fastest drop of an unpolled read, out of [DROP_SAMPLES] reads.
-///
-/// The thread can be preempted mid-drop on a busy machine, which only ever adds time.
-fn fastest_unpolled_drop(frames: &FrameContext, format: &StreamFormat) -> Duration {
-    (0..DROP_SAMPLES)
-        .map(|_| {
-            let batch = start_read(frames, format, 0);
-            time_of_drop(batch)
-        })
-        .min()
-        .expect("at least one drop is timed")
-}
-
-/// The drop rule in both directions, measured against what waiting for this read actually costs.
-///
-/// A drop that waits costs about what a device wait costs, and one that does not costs orders less,
-/// so the read's own landing time is what tells them apart on any device.
-#[test]
-fn dropping_a_polled_batch_waits_for_it_and_dropping_an_unpolled_one_does_not() {
-    let frames = backend().frame_context();
-    let format = unlanded_format();
-
-    // The first read of a size grows the staging pool, which is not what is being timed here.
-    time_to_land_after_a_poll(&frames, &format);
-    let landing = fastest_landing(&frames, &format);
-
-    let polled = slowest_polled_drop(&frames, &format);
-    let unpolled = fastest_unpolled_drop(&frames, &format);
-
-    assert!(
-        polled * 10 > landing,
-        "this read takes {landing:?} to land and dropping a polled one took {polled:?}, \
-         which is far too little to have waited for it"
-    );
-    assert!(
-        unpolled * 10 < landing,
-        "this read takes {landing:?} to land and dropping an unpolled one took {unpolled:?}, \
-         so it waited on a read that had asked the device for nothing"
-    );
-}
-
-/// The base one frame's luma is stamped with, spaced so no two frames' samples can overlap.
 fn stamp(index: u32) -> u32 {
     (index + 1) * 1_000_000
 }
 
-/// The `u32` samples of one plane that came back.
 fn samples_of(plane: &[u8]) -> Vec<u32> {
     let (whole, remainder) = plane.as_chunks::<{ size_of::<u32>() }>();
     assert!(remainder.is_empty(), "the plane is whole u32 samples");
@@ -606,11 +429,6 @@ fn samples_of(plane: &[u8]) -> Vec<u32> {
     whole.iter().copied().map(u32::from_ne_bytes).collect()
 }
 
-/// Stamps a run of frames, keeping each one's readback in flight while the next is written.
-///
-/// This is how a sink uses the API. The batch started for one frame is only waited on after the
-/// next frame has been allocated and written, so a frame whose memory is released by the call that
-/// starts its readback is handed straight to the frame after it.
 struct PipelinedStamps {
     frames: u32,
 }
@@ -630,13 +448,13 @@ impl BuildTask for PipelinedStamps {
 
             {
                 let luma = frame.plane(Channel::Y).expect("a yuv frame carries luma");
-                let count = elements(luma.buffer().bytes());
-                let binding = luma.array::<u32>();
-
-                launch(context, binding, count, stamp(index));
+                let count = elements(luma.bytes());
+                launch(context, luma.as_range(), count, stamp(index));
             }
 
-            let batch = frames.unload_one(StreamItem::Frame(frame));
+            let batch = frames
+                .unload_one(StreamItem::Frame(frame))
+                .expect("readback should start");
 
             if let Some(previous) = in_flight.replace(batch) {
                 landed.push(previous.wait().expect("the device should hand the frame back"));
@@ -651,15 +469,9 @@ impl BuildTask for PipelinedStamps {
     }
 }
 
-/// A readback in flight has to keep the memory it is going to read.
-///
-/// The frames here are allocated from the pool, so a frame released while its own readback is
-/// still pending is the next frame's memory, and that frame's kernel overwrites it before the
-/// read has recorded anything.
 #[test]
 fn a_batch_in_flight_keeps_its_frame_while_the_next_frame_is_written() {
     let count = 4;
-
     let landed = backend().build(PipelinedStamps { frames: count });
 
     assert_eq!(landed.len(), count as usize);

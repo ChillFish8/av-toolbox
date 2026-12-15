@@ -18,6 +18,7 @@ members = [
     "thirdparty/bestsource",
     "thirdparty/vship",
 ]
+exclude = ["shaders"]
 
 [workspace.package]
 version = "0.2.1"
@@ -30,7 +31,9 @@ debug-assertions = true
 overflow-checks = true
 
 [workspace.dependencies]
+av-gpu-client = { git = "https://github.com/ChillFish8/av-denoise", tag = "v0.7.0-alpha3", default-features = false }
 bindgen = "0.73"
+bytemuck = { version = "1", features = ["derive"] }
 bytesize = "2.7"
 cc = "1.2"
 codespan-reporting = "0.13"

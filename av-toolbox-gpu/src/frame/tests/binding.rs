@@ -1,30 +1,18 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_gpu_client::{BufferRange, GpuClient};
 
 use crate::frame::format::{ChromaLocation, ColourInfo, FrameFormat, MaskChroma, MaskFormat};
 use crate::frame::gpu::FrameMeta;
 use crate::frame::layout::{Channel, FrameLayout, Subsampling};
 use crate::frame::sample::SampleFormat;
 use crate::memory::{RingGeometry, RingSpec};
-use crate::{Backend, BuildContext, BuildTask, test_device};
+use crate::test_kernels::dispatch_write_index;
+use crate::{Backend, BuildContext, BuildTask, test_device, workgroups_1d};
 
 /// A base no index into these buffers can reach, so a sample above it was never written again.
 const BASELINE: u32 = 1_000_000;
 
-/// Writes `base` plus each element's own index into `output`.
-///
-/// A wrong offset and a wrong length fail differently. An offset error moves where the run of
-/// indices lands, and a length error leaves a tail holding whatever was in it before.
-#[cube(launch_unchecked)]
-pub(crate) fn write_index(output: &mut [u32], base: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = base + ABSOLUTE_POS as u32;
-}
+/// Workgroup size used by `test_kernels::dispatch_write_index`.
+const WORKGROUP_X: u32 = 64;
 
 fn format() -> FrameFormat {
     FrameFormat {
@@ -45,28 +33,22 @@ pub(crate) const fn elements(bytes: usize) -> usize {
     bytes / size_of::<u32>()
 }
 
-fn read_back(client: &Client, handle: &Handle) -> Vec<u32> {
-    let bytes = client
-        .read_one(handle.clone())
-        .expect("the device should hand back what it was asked for");
+fn read_back_range(client: &GpuClient, range: BufferRange<'_>) -> Vec<u32> {
+    let pending = client.read_async_batch(&[range]).expect("readback should start");
+    let slices = pending.finish_bytes().expect("readback should finish");
 
-    u32::from_bytes(&bytes).to_vec()
+    bytemuck::pod_collect_to_vec(&slices[0])
 }
 
-/// Runs the kernel over `output`, sized from the context so the launch covers every element.
-pub(crate) fn launch(context: &BuildContext, output: BufferArg, count: usize, base: u32) {
+/// Runs `dispatch_write_index` over `output`, sized from the context so the launch covers every element.
+pub(crate) fn launch(context: &BuildContext, output: BufferRange<'_>, count: usize, base: u32) {
     let frames = context.frame_context();
-    let cubes = frames.cube_count(count);
-    let shape = frames.cube_dim();
+    let groups = frames.workgroups_for(count, WORKGROUP_X);
 
-    // Safety: `output` names no more elements than the buffer behind it holds, and the kernel
-    // writes nothing past the length it is given.
-    unsafe {
-        write_index::launch_unchecked(context.client(), cubes, shape, output, base);
-    }
+    dispatch_write_index(context.client(), output, base, count as u32, groups)
+        .expect("dispatch_write_index should succeed");
 }
 
-/// Writes indices into a fresh frame's luma plane and hands its samples back.
 struct WriteLuma;
 
 impl BuildTask for WriteLuma {
@@ -77,82 +59,50 @@ impl BuildTask for WriteLuma {
         let frame = frames.alloc_frame(&format(), FrameMeta::at(0));
         let luma = frame.plane(Channel::Y).expect("a yuv frame carries luma");
 
-        let count = elements(luma.buffer().bytes());
-        let binding = luma.array::<u32>();
-        launch(context, binding, count, 0);
+        let count = elements(luma.bytes());
+        launch(context, luma.as_range(), count, 0);
 
-        read_back(context.client(), luma.buffer().handle())
+        context
+            .client()
+            .read::<u32>(luma.gpu_buffer())
+            .expect("readback should succeed")
     }
 }
 
-/// The width of the plane [WriteOversizedPlane] writes.
-const OVERSIZED_WIDTH: usize = 8192;
+struct WriteSpreadPlane;
 
-/// The most memory the oversized plane may take, so a device with a huge axis limit fails the
-/// test rather than the allocation.
-const OVERSIZED_MAX_BYTES: usize = 1 << 30;
-
-/// A plane with more cubes in it than a device takes on one axis of a launch.
-///
-/// Its height is grown until its `u32` elements need one cube more than `axis_limit`, counted in
-/// cubes of `units_per_cube`, since the cube size and the limit both vary by device.
-fn oversized_format(units_per_cube: usize, axis_limit: usize) -> MaskFormat {
-    let elements_needed = (axis_limit + 1) * units_per_cube;
-    let bytes_needed = elements_needed * size_of::<u32>();
-
-    assert!(
-        bytes_needed <= OVERSIZED_MAX_BYTES,
-        "this device takes {axis_limit} cubes of {units_per_cube} units on one axis, so a plane \
-         that overruns it needs {bytes_needed} bytes, more than this test allows itself",
-    );
-
-    let height = bytes_needed.div_ceil(OVERSIZED_WIDTH);
-
-    MaskFormat {
-        frame_rate: None,
-        width: OVERSIZED_WIDTH as u32,
-        height: height as u32,
-        sample: SampleFormat::U8,
-        chroma: None,
-    }
-}
-
-/// Writes indices across a plane too large for a single-axis launch.
-///
-/// It hands back how many elements the plane holds and the samples that came back.
-struct WriteOversizedPlane;
-
-impl BuildTask for WriteOversizedPlane {
+impl BuildTask for WriteSpreadPlane {
     type Output = (usize, Vec<u32>);
 
     fn run(self, context: &BuildContext) -> Self::Output {
         let frames = context.frame_context();
-        let units_per_cube = frames.cube_dim().num_elems() as usize;
-        let limit = frames.capabilities().max_cube_count.0 as usize;
-        let format = oversized_format(units_per_cube, limit);
-
+        let format = MaskFormat {
+            frame_rate: None,
+            width: 512,
+            height: 64,
+            sample: SampleFormat::U8,
+            chroma: None,
+        };
         let mask = frames.alloc_mask(&format, FrameMeta::at(0));
         let plane = mask.plane();
-        let count = elements(plane.buffer().bytes());
-        let cubes = count.div_ceil(units_per_cube);
+        let count = elements(plane.bytes());
 
-        assert!(
-            cubes > limit,
-            "this plane is {cubes} cubes of {units_per_cube} units, which fits the first axis \
-             limit of {limit}, so the launch below never spreads and this test pins nothing",
-        );
+        // Force multi-axis spreading with a tight synthetic cap so 2D dispatch runs on every GPU.
+        let groups = workgroups_1d(count, WORKGROUP_X, [16, 16, 1]);
+        assert!(groups[1] > 1, "expected 2D spread groups, got {groups:?}");
 
-        let binding = plane.array::<u32>();
-        launch(context, binding, count, 0);
+        dispatch_write_index(context.client(), plane.as_range(), 0, count as u32, groups)
+            .expect("2D spread dispatch should succeed");
 
-        let samples = read_back(context.client(), plane.buffer().handle());
+        let samples = context
+            .client()
+            .read::<u32>(plane.gpu_buffer())
+            .expect("readback should succeed");
 
         (count, samples)
     }
 }
 
-/// Fills a whole ring, rewrites one slot's luma through that slot's own binding, then hands every
-/// slot's luma back.
 struct WriteMiddleSlot;
 
 impl BuildTask for WriteMiddleSlot {
@@ -166,29 +116,71 @@ impl BuildTask for WriteMiddleSlot {
         });
 
         let total = elements(ring.geometry().total_bytes());
-        let handle = ring.whole().clone();
-
-        // Safety: the length is the ring's own byte count divided by the element size.
-        let whole = unsafe { BufferArg::from_raw_parts(handle, total) };
-        launch(context, whole, total, BASELINE);
+        launch(context, ring.whole_range(), total, BASELINE);
 
         let middle = ring.slot_plane(1, Channel::Y).expect("the ring carries luma");
-        let count = elements(middle.buffer().bytes());
-        let binding = middle.array::<u32>();
-        launch(context, binding, count, 0);
+        let count = elements(middle.bytes());
+        launch(context, middle.as_range(), count, 0);
 
         let mut slots = Vec::with_capacity(ring.slots());
         for slot in 0..ring.slots() {
             let luma = ring.slot_plane(slot, Channel::Y).expect("the ring carries luma");
-
-            slots.push(read_back(context.client(), luma.buffer().handle()));
+            slots.push(read_back_range(context.client(), luma.as_read_range()));
         }
 
         (ring.geometry().clone(), slots)
     }
 }
 
-/// Writes a mask's full plane, adds a chroma plane and writes that, then hands both back.
+struct WriteOddSizedRingPlane;
+
+impl BuildTask for WriteOddSizedRingPlane {
+    type Output = (Vec<u8>, Vec<u8>);
+
+    fn run(self, context: &BuildContext) -> Self::Output {
+        let frames = context.frame_context();
+        let odd_format = FrameFormat {
+            width: 10,
+            height: 10,
+            layout: FrameLayout::Yuv {
+                subsampling: Subsampling::Yuv420,
+            },
+            sample: SampleFormat::U8,
+            colour: ColourInfo::default(),
+            frame_rate: None,
+            field_order: None,
+        };
+        let ring = frames.ring(RingSpec {
+            slots: 2,
+            format: odd_format,
+        });
+
+        let chroma = ring.slot_plane(1, Channel::U).expect("the ring carries U");
+        assert_eq!(chroma.bytes(), 25, "10x10 YUV420 chroma plane is 25 bytes");
+
+        // Binding rounds up to 4-byte words (28 bytes) inside the aligned slot.
+        let range = chroma.as_range();
+        assert_eq!(range.bytes, 28);
+        let words = elements(range.bytes as usize);
+        launch(context, range, words, 10);
+
+        let exact = context
+            .client()
+            .read_async_batch(&[chroma.as_read_range()])
+            .expect("exact odd-byte readback starts")
+            .finish_bytes()
+            .expect("exact odd-byte readback finishes");
+
+        let mut expected_words = Vec::with_capacity(words);
+        for index in 0..words as u32 {
+            expected_words.push(10 + index);
+        }
+        let expected_bytes: Vec<u8> = bytemuck::cast_slice(&expected_words)[..25].to_vec();
+
+        (exact[0].clone(), expected_bytes)
+    }
+}
+
 struct WriteAddedChroma;
 
 impl BuildTask for WriteAddedChroma {
@@ -209,25 +201,23 @@ impl BuildTask for WriteAddedChroma {
         };
 
         let meta = FrameMeta::at(0);
-
         let mask = frames.alloc_mask(&format, meta);
-        let full_bytes = mask.plane().buffer().bytes();
-        let full_count = elements(full_bytes);
-        let full_binding = mask.plane().array::<u32>();
-        launch(context, full_binding, full_count, BASELINE);
+        let full_count = elements(mask.plane().bytes());
+        launch(context, mask.plane().as_range(), full_count, BASELINE);
 
         let mask = frames.add_chroma(mask, chroma);
         let chroma_plane = mask.chroma_plane().expect("chroma was added");
-        let chroma_bytes = chroma_plane.buffer().bytes();
-        let chroma_count = elements(chroma_bytes);
-        let chroma_binding = chroma_plane.array::<u32>();
-        launch(context, chroma_binding, chroma_count, 0);
+        let chroma_count = elements(chroma_plane.bytes());
+        launch(context, chroma_plane.as_range(), chroma_count, 0);
 
-        let client = context.client();
-        let full_handle = mask.plane().buffer().handle();
-        let chroma_handle = chroma_plane.buffer().handle();
-        let full = read_back(client, full_handle);
-        let chroma = read_back(client, chroma_handle);
+        let full = context
+            .client()
+            .read::<u32>(mask.plane().gpu_buffer())
+            .expect("full readback should succeed");
+        let chroma = context
+            .client()
+            .read::<u32>(chroma_plane.gpu_buffer())
+            .expect("chroma readback should succeed");
 
         (full, chroma)
     }
@@ -246,11 +236,9 @@ fn a_kernel_writes_every_sample_a_plane_binding_names() {
     assert_eq!(samples, expected, "the launch did not cover the whole plane");
 }
 
-/// The case the spread across cube count axes exists for. A launch piled onto one axis is refused
-/// by the device rather than producing wrong samples, so this fails as a panic from the launch.
 #[test]
-fn a_kernel_covers_a_plane_too_large_for_a_single_axis_launch() {
-    let (count, samples) = backend().build(WriteOversizedPlane);
+fn a_kernel_covers_a_plane_with_2d_spread_workgroups() {
+    let (count, samples) = backend().build(WriteSpreadPlane);
 
     let wrong = samples
         .iter()
@@ -258,11 +246,9 @@ fn a_kernel_covers_a_plane_too_large_for_a_single_axis_launch() {
         .find(|(index, sample)| **sample != *index as u32);
 
     assert_eq!(samples.len(), count);
-    assert_eq!(wrong, None, "the launch did not cover the whole plane");
+    assert_eq!(wrong, None, "the 2D spread launch did not cover the whole plane");
 }
 
-/// The case the ring's offset arithmetic exists for. A binding covering the whole allocation would
-/// overwrite its neighbours, and one carrying the wrong offset would land on the wrong slot.
 #[test]
 fn a_kernel_writing_one_ring_slot_leaves_the_others_alone() {
     let (geometry, slots) = backend().build(WriteMiddleSlot);
@@ -279,7 +265,14 @@ fn a_kernel_writing_one_ring_slot_leaves_the_others_alone() {
     }
 }
 
-/// A chroma plane added to a mask is memory of its own, so writing it leaves the full plane alone.
+#[test]
+fn an_odd_sized_ring_slot_plane_binds_and_reads_back_cleanly() {
+    let (actual, expected) = backend().build(WriteOddSizedRingPlane);
+
+    assert_eq!(actual.len(), 25);
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn a_chroma_plane_added_to_a_mask_binds_apart_from_its_full_plane() {
     let (full, chroma) = backend().build(WriteAddedChroma);

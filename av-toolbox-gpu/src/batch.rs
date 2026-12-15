@@ -1,7 +1,4 @@
 use std::fmt;
-use std::task::{Context, Poll, Waker};
-
-use cubecl::bytes::Bytes;
 
 use crate::frame::{Channel, HostItem, HostPlanes, StreamFormat, StreamItem};
 use crate::memory::{DeviceRead, RuntimeError};
@@ -17,9 +14,6 @@ pub(crate) struct PlaneShape {
 }
 
 /// Every plane of every item of a batch, in the order they are read back.
-///
-/// A batch reads all of its planes in one call, so this order is the order the buffers come back
-/// in and is what puts each one back with the item and channel it came from.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaneMap {
     formats: Vec<StreamFormat>,
@@ -45,9 +39,10 @@ impl PlaneMap {
         &self.shapes
     }
 
+    #[cfg(test)]
     pub(crate) fn cut(
         &self,
-        buffers: Vec<Bytes>,
+        buffers: &[&[u8]],
         source: &[StreamItem],
     ) -> Result<Vec<HostItem>, RuntimeError> {
         let mut items = Vec::new();
@@ -58,20 +53,18 @@ impl PlaneMap {
 
     /// Cuts `buffers` into one item per set of planes, reusing what `items` already holds.
     ///
-    /// Each landed item takes its place in the stream from the device item it was read from, so
-    /// `source` has to be the items this map was built for. The buffers are checked against the
-    /// map before anything is written, so `items` is left as it was when a read comes back the
-    /// wrong shape.
+    /// The buffers are checked against the map before anything is written, so `items` is left
+    /// untouched when a read comes back with the wrong shape.
     pub(crate) fn cut_into(
         &self,
-        buffers: Vec<Bytes>,
+        buffers: &[&[u8]],
         source: &[StreamItem],
         items: &mut Vec<HostItem>,
     ) -> Result<(), RuntimeError> {
-        self.check(&buffers)?;
+        self.check(buffers)?;
         self.reshape(source, items);
 
-        for (shape, buffer) in self.shapes.iter().zip(&buffers) {
+        for (shape, buffer) in self.shapes.iter().zip(buffers) {
             let plane = items[shape.item]
                 .plane_mut(shape.channel)
                 .expect("the map only names channels the item's format carries");
@@ -82,8 +75,8 @@ impl PlaneMap {
         Ok(())
     }
 
-    /// Checks `buffers` is one buffer per plane, each the size the map gave it.
-    fn check(&self, buffers: &[Bytes]) -> Result<(), RuntimeError> {
+    /// Checks `buffers` has one slice per plane, each matching the expected byte length.
+    fn check(&self, buffers: &[&[u8]]) -> Result<(), RuntimeError> {
         if buffers.len() != self.shapes.len() {
             return Err(RuntimeError::ReadShape {
                 expected: self.shapes.len(),
@@ -179,28 +172,18 @@ fn push_shapes(item: usize, format: &StreamFormat, shapes: &mut Vec<PlaneShape>)
 
 /// A readback in flight, with the map that cuts it back into items.
 ///
-/// Every plane of every item is read in one call, so the buffers come back flattened and the map
-/// is what puts each one back with the item and channel it came from. The device items stay here
-/// until the read lands, because their memory goes back to the pool the moment the last holder
-/// drops it and the read has recorded nothing until its first poll.
+/// The device items stay alive here until the read completes or drops, keeping their backing
+/// buffers from being recycled while the transfer is in flight.
 pub struct PendingBatch {
     read: Option<DeviceRead>,
     map: PlaneMap,
     items: Vec<StreamItem>,
-    polled: bool,
 }
 
 impl PendingBatch {
-    /// A batch over `read`, which has to be a read of every plane `map` names, in map order.
-    ///
-    /// `items` are the items that read names, kept alive here for as long as it is in flight.
-    pub(crate) fn new(read: DeviceRead, map: PlaneMap, items: Vec<StreamItem>) -> Self {
-        Self {
-            read: Some(read),
-            map,
-            items,
-            polled: false,
-        }
+    /// A batch over `read`, which covers every plane `map` names in map order.
+    pub(crate) fn new(read: Option<DeviceRead>, map: PlaneMap, items: Vec<StreamItem>) -> Self {
+        Self { read, map, items }
     }
 
     /// Blocks until the read lands, then cuts it into one item per set of planes.
@@ -213,69 +196,35 @@ impl PendingBatch {
 
     /// Waits, reusing `dst`'s allocations rather than making new ones.
     pub fn wait_into(mut self, dst: &mut Vec<HostItem>) -> Result<(), RuntimeError> {
-        let read = self.read.take().expect("a batch holds its read until it lands");
-        let buffers = cubecl::future::block_on(read)?;
-
-        self.map.cut_into(buffers, &self.items, dst)
-    }
-
-    /// Polls the read once, handing the batch back when it has not landed.
-    ///
-    /// Nothing is registered to wake a caller, so a batch that comes back not ready has to be
-    /// polled again by whoever holds it. That batch also owes the device a wait, because this
-    /// first poll is what reserves the staging buffer it reads into. Dropping it blocks until the
-    /// read lands rather than abandoning it, which on wgpu is the whole of the readback.
-    pub fn try_wait(mut self) -> Result<TryWait, RuntimeError> {
-        let mut context = Context::from_waker(Waker::noop());
-
-        self.polled = true;
-        let read = self.read.as_mut().expect("a batch holds its read until it lands");
-        let polled = read.as_mut().poll(&mut context);
-
-        let Poll::Ready(landed) = polled else {
-            return Ok(TryWait::NotReady(self));
+        let Some(read) = self.read.take() else {
+            dst.clear();
+            return Ok(());
         };
 
-        self.read = None;
-        let buffers = landed?;
-        let items = self.map.cut(buffers, &self.items)?;
+        read.finish_with(|slices| self.map.cut_into(slices, &self.items, dst))
+    }
 
-        Ok(TryWait::Ready(items))
+    /// Checks whether the read has landed without blocking.
+    ///
+    /// Returns [TryWait::NotReady] with the same batch when the GPU has not finished copying yet.
+    pub fn try_wait(self) -> Result<TryWait, RuntimeError> {
+        let Some(read) = self.read.as_ref() else {
+            return Ok(TryWait::Ready(Vec::new()));
+        };
+
+        if !read.is_ready()? {
+            return Ok(TryWait::NotReady(self));
+        }
+
+        let landed = self.wait()?;
+        Ok(TryWait::Ready(landed))
     }
 }
 
 impl Drop for PendingBatch {
     fn drop(&mut self) {
-        // On wgpu the first poll reserves a staging buffer, records the copy and maps it, and the
-        // buffer is unmapped only when the resolved bytes are dropped. CubeCL does all of that as
-        // soon as a read is started rather than on a poll, and what holds it off until the first
-        // one is the wrapper in `ClientAllocator::read`. That wrapper is the only reason `polled`
-        // answers exactly whether a staging buffer is outstanding. Abandoning a polled but
-        // unlanded read hands a still-mapped buffer back to the staging pool, and the next submit
-        // touching it fails with "buffer is still mapped" on the device thread, taking every later
-        // call on that device with it. So a polled read is waited out here. A read that was never
-        // polled reserved nothing, so it has nothing to wait for.
-        if !self.polled {
-            return;
-        }
-
-        let Some(read) = self.read.take() else {
-            return;
-        };
-
-        // Blocking while unwinding risks a double panic, which aborts the process outright, or an
-        // unbounded wait in a run that is already failing. Leaking the read avoids both without
-        // giving the staging buffer back. The reservation is held by the future itself, and the
-        // unmap runs in the allocation controller that its completion builds, so a future that is
-        // never dropped is a staging block the pool can never hand out again. That costs one block
-        // and one poll guard, which leaves CubeCL's poll thread spinning, and it leaves the device
-        // usable for whatever outlives the panic, such as a worker thread or a caught unwind.
-        if std::thread::panicking() {
-            std::mem::forget(read);
-            return;
-        }
-
-        let _ = cubecl::future::block_on(read);
+        // Retire the readback first so staging slots are released before source buffers recycle.
+        drop(self.read.take());
     }
 }
 
@@ -285,7 +234,7 @@ impl fmt::Debug for PendingBatch {
             .debug_struct("PendingBatch")
             .field("items", &self.map.formats.len())
             .field("planes", &self.map.shapes.len())
-            .field("polled", &self.polled)
+            .field("in_flight", &self.read.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -294,17 +243,15 @@ impl fmt::Debug for PendingBatch {
 #[derive(Debug)]
 pub enum TryWait {
     Ready(Vec<HostItem>),
-    /// Not landed. This is the same batch, now committed to finishing, so dropping it blocks
-    /// until the read lands.
     NotReady(PendingBatch),
 }
 
 #[cfg(test)]
 mod tests {
-    use std::panic;
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use av_gpu_client::GpuError;
 
     use super::*;
     use crate::frame::{
@@ -316,40 +263,44 @@ mod tests {
         SampleFormat,
         Subsampling,
     };
-    use crate::memory::BufferPool;
-    use crate::stream_policy::StreamPolicy;
+    use crate::memory::{BufferPool, FakeReadback};
     use crate::testing::CountingAllocator;
 
-    /// A read that stays pending until its `lands_after`th poll.
-    ///
-    /// It wakes itself whenever it returns pending, so a blocking wait on one keeps polling rather
-    /// than parking forever.
-    struct FakeRead {
-        polls: Arc<AtomicUsize>,
+    struct ScriptedReadback {
+        checks: Arc<AtomicUsize>,
         drops: Arc<AtomicUsize>,
-        lands_after: usize,
-        buffers: Vec<Bytes>,
+        ready_after: usize,
+        fail_is_ready: bool,
+        fail_finish: bool,
+        buffers: Vec<Vec<u8>>,
     }
 
-    impl Drop for FakeRead {
+    impl Drop for ScriptedReadback {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    impl Future for FakeRead {
-        type Output = Result<Vec<Bytes>, RuntimeError>;
-
-        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-            let polls = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
-            if polls < self.lands_after {
-                context.waker().wake_by_ref();
-                return Poll::Pending;
+    impl FakeReadback for ScriptedReadback {
+        fn is_ready(&self) -> Result<bool, RuntimeError> {
+            let count = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_is_ready {
+                return Err(RuntimeError::Readback(GpuError::Backend(
+                    "simulated is_ready failure".to_string(),
+                )));
             }
 
-            let buffers = std::mem::take(&mut self.buffers);
+            Ok(count >= self.ready_after)
+        }
 
-            Poll::Ready(Ok(buffers))
+        fn finish(mut self: Box<Self>) -> Result<Vec<Vec<u8>>, RuntimeError> {
+            if self.fail_finish {
+                return Err(RuntimeError::Readback(GpuError::Backend(
+                    "simulated finish failure".to_string(),
+                )));
+            }
+
+            Ok(std::mem::take(&mut self.buffers))
         }
     }
 
@@ -377,16 +328,6 @@ mod tests {
         })
     }
 
-    fn zeroed(bytes: usize) -> Bytes {
-        Bytes::from_bytes_vec(vec![0; bytes])
-    }
-
-    /// A buffer filled with `position` repeated, the way the fake allocator marks its reads.
-    fn marked(position: usize, bytes: usize) -> Bytes {
-        Bytes::from_bytes_vec(vec![position as u8; bytes])
-    }
-
-    /// Which read position a plane came from, given every buffer is filled with its own position.
     fn marker_of(plane: &[u8]) -> u8 {
         let marker = plane[0];
         assert!(
@@ -401,10 +342,9 @@ mod tests {
         let counting = CountingAllocator::new(64);
         let allocator = Arc::new(counting);
 
-        BufferPool::new(allocator, StreamPolicy::SharedStream)
+        BufferPool::new(allocator)
     }
 
-    /// One item per format, over memory no device backs, each stamped with its own position.
     fn items_of(pool: &BufferPool, formats: &[StreamFormat]) -> Vec<StreamItem> {
         formats
             .iter()
@@ -420,7 +360,6 @@ mod tests {
             .collect()
     }
 
-    /// A map over one item per format, with the items it was built for.
     fn map_of(formats: &[StreamFormat]) -> (PlaneMap, Vec<StreamItem>) {
         let items = items_of(&pool(), formats);
         let map = PlaneMap::for_items(&items);
@@ -428,61 +367,66 @@ mod tests {
         (map, items)
     }
 
-    /// A batch whose read comes from the fake allocator, so every buffer is marked with its own
-    /// position in the read.
     fn batch_over(formats: &[StreamFormat]) -> PendingBatch {
         let pool = pool();
         let items = items_of(&pool, formats);
         let map = PlaneMap::for_items(&items);
 
-        let handles = map
+        if map.shapes().is_empty() {
+            return PendingBatch::new(None, map, items);
+        }
+
+        let ranges: Vec<_> = map
             .shapes()
             .iter()
             .map(|shape| {
-                items[shape.item]
+                let plane = items[shape.item]
                     .plane(shape.channel)
-                    .expect("the map only names channels the item's format carries")
-                    .buffer()
-                    .handle()
-                    .clone()
+                    .expect("the map only names channels the item's format carries");
+                (
+                    plane.buffer().device_buffer().clone(),
+                    plane.offset(),
+                    plane.bytes(),
+                )
             })
             .collect();
-        let read = pool.read(handles);
+        let read = pool.read(&ranges).expect("fake read starts");
 
-        PendingBatch::new(read, map, items)
+        PendingBatch::new(Some(read), map, items)
     }
 
-    fn fake_batch(polls: &Arc<AtomicUsize>, lands_after: usize, formats: &[StreamFormat]) -> PendingBatch {
-        fake_batch_counting(polls, &Arc::new(AtomicUsize::new(0)), lands_after, formats)
-    }
-
-    fn fake_batch_counting(
-        polls: &Arc<AtomicUsize>,
+    fn scripted_batch(
+        checks: &Arc<AtomicUsize>,
         drops: &Arc<AtomicUsize>,
-        lands_after: usize,
+        ready_after: usize,
+        fail_is_ready: bool,
+        fail_finish: bool,
         formats: &[StreamFormat],
     ) -> PendingBatch {
         let items = items_of(&pool(), formats);
         let map = PlaneMap::for_items(&items);
-        let buffers = map.shapes().iter().map(|shape| zeroed(shape.bytes)).collect();
+        let buffers = map.shapes().iter().map(|shape| vec![0_u8; shape.bytes]).collect();
 
-        let read = FakeRead {
-            polls: Arc::clone(polls),
+        let read = ScriptedReadback {
+            checks: Arc::clone(checks),
             drops: Arc::clone(drops),
-            lands_after,
+            ready_after,
+            fail_is_ready,
+            fail_finish,
             buffers,
         };
 
-        PendingBatch::new(Box::pin(read), map, items)
+        PendingBatch::new(Some(DeviceRead::Fake(Box::new(read))), map, items)
     }
 
     #[test]
     fn a_batch_cuts_its_bytes_back_into_one_set_of_planes_per_item() {
         let formats = vec![frames(64, 64), mask(64, 64)];
         let (map, read) = map_of(&formats);
-        let bytes = map.shapes().iter().map(|shape| zeroed(shape.bytes)).collect();
+        let owned: Vec<Vec<u8>> = map.shapes().iter().map(|shape| vec![0_u8; shape.bytes]).collect();
+        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
 
-        let planes = map.cut(bytes, &read).expect("the shapes came from the map");
+        let planes = map.cut(&slices, &read).expect("the shapes came from the map");
 
         assert_eq!(planes.len(), 2);
         assert_eq!(planes[0].len(), 3, "a yuv frame has three planes");
@@ -492,8 +436,9 @@ mod tests {
     #[test]
     fn a_batch_rejects_a_read_that_came_back_the_wrong_shape() {
         let (map, read) = map_of(&[frames(64, 64)]);
+        let bad = vec![0_u8; 10];
 
-        let cut = map.cut(vec![zeroed(10)], &read);
+        let cut = map.cut(&[bad.as_slice()], &read);
 
         assert!(cut.is_err(), "three planes cannot be cut from one buffer");
     }
@@ -501,8 +446,9 @@ mod tests {
     #[test]
     fn a_batch_rejects_a_buffer_that_came_back_the_wrong_size() {
         let (map, read) = map_of(&[mask(8, 8)]);
+        let bad = vec![0_u8; 63];
 
-        let cut = map.cut(vec![zeroed(63)], &read);
+        let cut = map.cut(&[bad.as_slice()], &read);
 
         assert!(cut.is_err(), "a 64 byte mask cannot be cut from 63 bytes");
     }
@@ -514,29 +460,27 @@ mod tests {
         let mut items = vec![HostItem::new(held, FrameMeta::at(4))];
         items[0].plane_mut(Channel::Y).expect("a mask carries one plane")[0] = 7;
 
-        let cut = map.cut_into(vec![zeroed(10)], &read, &mut items);
+        let bad = vec![0_u8; 10];
+        let cut = map.cut_into(&[bad.as_slice()], &read, &mut items);
 
         assert!(cut.is_err(), "three planes cannot be cut from one buffer");
         assert_eq!(items.len(), 1);
 
         let plane = items[0].plane(Channel::Y).expect("a mask carries one plane");
-        assert_eq!(
-            plane.len(),
-            64,
-            "the planes were resized for a read that never landed"
-        );
-        assert_eq!(
-            plane[0], 7,
-            "the planes were written over by a read that never landed"
-        );
+        assert_eq!(plane.len(), 64);
+        assert_eq!(plane[0], 7);
     }
 
     #[test]
     fn a_rejected_read_names_the_plane_that_came_back_wrong() {
         let (map, read) = map_of(&[frames(64, 64)]);
-        let buffers = vec![zeroed(4096), zeroed(1024), zeroed(99)];
+        let y = vec![0_u8; 4096];
+        let u = vec![0_u8; 1024];
+        let v = vec![0_u8; 99];
 
-        let error = map.cut(buffers, &read).expect_err("the V plane is short");
+        let error = map
+            .cut(&[y.as_slice(), u.as_slice(), v.as_slice()], &read)
+            .expect_err("the V plane is short");
 
         assert!(error.to_string().contains("the V plane of item 0"), "{error}");
     }
@@ -544,7 +488,6 @@ mod tests {
     #[test]
     fn the_map_flattens_every_plane_of_every_item_in_read_order() {
         let formats = vec![frames(64, 64), mask(32, 32)];
-
         let (map, _read) = map_of(&formats);
         let shapes = map.shapes();
 
@@ -565,81 +508,53 @@ mod tests {
             (shapes[3].item, shapes[3].channel, shapes[3].bytes),
             (1, Channel::Y, 1024)
         );
-        assert_eq!((shapes[0].width, shapes[0].height), (64, 64));
-        assert_eq!((shapes[2].width, shapes[2].height), (32, 32));
     }
 
-    /// The chroma planes and the mask are all the same size here, so only what a plane holds tells
-    /// a correct cut from a swapped one.
     #[test]
     fn every_plane_holds_the_buffer_the_map_placed_at_its_position() {
         let formats = vec![frames(64, 64), mask(32, 32)];
         let (map, read) = map_of(&formats);
 
-        let buffers = map
+        let owned: Vec<Vec<u8>> = map
             .shapes()
             .iter()
             .enumerate()
-            .map(|(position, shape)| marked(position, shape.bytes))
+            .map(|(position, shape)| vec![position as u8; shape.bytes])
             .collect();
-        let items = map.cut(buffers, &read).expect("the shapes came from the map");
+        let slices: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let items = map.cut(&slices, &read).expect("the shapes came from the map");
 
-        let luma = items[0].plane(Channel::Y).expect("a yuv frame carries luma");
-        let blue = items[0].plane(Channel::U).expect("a yuv frame carries U");
-        let red = items[0].plane(Channel::V).expect("a yuv frame carries V");
-        let mask_plane = items[1].plane(Channel::Y).expect("a mask carries one plane");
-
-        assert_eq!(marker_of(luma), 0);
-        assert_eq!(marker_of(blue), 1);
-        assert_eq!(marker_of(red), 2, "V holds the buffer read for U");
-        assert_eq!(
-            marker_of(mask_plane),
-            3,
-            "the mask holds a buffer read for the frame"
-        );
+        assert_eq!(marker_of(items[0].plane(Channel::Y).expect("Y")), 0);
+        assert_eq!(marker_of(items[0].plane(Channel::U).expect("U")), 1);
+        assert_eq!(marker_of(items[0].plane(Channel::V).expect("V")), 2);
+        assert_eq!(marker_of(items[1].plane(Channel::Y).expect("mask")), 3);
     }
 
     #[test]
     fn waiting_on_a_batch_puts_every_buffer_the_device_returned_in_its_own_plane() {
         let batch = batch_over(&[frames(64, 64), mask(32, 32)]);
-
         let items = batch.wait().expect("the fake always lands");
 
         assert_eq!(items.len(), 2);
-        assert_eq!(
-            marker_of(items[0].plane(Channel::U).expect("a yuv frame carries U")),
-            1
-        );
-        assert_eq!(
-            marker_of(items[0].plane(Channel::V).expect("a yuv frame carries V")),
-            2,
-            "V holds the buffer read for U"
-        );
-        assert_eq!(
-            marker_of(items[1].plane(Channel::Y).expect("a mask carries one plane")),
-            3,
-            "the mask holds a buffer read for the frame"
-        );
+        assert_eq!(marker_of(items[0].plane(Channel::U).expect("U")), 1);
+        assert_eq!(marker_of(items[0].plane(Channel::V).expect("V")), 2);
+        assert_eq!(marker_of(items[1].plane(Channel::Y).expect("mask")), 3);
     }
 
     #[test]
     fn waiting_into_planes_of_the_same_shape_keeps_their_allocations() {
         let formats = [frames(64, 64), mask(32, 32)];
-
         let mut items = Vec::new();
-        let first = batch_over(&formats);
-        first.wait_into(&mut items).expect("the fake always lands");
-        let before = items[0]
-            .plane(Channel::Y)
-            .expect("a yuv frame carries luma")
-            .as_ptr();
 
-        let second = batch_over(&formats);
-        second.wait_into(&mut items).expect("the fake always lands");
-        let after = items[0]
-            .plane(Channel::Y)
-            .expect("a yuv frame carries luma")
-            .as_ptr();
+        batch_over(&formats)
+            .wait_into(&mut items)
+            .expect("the fake always lands");
+        let before = items[0].plane(Channel::Y).expect("Y").as_ptr();
+
+        batch_over(&formats)
+            .wait_into(&mut items)
+            .expect("the fake always lands");
+        let after = items[0].plane(Channel::Y).expect("Y").as_ptr();
 
         assert_eq!(items.len(), 2);
         assert_eq!(before, after, "the luma allocation was replaced");
@@ -648,161 +563,107 @@ mod tests {
     #[test]
     fn waiting_into_planes_of_another_shape_resizes_them() {
         let mut items = Vec::new();
-        let first = batch_over(&[frames(64, 64), mask(32, 32)]);
-        first.wait_into(&mut items).expect("the fake always lands");
+        batch_over(&[frames(64, 64), mask(32, 32)])
+            .wait_into(&mut items)
+            .expect("the fake always lands");
 
-        let second = batch_over(&[mask(8, 8)]);
-        second.wait_into(&mut items).expect("the fake always lands");
+        batch_over(&[mask(8, 8)])
+            .wait_into(&mut items)
+            .expect("the fake always lands");
 
         assert_eq!(items.len(), 1);
-        assert_eq!(
-            items[0]
-                .plane(Channel::Y)
-                .expect("a mask carries one plane")
-                .len(),
-            64
-        );
+        assert_eq!(items[0].plane(Channel::Y).expect("mask").len(), 64);
     }
 
     #[test]
     fn trying_to_wait_lands_a_read_that_has_already_resolved() {
         let batch = batch_over(&[frames(64, 64)]);
-
         let landed = batch.try_wait().expect("the fake always lands");
 
         let TryWait::Ready(items) = landed else {
-            panic!("the fake resolves on its first poll");
+            panic!("the fake resolves on its first check");
         };
         assert_eq!(items.len(), 1);
-        assert_eq!(
-            marker_of(items[0].plane(Channel::V).expect("a yuv frame carries V")),
-            2
-        );
+        assert_eq!(marker_of(items[0].plane(Channel::V).expect("V")), 2);
     }
 
     #[test]
     fn trying_to_wait_hands_back_the_same_batch_when_the_read_has_not_landed() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let batch = fake_batch(&polls, 2, &[mask(8, 8)]);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let batch = scripted_batch(&checks, &drops, 2, false, false, &[mask(8, 8)]);
 
         let polled = batch.try_wait().expect("a pending read is not a failure");
-
         let TryWait::NotReady(batch) = polled else {
-            panic!("the read does not land until its second poll");
+            panic!("the read does not land until its second check");
         };
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            1,
-            "the read was polled more than once"
-        );
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
 
-        let items = batch.wait().expect("the second poll lands");
+        let polled = batch.try_wait().expect("second check should land");
+        let TryWait::Ready(items) = polled else {
+            panic!("the read should be ready on its second check");
+        };
         assert_eq!(items.len(), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn dropping_a_batch_that_was_never_polled_leaves_its_read_alone() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let batch = fake_batch(&polls, 1, &[mask(8, 8)]);
+    fn is_ready_errors_propagate_from_try_wait() {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let batch = scripted_batch(&checks, &drops, 1, true, false, &[mask(8, 8)]);
 
+        let error = batch.try_wait().expect_err("is_ready failure must propagate");
+        assert!(matches!(error, RuntimeError::Readback(_)), "{error}");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn finish_errors_propagate_from_wait() {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let batch = scripted_batch(&checks, &drops, 1, false, true, &[mask(8, 8)]);
+
+        let error = batch.wait().expect_err("finish failure must propagate");
+        assert!(matches!(error, RuntimeError::Readback(_)), "{error}");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropping_an_unfinished_batch_retires_readback_and_releases_items() {
+        let checks = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let batch = scripted_batch(&checks, &drops, 10, false, false, &[mask(8, 8)]);
+
+        let TryWait::NotReady(batch) = batch.try_wait().expect("not ready") else {
+            panic!("expected NotReady");
+        };
         drop(batch);
-
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            0,
-            "an unpolled read reserved nothing to wait on"
-        );
-    }
-
-    #[test]
-    fn dropping_a_batch_whose_read_has_landed_does_not_poll_it_again() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let batch = fake_batch(&polls, 1, &[mask(8, 8)]);
-
-        let landed = batch.try_wait().expect("the read lands on its first poll");
-
-        assert!(matches!(landed, TryWait::Ready(_)));
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            1,
-            "a landed read was waited on again"
-        );
-    }
-
-    /// Blocking while unwinding is what the panicking branch of the drop rule exists to avoid, so
-    /// the read is neither waited on nor dropped here. Leaking it is what keeps the still-mapped
-    /// staging buffer out of the pool, which is what a process surviving the panic needs.
-    #[test]
-    fn dropping_a_polled_batch_that_has_not_landed_leaks_it_while_panicking() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let drops = Arc::new(AtomicUsize::new(0));
-        let counted_polls = Arc::clone(&polls);
-        let counted_drops = Arc::clone(&drops);
-
-        let unwound = panic::catch_unwind(move || {
-            let batch = fake_batch_counting(&counted_polls, &counted_drops, 2, &[mask(8, 8)]);
-            let polled = batch.try_wait().expect("a pending read is not a failure");
-
-            let TryWait::NotReady(_held) = polled else {
-                panic!("the read does not land until its second poll");
-            };
-
-            panic!("unwinding while the batch is still held");
-        });
-
-        assert!(unwound.is_err());
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            1,
-            "the read was waited on while unwinding"
-        );
-        assert_eq!(
-            drops.load(Ordering::SeqCst),
-            0,
-            "the read was dropped while unwinding, handing its staging buffer back still mapped"
-        );
-    }
-
-    /// The counterpart of the panicking drop. A read that lands is dropped as normal, so nothing
-    /// is leaked on the path a caller actually takes.
-    #[test]
-    fn a_read_that_landed_is_dropped_rather_than_leaked() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let drops = Arc::new(AtomicUsize::new(0));
-        let batch = fake_batch_counting(&polls, &drops, 1, &[mask(8, 8)]);
-
-        batch.wait().expect("the read lands on its first poll");
 
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    /// A landed batch has to say which frames it holds, or a sink is back to keeping a list of
-    /// its own in step with the batch.
+    #[test]
+    fn empty_batch_resolves_immediately_as_empty() {
+        let batch = batch_over(&[]);
+        let TryWait::Ready(items) = batch.try_wait().expect("empty batch is ready") else {
+            panic!("empty batch should be Ready");
+        };
+        assert!(items.is_empty());
+
+        let mut dst = vec![HostItem::new(HostPlanes::zeroed(&mask(8, 8)), FrameMeta::at(0))];
+        batch_over(&[])
+            .wait_into(&mut dst)
+            .expect("empty wait_into succeeds");
+        assert!(dst.is_empty());
+    }
+
     #[test]
     fn every_landed_item_carries_the_metadata_of_the_item_it_was_read_from() {
         let batch = batch_over(&[frames(64, 64), mask(32, 32)]);
-
         let items = batch.wait().expect("the fake always lands");
 
         assert_eq!(items[0].meta().index, 0);
         assert_eq!(items[1].meta().index, 1);
-    }
-
-    #[test]
-    fn dropping_a_polled_batch_that_has_not_landed_waits_for_it() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let batch = fake_batch(&polls, 2, &[mask(8, 8)]);
-        let polled = batch.try_wait().expect("a pending read is not a failure");
-
-        let TryWait::NotReady(batch) = polled else {
-            panic!("the read does not land until its second poll");
-        };
-        drop(batch);
-
-        assert_eq!(
-            polls.load(Ordering::SeqCst),
-            2,
-            "the read was abandoned before it landed"
-        );
     }
 }

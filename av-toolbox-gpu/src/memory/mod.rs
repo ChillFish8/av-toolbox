@@ -9,7 +9,9 @@ mod host_pool;
 mod pool;
 mod ring;
 
-pub use self::allocator::{ClientAllocator, DeviceAllocator, DeviceRead, RuntimeError};
+#[cfg(any(test, feature = "test-support"))]
+pub use self::allocator::FakeReadback;
+pub use self::allocator::{ClientAllocator, DeviceAllocator, DeviceBuffer, DeviceRead, RuntimeError};
 pub use self::budget::{BudgetWaits, FrameBudget, Room};
 pub use self::host_pool::{HostBuffer, HostPool};
 pub use self::pool::BufferPool;

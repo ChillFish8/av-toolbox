@@ -57,11 +57,8 @@ vship = ["av-toolbox-pipeline/vship"]
 # Builds the vendored Vship and links it statically. See `just build-static`.
 static-vship = ["vship", "av-toolbox-pipeline/static-vship"]
 vship-vulkan = ["av-toolbox-pipeline/vship-vulkan"]
-vship-cuda = ["av-toolbox-pipeline/vship-cuda"]
 vulkan = ["av-toolbox-pipeline/vulkan", "av-toolbox-gpu/vulkan"]
 metal = ["av-toolbox-pipeline/metal", "av-toolbox-gpu/metal"]
-cuda = ["av-toolbox-pipeline/cuda", "av-toolbox-gpu/cuda"]
-rocm = ["av-toolbox-pipeline/rocm", "av-toolbox-gpu/rocm"]
 gpu-tests = ["av-toolbox-pipeline/gpu-tests"]
 
 [package.metadata.docs.rs]

@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use cubecl::server::Handle;
-
 use crate::frame::gpu::Recycle;
 use crate::frame::{
     Channel,
@@ -17,20 +15,14 @@ use crate::frame::{
     Plane,
     PlaneBuffer,
 };
-use crate::memory::allocator::{DeviceAllocator, DeviceRead, RuntimeError};
+use crate::memory::allocator::{DeviceAllocator, DeviceBuffer, DeviceRead, RuntimeError};
 use crate::memory::budget::{FrameBudget, Room};
 use crate::memory::ring::{Ring, RingGeometry, RingSpec};
-use crate::stream_policy::StreamPolicy;
 
 /// Device buffers kept for reuse, keyed by size.
 ///
-/// CubeCL pools underneath this, so a reservation that misses here is not expensive. What the pool
-/// adds is that a buffer released by one frame is handed straight to the next frame wanting that
-/// size, which is what keeps a steady-state pipeline from asking at all.
-///
 /// Every thread working on a device shares one pool, so a buffer released on one thread can be
-/// reserved on another. Under [StreamPolicy::FlushAtHandOff] the releasing thread submits its
-/// queued work first, so nothing it still had to read is overwritten ahead of it.
+/// reserved on another.
 #[derive(Debug, Clone)]
 pub struct BufferPool {
     inner: Arc<PoolInner>,
@@ -72,17 +64,15 @@ struct PlaneUpload {
 #[derive(Debug)]
 struct PoolInner {
     allocator: Arc<dyn DeviceAllocator>,
-    policy: StreamPolicy,
-    free: Mutex<HashMap<usize, Vec<Handle>>>,
+    free: Mutex<HashMap<usize, Vec<DeviceBuffer>>>,
 }
 
 impl BufferPool {
-    /// A pool over `allocator`, keeping work across threads in order by `policy`.
-    pub fn new(allocator: Arc<dyn DeviceAllocator>, policy: StreamPolicy) -> Self {
+    /// A pool over `allocator`.
+    pub fn new(allocator: Arc<dyn DeviceAllocator>) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 allocator,
-                policy,
                 free: Mutex::new(HashMap::new()),
             }),
             budget: None,
@@ -107,15 +97,6 @@ impl BufferPool {
     /// The budget this pool charges, if it has one.
     pub(crate) fn budget(&self) -> Option<&Arc<FrameBudget>> {
         self.budget.as_ref()
-    }
-
-    pub fn stream_policy(&self) -> StreamPolicy {
-        self.inner.policy
-    }
-
-    /// Submits the calling thread's queued work under [StreamPolicy::FlushAtHandOff].
-    pub(crate) fn flush(&self) {
-        self.inner.flush();
     }
 
     /// A buffer of exactly `bytes`, reused if one is free and reserved otherwise.
@@ -147,8 +128,8 @@ impl BufferPool {
             .get_mut(&bytes)
             .and_then(Vec::pop);
 
-        let handle = match recycled {
-            Some(handle) => handle,
+        let buffer = match recycled {
+            Some(buffer) => buffer,
             None => self.inner.allocator.empty(bytes),
         };
 
@@ -157,7 +138,7 @@ impl BufferPool {
             budget.charge(bytes);
         }
 
-        self.recycle_handle(handle, bytes, budget)
+        self.recycle_buffer(buffer, bytes, budget)
     }
 
     /// Waits until `bytes` fits under this pool's budget, or returns immediately when it has
@@ -179,14 +160,19 @@ impl BufferPool {
         matches!(budget.wait_for_room(bytes), Room::Available)
     }
 
-    /// Wraps `handle` so it goes back to this pool's free lists when its last holder drops it,
+    /// Wraps `buffer` so it goes back to this pool's free lists when its last holder drops it,
     /// crediting `budget` back at the same time when there is one.
-    fn recycle_handle(&self, handle: Handle, bytes: usize, budget: Option<Arc<FrameBudget>>) -> PlaneBuffer {
+    fn recycle_buffer(
+        &self,
+        buffer: DeviceBuffer,
+        bytes: usize,
+        budget: Option<Arc<FrameBudget>>,
+    ) -> PlaneBuffer {
         let recyclable: Arc<dyn Recycle> = self.inner.clone();
         let recycle = Arc::downgrade(&recyclable);
         let budget = budget.as_ref().map(Arc::downgrade);
 
-        PlaneBuffer::pooled(handle, bytes, recycle, budget)
+        PlaneBuffer::pooled(buffer, bytes, recycle, budget)
     }
 
     /// Transient memory for one stage's working set.
@@ -203,9 +189,9 @@ impl BufferPool {
         self.inner.allocator.alignment()
     }
 
-    /// Starts reading `handles` back from the device, in the order given.
-    pub(crate) fn read(&self, handles: Vec<Handle>) -> DeviceRead {
-        self.inner.allocator.read(handles)
+    /// Starts reading `(buffer, offset, bytes)` windows back from the device, in the order given.
+    pub(crate) fn read(&self, ranges: &[(DeviceBuffer, u64, usize)]) -> Result<DeviceRead, RuntimeError> {
+        self.inner.allocator.read(ranges)
     }
 
     /// A ring of `spec.slots` frames in one allocation.
@@ -445,16 +431,16 @@ impl BufferPool {
             });
         }
 
-        let handle = self.inner.allocator.upload(bytes);
+        let buffer = self.inner.allocator.upload(bytes)?;
         let budget = if counted { self.budget.as_ref() } else { None };
         if let Some(budget) = budget {
             budget.charge(expected);
         }
 
         let credited = budget.map(Arc::downgrade);
-        let buffer = PlaneBuffer::charged(handle, expected, credited);
+        let plane_buffer = PlaneBuffer::charged(buffer, expected, credited);
 
-        Ok(Plane::new(buffer, width, height))
+        Ok(Plane::new(plane_buffer, width, height))
     }
 
     /// How many buffers are held for reuse.
@@ -482,24 +468,14 @@ impl BufferPool {
     }
 }
 
-impl PoolInner {
-    fn flush(&self) {
-        if self.policy == StreamPolicy::FlushAtHandOff {
-            self.allocator.flush();
-        }
-    }
-}
-
 impl Recycle for PoolInner {
-    fn recycle(&self, bytes: usize, handle: Handle) {
-        self.flush();
-
+    fn recycle(&self, bytes: usize, buffer: DeviceBuffer) {
         self.free
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .entry(bytes)
             .or_default()
-            .push(handle);
+            .push(buffer);
     }
 }
 
@@ -529,7 +505,7 @@ mod tests {
     };
 
     fn pool(allocator: Arc<CountingAllocator>) -> BufferPool {
-        BufferPool::new(allocator, StreamPolicy::SharedStream)
+        BufferPool::new(allocator)
     }
 
     fn frame_format() -> FrameFormat {
@@ -1018,34 +994,6 @@ mod tests {
             1,
             "a cloned pool did not see the released buffer"
         );
-    }
-
-    #[test]
-    fn a_buffer_returning_to_a_flush_at_hand_off_pool_flushes_first() {
-        let counting = CountingAllocator::new(64);
-        let allocator = Arc::new(counting);
-        let shared = allocator.clone();
-        let pool = BufferPool::new(shared, StreamPolicy::FlushAtHandOff);
-
-        let buffer = pool.reserve(128);
-        assert_eq!(allocator.flushes(), 0);
-
-        drop(buffer);
-        assert_eq!(allocator.flushes(), 1);
-    }
-
-    #[test]
-    fn a_shared_stream_pool_never_flushes() {
-        let counting = CountingAllocator::new(64);
-        let allocator = Arc::new(counting);
-        let shared = allocator.clone();
-        let pool = pool(shared);
-
-        let buffer = pool.reserve(128);
-        drop(buffer);
-        pool.flush();
-
-        assert_eq!(allocator.flushes(), 0);
     }
 
     /// The wait belongs immediately before the charge, not merely alongside it, so an

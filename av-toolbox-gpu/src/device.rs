@@ -1,34 +1,21 @@
 use std::fmt;
 use std::str::FromStr;
 
-#[cfg(feature = "rocm")]
-use cubecl::device::AmdDevice;
-#[cfg(feature = "cuda")]
-use cubecl::device::CudaDevice;
-#[cfg(feature = "vulkan")]
-use cubecl::device::{WgpuBackend, WgpuDevice, WgpuDeviceKind};
-
 use crate::Accelerator;
-#[cfg(feature = "metal")]
-use crate::resolve::{MetalGpus, MetalRefusal};
 
 /// Where to run the compute.
 ///
-/// Each variant maps onto the concrete device type of whichever CubeCL runtime was selected.
-/// Not every variant exists on every backend, so a conversion that cannot be honoured returns
-/// [DeviceError].
+/// Each variant maps onto the concrete device selector passed to `av-gpu-client`.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Device {
     /// The device the backend picks for itself.
     #[default]
     Default,
     /// Discrete GPU at ordinal `index`.
-    ///
-    /// On Metal the index counts the discrete GPUs first and the integrated ones after.
     Discrete { index: usize },
-    /// Integrated GPU at ordinal `index`. Vulkan only.
+    /// Integrated GPU at ordinal `index`.
     Integrated { index: usize },
-    /// Virtual GPU at ordinal `index`. Vulkan only.
+    /// Virtual GPU at ordinal `index`.
     Virtual { index: usize },
     /// The software device, such as lavapipe under Vulkan.
     Cpu,
@@ -103,15 +90,18 @@ impl FromStr for Device {
         match kind {
             "default" => Ok(Self::Default),
             "cpu" => Ok(Self::Cpu),
-            "discrete" => Ok(Self::Discrete {
-                index: parse_index()?,
-            }),
-            "integrated" => Ok(Self::Integrated {
-                index: parse_index()?,
-            }),
-            "virtual" => Ok(Self::Virtual {
-                index: parse_index()?,
-            }),
+            "discrete" => {
+                let index = parse_index()?;
+                Ok(Self::Discrete { index })
+            },
+            "integrated" => {
+                let index = parse_index()?;
+                Ok(Self::Integrated { index })
+            },
+            "virtual" => {
+                let index = parse_index()?;
+                Ok(Self::Virtual { index })
+            },
             other => Err(ParseDeviceError::UnknownKind {
                 kind: other.to_string(),
             }),
@@ -134,87 +124,23 @@ impl fmt::Display for Device {
 }
 
 impl Device {
-    /// The CubeCL device this selector names on `accelerator`.
-    ///
-    /// Only Metal asks the driver, to count its GPUs. On every other backend whether the device
-    /// exists is only known once a client opens on it.
-    pub fn to_cubecl(self, accelerator: Accelerator) -> Result<cubecl::Device, DeviceError> {
-        match accelerator {
-            #[cfg(feature = "cuda")]
-            Accelerator::Cuda => {
-                let index = self.gpu_index(accelerator)?;
-                let cuda_device = CudaDevice::new(index);
-                Ok(cubecl::Device::Cuda(cuda_device))
-            },
-            #[cfg(feature = "rocm")]
-            Accelerator::Rocm => {
-                let index = self.gpu_index(accelerator)?;
-                let amd_device = AmdDevice::new(index);
-                Ok(cubecl::Device::Hip(amd_device))
-            },
-            #[cfg(feature = "vulkan")]
-            Accelerator::Vulkan => {
-                let kind = self.wgpu_kind();
-                let vulkan_device = WgpuDevice::new(kind).on(WgpuBackend::Vulkan);
-                Ok(cubecl::Device::Wgpu(vulkan_device))
-            },
-            #[cfg(feature = "metal")]
-            Accelerator::Metal => {
-                let gpus = MetalGpus::count();
-
-                match gpus.device(self) {
-                    Ok(metal_device) => Ok(cubecl::Device::Metal(metal_device)),
-                    Err(refusal) => Err(self.metal_error(refusal)),
-                }
-            },
-            // docs.rs widens the `Accelerator` variants behind `cfg(docsrs)` so they all appear in
-            // the rendered enum, even when the matching backend feature is off. This arm keeps the
-            // match exhaustive there and is never reached at runtime.
-            #[cfg(docsrs)]
-            _ => unreachable!(),
-        }
-    }
-
-    /// The GPU ordinal on a backend that numbers its devices from zero and has no other kinds.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
-    fn gpu_index(self, accelerator: Accelerator) -> Result<usize, DeviceError> {
+    pub(crate) fn to_gpu_device(self) -> av_gpu_client::Device {
         match self {
-            Self::Default => Ok(0),
-            Self::Discrete { index } => Ok(index),
-            other => Err(DeviceError::Unsupported {
-                device: other,
-                accelerator,
-                supported: "default or discrete[:N]",
-            }),
+            Self::Default => av_gpu_client::Device::Default,
+            Self::Discrete { index } => av_gpu_client::Device::Discrete { index },
+            Self::Integrated { index } => av_gpu_client::Device::Integrated { index },
+            Self::Virtual { index } => av_gpu_client::Device::Virtual { index },
+            Self::Cpu => av_gpu_client::Device::Cpu,
         }
     }
 
-    #[cfg(feature = "metal")]
-    fn metal_error(self, refusal: MetalRefusal) -> DeviceError {
-        let accelerator = Accelerator::Metal;
-
-        match refusal {
-            MetalRefusal::UnsupportedKind => DeviceError::Unsupported {
-                device: self,
-                accelerator,
-                supported: "default or discrete[:N]",
-            },
-            MetalRefusal::PastTheEnd { available } => DeviceError::Missing {
-                device: self,
-                accelerator,
-                available,
-            },
-        }
-    }
-
-    #[cfg(feature = "vulkan")]
-    fn wgpu_kind(self) -> WgpuDeviceKind {
-        match self {
-            Self::Default => WgpuDeviceKind::DefaultDevice,
-            Self::Discrete { index } => WgpuDeviceKind::DiscreteGpu(index),
-            Self::Integrated { index } => WgpuDeviceKind::IntegratedGpu(index),
-            Self::Virtual { index } => WgpuDeviceKind::VirtualGpu(index),
-            Self::Cpu => WgpuDeviceKind::Cpu,
+    pub(crate) fn from_gpu_device(device: av_gpu_client::Device) -> Self {
+        match device {
+            av_gpu_client::Device::Default => Self::Default,
+            av_gpu_client::Device::Discrete { index } => Self::Discrete { index },
+            av_gpu_client::Device::Integrated { index } => Self::Integrated { index },
+            av_gpu_client::Device::Virtual { index } => Self::Virtual { index },
+            av_gpu_client::Device::Cpu => Self::Cpu,
         }
     }
 }
@@ -303,42 +229,21 @@ mod tests {
         assert_eq!(Device::default(), Device::Default);
     }
 
-    #[cfg(feature = "cuda")]
     #[test]
-    fn cuda_takes_default_and_discrete_and_refuses_the_rest() {
-        let default = Device::Default.to_cubecl(Accelerator::Cuda).expect("should map");
-        let discrete = Device::Discrete { index: 2 }
-            .to_cubecl(Accelerator::Cuda)
-            .expect("should map");
+    fn gpu_device_conversion_roundtrips_every_variant() {
+        let devices = [
+            Device::Default,
+            Device::Discrete { index: 2 },
+            Device::Integrated { index: 1 },
+            Device::Virtual { index: 3 },
+            Device::Cpu,
+        ];
 
-        assert_eq!(default, cubecl::Device::Cuda(CudaDevice::new(0)));
-        assert_eq!(discrete, cubecl::Device::Cuda(CudaDevice::new(2)));
-
-        let error = Device::Integrated { index: 0 }
-            .to_cubecl(Accelerator::Cuda)
-            .expect_err("should refuse");
-        let message = error.to_string();
-        assert!(message.contains("integrated:0"), "{message}");
-        assert!(message.contains("cuda"), "{message}");
-    }
-
-    #[cfg(feature = "rocm")]
-    #[test]
-    fn rocm_takes_default_and_discrete_and_refuses_the_rest() {
-        let default = Device::Default.to_cubecl(Accelerator::Rocm).expect("should map");
-        let discrete = Device::Discrete { index: 2 }
-            .to_cubecl(Accelerator::Rocm)
-            .expect("should map");
-
-        assert_eq!(default, cubecl::Device::Hip(AmdDevice::new(0)));
-        assert_eq!(discrete, cubecl::Device::Hip(AmdDevice::new(2)));
-
-        let error = Device::Virtual { index: 1 }
-            .to_cubecl(Accelerator::Rocm)
-            .expect_err("should refuse");
-        let message = error.to_string();
-        assert!(message.contains("virtual:1"), "{message}");
-        assert!(message.contains("rocm"), "{message}");
+        for device in devices {
+            let converted = device.to_gpu_device();
+            let roundtripped = Device::from_gpu_device(converted);
+            assert_eq!(roundtripped, device, "{device}");
+        }
     }
 
     #[test]
@@ -363,56 +268,5 @@ mod tests {
             format!("device 'discrete:1' is not on this machine, the {accelerator} backend sees 1 GPU"),
         );
         assert!(two_message.ends_with("sees 2 GPUs"), "{two_message}");
-    }
-
-    #[cfg(feature = "metal")]
-    #[test]
-    fn every_selector_metal_can_name_maps_onto_a_metal_device() {
-        use cubecl::device::MetalDevice;
-
-        let gpus = MetalGpus::count();
-
-        let default = Device::Default.to_cubecl(Accelerator::Metal).expect("should map");
-        assert_eq!(default, cubecl::Device::Metal(MetalDevice::DefaultDevice));
-
-        for selector in gpus.selectors() {
-            let mapped = selector
-                .to_cubecl(Accelerator::Metal)
-                .expect("a listed gpu should map");
-            let expected = gpus.device(selector).expect("a listed gpu should resolve");
-            assert_eq!(mapped, cubecl::Device::Metal(expected), "{selector}");
-        }
-
-        let past_the_end = Device::Discrete { index: gpus.total() };
-        let error = past_the_end
-            .to_cubecl(Accelerator::Metal)
-            .expect_err("should refuse");
-        assert!(matches!(error, DeviceError::Missing { .. }), "{error}");
-
-        let error = Device::Cpu
-            .to_cubecl(Accelerator::Metal)
-            .expect_err("should refuse");
-        let message = error.to_string();
-        assert!(message.contains("cpu"), "{message}");
-        assert!(message.contains("metal"), "{message}");
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    fn every_kind_maps_onto_a_vulkan_device() {
-        let cases = [
-            (Device::Default, WgpuDeviceKind::DefaultDevice),
-            (Device::Discrete { index: 1 }, WgpuDeviceKind::DiscreteGpu(1)),
-            (Device::Integrated { index: 0 }, WgpuDeviceKind::IntegratedGpu(0)),
-            (Device::Virtual { index: 2 }, WgpuDeviceKind::VirtualGpu(2)),
-            (Device::Cpu, WgpuDeviceKind::Cpu),
-        ];
-
-        for (device, kind) in cases {
-            let mapped = device.to_cubecl(Accelerator::Vulkan).expect("should map");
-            let expected = WgpuDevice::new(kind).on(WgpuBackend::Vulkan);
-
-            assert_eq!(mapped, cubecl::Device::Wgpu(expected), "{device}");
-        }
     }
 }

@@ -40,7 +40,6 @@ static-bestsource = ["bestsource", "av-toolbox-sources/static-bestsource"]
 vship = ["av-toolbox-filters/vship"]
 static-vship = ["vship", "av-toolbox-filters/static-vship"]
 vship-vulkan = ["av-toolbox-filters/vship-vulkan"]
-vship-cuda = ["av-toolbox-filters/vship-cuda"]
 vulkan = [
     "av-toolbox-gpu/vulkan",
     "av-toolbox-core/vulkan",
@@ -62,28 +61,6 @@ metal = [
     "av-toolbox-sinks/metal",
     "av-toolbox-sources/metal",
     "av-toolbox-providers/metal",
-]
-cuda = [
-    "av-toolbox-gpu/cuda",
-    "av-toolbox-core/cuda",
-    "av-toolbox-filters/cuda",
-    "av-toolbox-graph/cuda",
-    "av-toolbox-masks/cuda",
-    "av-toolbox-runtime/cuda",
-    "av-toolbox-sinks/cuda",
-    "av-toolbox-sources/cuda",
-    "av-toolbox-providers/cuda",
-]
-rocm = [
-    "av-toolbox-gpu/rocm",
-    "av-toolbox-core/rocm",
-    "av-toolbox-filters/rocm",
-    "av-toolbox-graph/rocm",
-    "av-toolbox-masks/rocm",
-    "av-toolbox-runtime/rocm",
-    "av-toolbox-sinks/rocm",
-    "av-toolbox-sources/rocm",
-    "av-toolbox-providers/rocm",
 ]
 gpu-tests = ["av-toolbox-gpu/gpu-tests"]
 

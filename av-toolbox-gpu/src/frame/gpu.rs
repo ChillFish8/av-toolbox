@@ -1,25 +1,25 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use cubecl::prelude::{BufferArg, CubePrimitive};
-use cubecl::server::Handle;
+use av_gpu_client::{BufferRange, GpuBuffer};
 
 use crate::frame::format::{ColourInfo, FrameFormat, MaskChroma, MaskFormat, StreamFormat};
 use crate::frame::layout::{Channel, FrameLayout};
 use crate::frame::provided::{LayerId, Provided, ProvidedValue};
-use crate::memory::FrameBudget;
+use crate::memory::{DeviceBuffer, FrameBudget};
 use crate::meta::{Attachments, MetaValue};
 
 /// Where a plane's memory goes when its last holder drops it.
 pub(crate) trait Recycle: Send + Sync {
-    fn recycle(&self, bytes: usize, handle: Handle);
+    fn recycle(&self, bytes: usize, buffer: DeviceBuffer);
 }
 
 /// The device memory behind one plane.
 #[derive(Debug)]
 pub struct PlaneBuffer {
     /// Taken by [PlaneBuffer::drop], which is the only thing that ever clears it.
-    handle: Option<Handle>,
+    buffer: Option<DeviceBuffer>,
+    offset: u64,
     bytes: usize,
     recycle: Option<Weak<dyn Recycle>>,
     /// The budget this buffer's bytes were charged to, credited back on drop.
@@ -33,9 +33,15 @@ impl PlaneBuffer {
     ///
     /// A window releases nothing of its own, because the allocation it points into is released as
     /// one piece. Holding the owner is what stops that happening while the window is still alive.
-    pub(crate) fn view(owner: Option<Arc<PlaneBuffer>>, handle: Handle, bytes: usize) -> Self {
+    pub(crate) fn view(
+        owner: Option<Arc<PlaneBuffer>>,
+        buffer: DeviceBuffer,
+        offset: u64,
+        bytes: usize,
+    ) -> Self {
         Self {
-            handle: Some(handle),
+            buffer: Some(buffer),
+            offset,
             bytes,
             recycle: None,
             budget: None,
@@ -46,13 +52,14 @@ impl PlaneBuffer {
     /// Memory that goes back to `recycle` when its last holder drops it, crediting `budget` back
     /// at the same time when there is one.
     pub(crate) fn pooled(
-        handle: Handle,
+        buffer: DeviceBuffer,
         bytes: usize,
         recycle: Weak<dyn Recycle>,
         budget: Option<Weak<FrameBudget>>,
     ) -> Self {
         Self {
-            handle: Some(handle),
+            buffer: Some(buffer),
+            offset: 0,
             bytes,
             recycle: Some(recycle),
             budget,
@@ -63,11 +70,12 @@ impl PlaneBuffer {
     /// Memory that goes straight back to the device when its last holder drops it, crediting
     /// `budget` back at the same time when there is one.
     ///
-    /// An upload always writes into a fresh handle, so a buffer filled from the host could never be
-    /// handed out again. Recycling it would only park it where nothing ever reuses it.
-    pub(crate) fn charged(handle: Handle, bytes: usize, budget: Option<Weak<FrameBudget>>) -> Self {
+    /// An upload always writes into a fresh buffer, so host-mapped read-only buffers are never
+    /// recycled into writable pool slots.
+    pub(crate) fn charged(buffer: DeviceBuffer, bytes: usize, budget: Option<Weak<FrameBudget>>) -> Self {
         Self {
-            handle: Some(handle),
+            buffer: Some(buffer),
+            offset: 0,
             bytes,
             recycle: None,
             budget,
@@ -75,20 +83,57 @@ impl PlaneBuffer {
         }
     }
 
-    /// The device memory this plane occupies.
-    ///
-    /// Borrow it for a kernel launch. A clone must not outlive the plane. When the last holder
-    /// drops, pooled memory goes back to the pool and is handed to the next caller wanting that
-    /// size, while uploaded memory goes back to the device.
-    pub fn handle(&self) -> &Handle {
-        self.handle
+    /// The underlying device buffer handle.
+    pub fn device_buffer(&self) -> &DeviceBuffer {
+        self.buffer
             .as_ref()
-            .expect("a plane buffer holds its handle until it is dropped")
+            .expect("a plane buffer holds its buffer until it is dropped")
+    }
+
+    /// The underlying [GpuBuffer].
+    pub fn gpu_buffer(&self) -> &GpuBuffer {
+        self.device_buffer().gpu_buffer()
+    }
+
+    /// Byte offset of this plane within its underlying allocation.
+    pub const fn offset(&self) -> u64 {
+        self.offset
     }
 
     /// How many bytes of device memory this plane occupies.
     pub const fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// This plane as a [BufferRange] suitable for kernel binding.
+    ///
+    /// Non-whole views round their byte length up to a 4-byte word multiple within the aligned
+    /// backing allocation so odd-sized planes can be bound to compute kernels.
+    pub fn as_range(&self) -> BufferRange<'_> {
+        let gpu_buffer = self.gpu_buffer();
+        let total = gpu_buffer.bytes();
+        if self.offset == 0 && self.bytes as u64 == total {
+            return gpu_buffer.whole();
+        }
+
+        let remaining = total.saturating_sub(self.offset);
+        let aligned = (self.bytes as u64).div_ceil(4) * 4;
+        let bytes = aligned.min(remaining);
+
+        BufferRange {
+            buffer: gpu_buffer,
+            offset: self.offset,
+            bytes,
+        }
+    }
+
+    /// This plane as an exact-length [BufferRange] for readback operations.
+    pub fn as_read_range(&self) -> BufferRange<'_> {
+        BufferRange {
+            buffer: self.gpu_buffer(),
+            offset: self.offset,
+            bytes: self.bytes as u64,
+        }
     }
 
     /// Whether this buffer is a window into somebody else's allocation.
@@ -99,7 +144,7 @@ impl PlaneBuffer {
 
 impl Drop for PlaneBuffer {
     fn drop(&mut self) {
-        let Some(handle) = self.handle.take() else {
+        let Some(buffer) = self.buffer.take() else {
             return;
         };
 
@@ -111,7 +156,7 @@ impl Drop for PlaneBuffer {
             return;
         };
 
-        recycle.recycle(self.bytes, handle);
+        recycle.recycle(self.bytes, buffer);
     }
 }
 
@@ -148,21 +193,29 @@ impl Plane {
         &self.buffer
     }
 
-    /// This plane as a kernel argument of `C` elements.
-    ///
-    /// The length is this plane's byte count divided by `C`'s own size, so whichever element type
-    /// a kernel declares gets exactly the count of `C` values this window holds, not a count
-    /// carried over from the plane's own sample format. One `array` serves both a kernel that
-    /// reads the plane and one that writes it, because the binding only carries the handle, and
-    /// it is the kernel that decides what to do with it.
-    pub fn array<C: CubePrimitive>(&self) -> BufferArg {
-        let handle = self.buffer.handle().clone();
-        let elements = self.buffer.bytes() / C::size();
+    /// This plane as a [BufferRange] for kernel dispatch.
+    pub fn as_range(&self) -> BufferRange<'_> {
+        self.buffer.as_range()
+    }
 
-        // Safety: `elements` is this window's own byte count divided by `C`'s size, so it names
-        // exactly as many `C` values as the window holds, matching what a kernel declaring `C`
-        // computes from the same handle at launch.
-        unsafe { BufferArg::from_raw_parts(handle, elements) }
+    /// This plane as an exact-length [BufferRange] for readback.
+    pub fn as_read_range(&self) -> BufferRange<'_> {
+        self.buffer.as_read_range()
+    }
+
+    /// The underlying [GpuBuffer].
+    pub fn gpu_buffer(&self) -> &GpuBuffer {
+        self.buffer.gpu_buffer()
+    }
+
+    /// Byte offset of this plane within its backing allocation.
+    pub fn offset(&self) -> u64 {
+        self.buffer.offset()
+    }
+
+    /// Exact byte size of this plane.
+    pub fn bytes(&self) -> usize {
+        self.buffer.bytes()
     }
 
     /// Whether this is the only holder of the buffer.
@@ -577,16 +630,14 @@ impl From<Mask> for StreamItem {
 
 #[cfg(test)]
 mod tests {
-    use cubecl::server::BufferBinding;
-
     use super::*;
     use crate::frame::format::{ChromaLocation, ColourRange};
     use crate::frame::layout::{FrameLayout, Subsampling};
     use crate::frame::sample::SampleFormat;
-    use crate::testing::{CountingAllocator, detached_handle};
+    use crate::testing::{CountingAllocator, detached_buffer};
     #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
     use crate::{Backend, test_device};
-    use crate::{BufferPool, HostPlanes, RingSpec, StreamFormat, StreamPolicy};
+    use crate::{BufferPool, HostPlanes, RingSpec, StreamFormat};
 
     /// A provided store holding `chunk` for layer 0.
     fn layer_zero(chunk: u64) -> Provided {
@@ -610,13 +661,11 @@ mod tests {
         }
     }
 
-    /// A handle with no device behind it, which is all these tests need. Nothing here reads or
-    /// writes the memory it names.
     fn plane(width: u32, height: u32) -> Plane {
         let bytes = width as usize * height as usize;
-        let handle = detached_handle(bytes);
+        let buffer = detached_buffer(bytes);
 
-        Plane::new(PlaneBuffer::view(None, handle, bytes), width, height)
+        Plane::new(PlaneBuffer::view(None, buffer, 0, bytes), width, height)
     }
 
     fn frame() -> Frame {
@@ -979,39 +1028,10 @@ mod tests {
         }
     }
 
-    /// The raw handle an `array` binding carries, or a failure if it somehow aliased an input.
-    ///
-    /// A plane never launches through an input array of its own, so `array` always produces the
-    /// `Handle` variant. This just unwraps it once for the offset test below to read from.
-    fn binding<C: CubePrimitive>(plane: &Plane) -> BufferBinding {
-        match plane.array::<C>() {
-            BufferArg::Handle { handle } => handle.handle,
-            BufferArg::Alias { .. } => panic!("a plane binds its own buffer, never an alias"),
-        }
-    }
-
     #[test]
-    fn array_declares_one_element_per_sample_for_a_matching_element_type() {
-        let plane = plane(8, 4);
-
-        assert_eq!(plane.array::<u8>().size(), plane.samples());
-    }
-
-    /// The regression guard for the fix: a length taken from `samples()` instead of from the
-    /// element type would claim twice as many elements as this window holds.
-    #[test]
-    fn array_does_not_overclaim_for_an_element_type_wider_than_the_plane() {
-        let plane = plane(8, 4);
-
-        assert_eq!(plane.array::<u16>().size(), plane.samples() / 2);
-    }
-
-    /// The regression guard for the ring case: a binding built from the wrong handle would carry
-    /// no offset, or the ring's own offset instead of its slot's.
-    #[test]
-    fn a_ring_slot_planes_binding_carries_its_own_offset_not_the_wholes_ring() {
+    fn a_ring_slot_plane_carries_its_own_offset_not_the_whole_ring() {
         let allocator = Arc::new(CountingAllocator::new(64));
-        let pool = BufferPool::new(allocator, StreamPolicy::SharedStream);
+        let pool = BufferPool::new(allocator);
         let ring = pool.ring(RingSpec {
             slots: 2,
             format: format(),
@@ -1020,14 +1040,13 @@ mod tests {
         let expected = ring.geometry().plane_offset(1, 0).expect("the plane exists");
         let luma = ring.slot_plane(1, Channel::Y).expect("the ring carries luma");
 
-        assert_eq!(binding::<u8>(&luma).offset_start, Some(expected as u64));
+        assert_eq!(luma.offset(), expected as u64);
+        assert_eq!(luma.bytes(), 64 * 64);
     }
 
-    /// Data round-tripping through the binding is only meaningful against a real client, so that
-    /// is checked where it is launched at a kernel, not here.
     #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
     #[test]
-    fn a_plane_binds_as_an_array_of_its_samples() {
+    fn a_plane_binds_as_a_range_of_its_bytes() {
         let backend = Backend::open_default(test_device()).expect("a backend should open");
         let context = backend.frame_context();
         let frame = context.alloc_frame(&format(), FrameMeta::at(0));
@@ -1035,7 +1054,10 @@ mod tests {
         let luma = frame.plane(Channel::Y).expect("a yuv frame has luma");
 
         assert_eq!(luma.samples(), 64 * 64);
-        assert_eq!(luma.buffer().bytes(), 64 * 64);
+        assert_eq!(luma.bytes(), 64 * 64);
+        assert_eq!(luma.as_range().offset, 0);
+        assert_eq!(luma.as_range().bytes, (64 * 64) as u64);
+        assert_eq!(luma.as_read_range().bytes, (64 * 64) as u64);
     }
 
     #[test]

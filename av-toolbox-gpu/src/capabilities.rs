@@ -1,6 +1,4 @@
-use cubecl::features::{AtomicUsage, TypeUsage};
-use cubecl::ir::{DeviceProperties, ElemType, FloatKind, IntKind, Type, UIntKind};
-use strum::IntoEnumIterator;
+use av_gpu_client::{CooperativeMatrixProperties, CooperativeMatrixType, DeviceProperties, SubgroupSizes};
 use strum_macros::EnumIter;
 
 use crate::probe::probe_client;
@@ -48,164 +46,182 @@ impl ElementType {
         }
     }
 
-    /// The CubeCL element this maps onto.
-    fn elem(self) -> ElemType {
+    const fn bit(self) -> u16 {
         match self {
-            Self::F32 => ElemType::Float(FloatKind::F32),
-            Self::F16 => ElemType::Float(FloatKind::F16),
-            Self::BF16 => ElemType::Float(FloatKind::BF16),
-            Self::U8 => ElemType::UInt(UIntKind::U8),
-            Self::U16 => ElemType::UInt(UIntKind::U16),
-            Self::U32 => ElemType::UInt(UIntKind::U32),
-            Self::I8 => ElemType::Int(IntKind::I8),
-            Self::I16 => ElemType::Int(IntKind::I16),
-            Self::I32 => ElemType::Int(IntKind::I32),
+            Self::F32 => 1 << 0,
+            Self::F16 => 1 << 1,
+            Self::BF16 => 1 << 2,
+            Self::U8 => 1 << 3,
+            Self::U16 => 1 << 4,
+            Self::U32 => 1 << 5,
+            Self::I8 => 1 << 6,
+            Self::I16 => 1 << 7,
+            Self::I32 => 1 << 8,
         }
+    }
+}
+
+/// Bitset of supported [ElementType] values.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+struct ElementSet(u16);
+
+impl ElementSet {
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    fn from_iter(elements: impl IntoIterator<Item = ElementType>) -> Self {
+        let mut bits = 0_u16;
+        for element in elements {
+            bits |= element.bit();
+        }
+
+        Self(bits)
+    }
+
+    const fn insert(self, element: ElementType) -> Self {
+        Self(self.0 | element.bit())
+    }
+
+    const fn contains(self, element: ElementType) -> bool {
+        (self.0 & element.bit()) != 0
     }
 }
 
 /// What a device can do, read once when its client is opened.
-///
-/// Storage and arithmetic are reported separately because the hardware separates them. A device
-/// can hold a narrow integer in a buffer and still refuse to do maths in it.
 #[derive(Debug, Clone)]
 pub struct Capabilities {
     pub accelerator: Accelerator,
-    /// Byte alignment every buffer view has to start on.
+    /// Byte alignment every ranged buffer view has to start on.
     pub alignment: u64,
-    /// The largest single allocation this device will make.
-    pub max_allocation: u64,
-    pub max_cube_count: (u32, u32, u32),
-    pub max_cube_dim: (u32, u32, u32),
-    pub max_units_per_cube: u32,
+    /// The most workgroups one dispatch can launch on each axis.
+    pub max_workgroups: [u32; 3],
+    /// The most threads one workgroup can hold on each axis.
+    pub max_workgroup_size: [u32; 3],
+    /// The most threads one workgroup can hold across all three axes.
+    pub max_workgroup_invocations: u32,
+    /// The most shared memory bytes one workgroup can declare.
     pub max_shared_memory: usize,
-    /// Plane width as a minimum and a maximum.
-    ///
-    /// CUDA and ROCm report one fixed value in both. Under wgpu it is a range, and on Intel the
-    /// real value varies with a kernel's register use, so the minimum is the safe assumption.
-    pub plane_size: (u32, u32),
-    /// The four questions below, answered once when the table was built.
-    usage: Usage,
-}
-
-#[derive(Debug, Default, Clone)]
-struct Usage {
-    storable: Vec<ElementType>,
-    computable: Vec<ElementType>,
-    atomic_add: Vec<ElementType>,
-    /// Pairs of inputs and accumulator, where both inputs have the same type.
-    cooperative_matrix: Vec<(ElementType, ElementType)>,
-}
-
-impl Usage {
-    fn from_properties(properties: &DeviceProperties) -> Self {
-        let mut storable = Vec::new();
-        let mut computable = Vec::new();
-        let mut atomic_add = Vec::new();
-
-        for element in ElementType::iter() {
-            let usage = properties.type_usage(element.elem());
-            if usage.contains(TypeUsage::Buffer) {
-                storable.push(element);
-            }
-            if usage.contains(TypeUsage::Arithmetic) {
-                computable.push(element);
-            }
-
-            let atomic = properties.atomic_type_usage(Type::new(element.elem()));
-            if atomic.contains(AtomicUsage::Add) {
-                atomic_add.push(element);
-            }
-        }
-
-        let mut cooperative_matrix = Vec::new();
-        for config in &properties.features.matmul.cmma {
-            let inputs = element_of(config.a_type);
-            let other_inputs = element_of(config.b_type);
-            let accumulator = element_of(config.cd_type);
-
-            let (Some(inputs), Some(other_inputs), Some(accumulator)) = (inputs, other_inputs, accumulator)
-            else {
-                continue;
-            };
-
-            let combination = (inputs, accumulator);
-            if inputs == other_inputs && !cooperative_matrix.contains(&combination) {
-                cooperative_matrix.push(combination);
-            }
-        }
-
-        Self {
-            storable,
-            computable,
-            atomic_add,
-            cooperative_matrix,
-        }
-    }
-}
-
-/// The element type `elem` is, if it is one this table names.
-fn element_of(elem: ElemType) -> Option<ElementType> {
-    ElementType::iter().find(|element| element.elem() == elem)
+    /// The subgroup width the driver reports.
+    pub subgroup_size: u32,
+    /// The subgroup sizes a pipeline can pin, or `None` when not supported.
+    pub pinnable_subgroup_sizes: Option<SubgroupSizes>,
+    /// Whether pipelines can use 16-bit float arithmetic and 16-bit storage buffers.
+    pub supports_f16: bool,
+    /// Cooperative matrix shapes and element types supported by the device.
+    pub cooperative_matrices: Vec<CooperativeMatrixProperties>,
+    /// The device's working memory size in bytes, or zero when unknown.
+    pub device_memory_bytes: u64,
+    storable: ElementSet,
+    computable: ElementSet,
+    atomic_add: ElementSet,
 }
 
 impl Capabilities {
     pub fn from_properties(accelerator: Accelerator, properties: &DeviceProperties) -> Self {
-        let hardware = &properties.hardware;
-        let usage = Usage::from_properties(properties);
+        let base_elements = ElementSet::from_iter([
+            ElementType::F32,
+            ElementType::U8,
+            ElementType::U16,
+            ElementType::U32,
+            ElementType::I8,
+            ElementType::I16,
+            ElementType::I32,
+        ]);
+        let elements = if properties.supports_f16 {
+            base_elements.insert(ElementType::F16)
+        } else {
+            base_elements
+        };
+        let atomic_add = ElementSet::from_iter([ElementType::U32, ElementType::I32]);
 
         Self {
             accelerator,
-            alignment: properties.memory.alignment,
-            max_allocation: properties.memory.max_page_size,
-            max_cube_count: hardware.max_cube_count,
-            max_cube_dim: hardware.max_cube_dim,
-            max_units_per_cube: hardware.max_units_per_cube,
-            max_shared_memory: hardware.max_shared_memory_size,
-            plane_size: (hardware.plane_size_min, hardware.plane_size_max),
-            usage,
+            alignment: properties.storage_offset_alignment,
+            max_workgroups: properties.max_workgroups,
+            max_workgroup_size: properties.max_workgroup_size,
+            max_workgroup_invocations: properties.max_workgroup_invocations,
+            max_shared_memory: properties.max_shared_bytes as usize,
+            subgroup_size: properties.subgroup_size,
+            pinnable_subgroup_sizes: properties.pinnable_subgroup_sizes,
+            supports_f16: properties.supports_f16,
+            cooperative_matrices: properties.cooperative_matrices.clone(),
+            device_memory_bytes: properties.device_memory_bytes,
+            storable: elements,
+            computable: elements,
+            atomic_add,
         }
     }
 
     /// Describes a device without opening one.
     ///
-    /// Every limit starts at an obviously inert value, so a test that forgets to set one fails
-    /// instead of quietly passing on a number that looked plausible.
+    /// Required geometry limits start at zero so a test that forgets to set one fails at
+    /// construction rather than silently computing wrong dispatch sizes.
     pub fn builder(accelerator: Accelerator) -> CapabilitiesBuilder {
         CapabilitiesBuilder {
             capabilities: Self {
                 accelerator,
                 alignment: 0,
-                max_allocation: 0,
-                max_cube_count: (0, 0, 0),
-                max_cube_dim: (0, 0, 0),
-                max_units_per_cube: 0,
+                max_workgroups: [0, 0, 0],
+                max_workgroup_size: [0, 0, 0],
+                max_workgroup_invocations: 0,
                 max_shared_memory: 0,
-                plane_size: (0, 0),
-                usage: Usage::default(),
+                subgroup_size: 0,
+                pinnable_subgroup_sizes: None,
+                supports_f16: false,
+                cooperative_matrices: Vec::new(),
+                device_memory_bytes: 0,
+                storable: ElementSet::empty(),
+                computable: ElementSet::empty(),
+                atomic_add: ElementSet::empty(),
             },
         }
     }
 
     /// Whether a plane of this type can live in a buffer.
     pub fn can_store(&self, element: ElementType) -> bool {
-        self.usage.storable.contains(&element)
+        self.storable.contains(element)
     }
 
     /// Whether kernels can do arithmetic in this type.
     pub fn can_compute(&self, element: ElementType) -> bool {
-        self.usage.computable.contains(&element)
+        self.computable.contains(element)
     }
 
-    /// Whether atomic add is available, which aggregating kernels need.
+    /// Whether atomic add is available for this element type.
     pub fn can_atomic_add(&self, element: ElementType) -> bool {
-        self.usage.atomic_add.contains(&element)
+        self.atomic_add.contains(element)
     }
 
-    /// Whether a cooperative matrix takes `inputs` and accumulates in `accumulator`.
-    pub fn has_cooperative_matrix(&self, inputs: ElementType, accumulator: ElementType) -> bool {
-        let combination = (inputs, accumulator);
-        self.usage.cooperative_matrix.contains(&combination)
+    /// Whether the device supports any cooperative matrix configuration.
+    pub fn has_cooperative_matrix(&self) -> bool {
+        !self.cooperative_matrices.is_empty()
+    }
+
+    /// Whether the device supports a cooperative matrix with the given shape and element types.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the seven cooperative matrix shape and type parameters"
+    )]
+    pub fn supports_cooperative_matrix(
+        &self,
+        m: u32,
+        n: u32,
+        k: u32,
+        a: CooperativeMatrixType,
+        b: CooperativeMatrixType,
+        c: CooperativeMatrixType,
+        result: CooperativeMatrixType,
+    ) -> bool {
+        self.cooperative_matrices.iter().any(|entry| {
+            entry.m_size == m
+                && entry.n_size == n
+                && entry.k_size == k
+                && entry.a_type == a
+                && entry.b_type == b
+                && entry.c_type == c
+                && entry.result_type == result
+        })
     }
 }
 
@@ -217,25 +233,17 @@ pub struct CapabilitiesBuilder {
 
 impl CapabilitiesBuilder {
     pub fn storable(mut self, elements: impl IntoIterator<Item = ElementType>) -> Self {
-        self.capabilities.usage.storable = elements.into_iter().collect();
+        self.capabilities.storable = ElementSet::from_iter(elements);
         self
     }
 
     pub fn computable(mut self, elements: impl IntoIterator<Item = ElementType>) -> Self {
-        self.capabilities.usage.computable = elements.into_iter().collect();
+        self.capabilities.computable = ElementSet::from_iter(elements);
         self
     }
 
     pub fn atomic_add(mut self, elements: impl IntoIterator<Item = ElementType>) -> Self {
-        self.capabilities.usage.atomic_add = elements.into_iter().collect();
-        self
-    }
-
-    pub fn cooperative_matrix(
-        mut self,
-        combinations: impl IntoIterator<Item = (ElementType, ElementType)>,
-    ) -> Self {
-        self.capabilities.usage.cooperative_matrix = combinations.into_iter().collect();
+        self.capabilities.atomic_add = ElementSet::from_iter(elements);
         self
     }
 
@@ -244,44 +252,65 @@ impl CapabilitiesBuilder {
         self
     }
 
-    pub fn max_allocation(mut self, bytes: u64) -> Self {
-        self.capabilities.max_allocation = bytes;
+    pub fn subgroup_size(mut self, size: u32) -> Self {
+        self.capabilities.subgroup_size = size;
         self
     }
 
-    pub fn plane_size(mut self, min: u32, max: u32) -> Self {
-        self.capabilities.plane_size = (min, max);
+    pub fn pinnable_subgroup_sizes(mut self, sizes: Option<SubgroupSizes>) -> Self {
+        self.capabilities.pinnable_subgroup_sizes = sizes;
         self
     }
 
-    pub fn max_units_per_cube(mut self, units: u32) -> Self {
-        self.capabilities.max_units_per_cube = units;
+    pub fn max_workgroup_invocations(mut self, invocations: u32) -> Self {
+        self.capabilities.max_workgroup_invocations = invocations;
         self
     }
 
-    pub fn max_cube_count(mut self, x: u32, y: u32, z: u32) -> Self {
-        self.capabilities.max_cube_count = (x, y, z);
+    pub fn max_workgroup_size(mut self, size: [u32; 3]) -> Self {
+        self.capabilities.max_workgroup_size = size;
+        self
+    }
+
+    pub fn max_workgroups(mut self, groups: [u32; 3]) -> Self {
+        self.capabilities.max_workgroups = groups;
+        self
+    }
+
+    pub fn max_shared_memory(mut self, bytes: usize) -> Self {
+        self.capabilities.max_shared_memory = bytes;
+        self
+    }
+
+    pub fn supports_f16(mut self, supported: bool) -> Self {
+        self.capabilities.supports_f16 = supported;
+        self
+    }
+
+    pub fn cooperative_matrices(mut self, matrices: Vec<CooperativeMatrixProperties>) -> Self {
+        self.capabilities.cooperative_matrices = matrices;
+        self
+    }
+
+    pub fn device_memory_bytes(mut self, bytes: u64) -> Self {
+        self.capabilities.device_memory_bytes = bytes;
         self
     }
 
     /// Finishes the table, refusing one that cannot describe a device.
-    ///
-    /// The limits a launch is sized from start at zero specifically so a forgotten setter is
-    /// caught here, at the fixture's construction, rather than later as a silently wrong
-    /// `cube_dim` or `cube_count`.
     pub fn build(self) -> Capabilities {
         assert_ne!(
-            self.capabilities.plane_size.0, 0,
-            "CapabilitiesBuilder::plane_size was never set, so this table cannot describe a device",
+            self.capabilities.subgroup_size, 0,
+            "CapabilitiesBuilder::subgroup_size was never set, so this table cannot describe a device",
         );
         assert_ne!(
-            self.capabilities.max_units_per_cube, 0,
-            "CapabilitiesBuilder::max_units_per_cube was never set, so this table cannot describe a device",
+            self.capabilities.max_workgroup_invocations, 0,
+            "CapabilitiesBuilder::max_workgroup_invocations was never set, so this table cannot describe a device",
         );
         assert_ne!(
-            self.capabilities.max_cube_count,
-            (0, 0, 0),
-            "CapabilitiesBuilder::max_cube_count was never set, so this table cannot describe a device",
+            self.capabilities.max_workgroups,
+            [0, 0, 0],
+            "CapabilitiesBuilder::max_workgroups was never set, so this table cannot describe a device",
         );
 
         self.capabilities
@@ -290,7 +319,7 @@ impl CapabilitiesBuilder {
 
 /// Opens `accelerator` on `device` and reads what it can do.
 ///
-/// Returns `None` when the backend cannot express the device, and when it does not start at all.
+/// Returns `None` when the backend cannot express the device or does not start.
 pub fn capabilities_for(accelerator: Accelerator, device: Device) -> Option<Capabilities> {
     let client = probe_client(accelerator, device)?;
     let capabilities = Capabilities::from_properties(accelerator, client.properties());
@@ -300,96 +329,114 @@ pub fn capabilities_for(accelerator: Accelerator, device: Device) -> Option<Capa
 
 #[cfg(test)]
 mod tests {
-    use cubecl::features::{AtomicUsage, Features, MmaConfig, TypeUsage};
-    use cubecl::ir::{
-        DeviceIdentity,
-        DeviceProperties,
-        ElemType,
-        FloatKind,
-        HardwareProperties,
-        MemoryDeviceProperties,
-        Type,
-        UIntKind,
-    };
-    use cubecl::profile::TimingMethod;
+    use av_gpu_client::{CooperativeMatrixScope, GpuFeatures};
 
     use super::*;
     use crate::default_accelerators;
 
-    /// Whichever backend this build enables, so these tests compile under any single one.
-    ///
-    /// The `compile_error!` guard in `lib.rs` means the list is never empty.
     fn any_accelerator() -> Accelerator {
         default_accelerators()[0]
     }
 
-    fn hardware() -> HardwareProperties {
-        HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 8,
-            max_shared_memory_size: 48 << 10,
-            max_cube_count: (65535, 65535, 65535),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 64),
-            num_streaming_multiprocessors: None,
-            num_cpu_cores: None,
-            last_level_cache_size: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            max_vector_size: 4,
-            cube_mma_reserved_shared_memory: 0,
+    fn properties(supports_f16: bool) -> DeviceProperties {
+        DeviceProperties {
+            name: "Test GPU".to_string(),
+            vendor_id: 0x1002,
+            device_id: 0x1234,
+            driver_version: 1,
+            subgroup_size: 32,
+            pinnable_subgroup_sizes: Some(SubgroupSizes {
+                min: 32,
+                max: 64,
+                full_subgroups: true,
+            }),
+            supports_f16,
+            enabled_features: GpuFeatures::none(),
+            cooperative_matrices: Vec::new(),
+            max_workgroups: [65535, 65535, 65535],
+            max_shared_bytes: 48 << 10,
+            max_workgroup_invocations: 1024,
+            max_workgroup_size: [1024, 1024, 64],
+            host_mapped_device_memory: true,
+            device_memory_bytes: 8 << 30,
+            storage_offset_alignment: 32,
         }
     }
 
-    fn properties() -> DeviceProperties {
-        DeviceProperties::new(
-            Features::default(),
-            MemoryDeviceProperties::new(1 << 30, 32),
-            hardware(),
-            TimingMethod::System,
-            DeviceIdentity::default(),
-        )
+    fn f16_into_f32_matrix() -> CooperativeMatrixProperties {
+        CooperativeMatrixProperties {
+            m_size: 16,
+            n_size: 16,
+            k_size: 16,
+            a_type: CooperativeMatrixType::F16,
+            b_type: CooperativeMatrixType::F16,
+            c_type: CooperativeMatrixType::F32,
+            result_type: CooperativeMatrixType::F32,
+            saturating_accumulation: false,
+            scope: CooperativeMatrixScope::Subgroup,
+        }
     }
 
     #[test]
     fn the_geometry_is_read_straight_off_the_properties() {
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties());
+        let props = properties(false);
+        let capabilities = Capabilities::from_properties(any_accelerator(), &props);
 
+        assert_eq!(capabilities.accelerator, any_accelerator());
         assert_eq!(capabilities.alignment, 32);
-        assert_eq!(capabilities.max_allocation, 1 << 30);
-        assert_eq!(capabilities.max_cube_count, (65535, 65535, 65535));
-        assert_eq!(capabilities.max_cube_dim, (1024, 1024, 64));
-        assert_eq!(capabilities.max_units_per_cube, 1024);
+        assert_eq!(capabilities.max_workgroups, [65535, 65535, 65535]);
+        assert_eq!(capabilities.max_workgroup_size, [1024, 1024, 64]);
+        assert_eq!(capabilities.max_workgroup_invocations, 1024);
         assert_eq!(capabilities.max_shared_memory, 48 << 10);
-        assert_eq!(capabilities.plane_size, (32, 32));
+        assert_eq!(capabilities.subgroup_size, 32);
+        assert_eq!(capabilities.device_memory_bytes, 8 << 30);
+        assert!(capabilities.pinnable_subgroup_sizes.is_some());
     }
 
     #[test]
-    fn a_type_the_device_never_registered_is_supported_for_nothing() {
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties());
+    fn f16_capability_gates_f16_storage_and_compute() {
+        let without = Capabilities::from_properties(any_accelerator(), &properties(false));
+        assert!(!without.supports_f16);
+        assert!(!without.can_store(ElementType::F16));
+        assert!(!without.can_compute(ElementType::F16));
+        assert!(without.can_store(ElementType::F32));
+        assert!(without.can_compute(ElementType::F32));
+        assert!(without.can_atomic_add(ElementType::U32));
+        assert!(without.can_atomic_add(ElementType::I32));
+        assert!(!without.can_atomic_add(ElementType::F32));
 
-        assert!(!capabilities.can_store(ElementType::U16));
-        assert!(!capabilities.can_compute(ElementType::U16));
-        assert!(!capabilities.can_atomic_add(ElementType::U32));
+        let with = Capabilities::from_properties(any_accelerator(), &properties(true));
+        assert!(with.supports_f16);
+        assert!(with.can_store(ElementType::F16));
+        assert!(with.can_compute(ElementType::F16));
     }
 
-    /// A device can hold a type in a buffer and still refuse to do arithmetic in it, which is the
-    /// case a stage negotiating for a narrow integer has to be able to see.
     #[test]
-    fn storage_and_arithmetic_are_reported_separately() {
-        let mut properties = properties();
-        properties.register_type_usage(
-            ElemType::UInt(UIntKind::U16),
-            TypeUsage::Buffer | TypeUsage::Conversion,
-        );
+    fn cooperative_matrix_matching_checks_shape_and_types() {
+        let mut props = properties(true);
+        props.cooperative_matrices.push(f16_into_f32_matrix());
 
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties);
+        let capabilities = Capabilities::from_properties(any_accelerator(), &props);
 
-        assert!(capabilities.can_store(ElementType::U16));
-        assert!(!capabilities.can_compute(ElementType::U16));
+        assert!(capabilities.has_cooperative_matrix());
+        assert!(capabilities.supports_cooperative_matrix(
+            16,
+            16,
+            16,
+            CooperativeMatrixType::F16,
+            CooperativeMatrixType::F16,
+            CooperativeMatrixType::F32,
+            CooperativeMatrixType::F32,
+        ));
+        assert!(!capabilities.supports_cooperative_matrix(
+            16,
+            16,
+            16,
+            CooperativeMatrixType::F16,
+            CooperativeMatrixType::F16,
+            CooperativeMatrixType::F16,
+            CooperativeMatrixType::F16,
+        ));
     }
 
     #[test]
@@ -397,92 +444,52 @@ mod tests {
         let capabilities = Capabilities::builder(any_accelerator())
             .storable([ElementType::F32, ElementType::U16, ElementType::U8])
             .computable([ElementType::F32, ElementType::U8])
-            .atomic_add([ElementType::F32])
+            .atomic_add([ElementType::U32])
             .alignment(64)
-            .max_allocation(2 << 30)
-            .plane_size(32, 32)
-            .max_units_per_cube(1024)
-            .max_cube_count(65535, 65535, 65535)
+            .subgroup_size(32)
+            .max_workgroup_invocations(1024)
+            .max_workgroup_size([1024, 1024, 64])
+            .max_workgroups([65535, 65535, 65535])
+            .supports_f16(true)
+            .cooperative_matrices(vec![f16_into_f32_matrix()])
+            .device_memory_bytes(4 << 30)
             .build();
 
         assert!(capabilities.can_store(ElementType::U16));
         assert!(!capabilities.can_compute(ElementType::U16));
         assert!(capabilities.can_compute(ElementType::F32));
-        assert!(capabilities.can_atomic_add(ElementType::F32));
-        assert!(!capabilities.can_atomic_add(ElementType::U8));
-    }
-
-    /// A device that holds a type but cannot do maths in it is the case a stage falls back on, and
-    /// no accelerator on this machine reports it.
-    #[test]
-    fn storable_does_not_imply_computable() {
-        let capabilities = Capabilities::builder(any_accelerator())
-            .storable([ElementType::U16])
-            .plane_size(32, 32)
-            .max_units_per_cube(1024)
-            .max_cube_count(65535, 65535, 65535)
-            .build();
-
-        assert!(capabilities.can_store(ElementType::U16));
-        assert!(!capabilities.can_compute(ElementType::U16));
-    }
-
-    #[test]
-    #[should_panic(expected = "CapabilitiesBuilder::plane_size was never set")]
-    fn building_without_plane_size_fails_at_the_fixture_rather_than_later() {
-        Capabilities::builder(any_accelerator())
-            .max_units_per_cube(1024)
-            .max_cube_count(65535, 65535, 65535)
-            .build();
-    }
-
-    #[test]
-    #[should_panic(expected = "CapabilitiesBuilder::max_units_per_cube was never set")]
-    fn building_without_max_units_per_cube_fails_at_the_fixture_rather_than_later() {
-        Capabilities::builder(any_accelerator())
-            .plane_size(32, 32)
-            .build();
-    }
-
-    #[test]
-    #[should_panic(expected = "CapabilitiesBuilder::max_cube_count was never set")]
-    fn building_without_max_cube_count_fails_at_the_fixture_rather_than_later() {
-        Capabilities::builder(any_accelerator())
-            .plane_size(32, 32)
-            .max_units_per_cube(1024)
-            .build();
-    }
-
-    #[test]
-    fn a_type_registered_for_arithmetic_reports_it() {
-        let mut properties = properties();
-        properties.register_type_usage(ElemType::UInt(UIntKind::U16), TypeUsage::all());
-
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties);
-
-        assert!(capabilities.can_store(ElementType::U16));
-        assert!(capabilities.can_compute(ElementType::U16));
-    }
-
-    #[test]
-    fn atomic_add_is_reported_only_when_registered() {
-        let mut properties = properties();
-        properties.register_atomic_type_usage(
-            Type::new(ElemType::UInt(UIntKind::U32)),
-            AtomicUsage::LoadStore | AtomicUsage::Add,
-        );
-
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties);
-
         assert!(capabilities.can_atomic_add(ElementType::U32));
-        assert!(!capabilities.can_atomic_add(ElementType::F32));
+        assert!(!capabilities.can_atomic_add(ElementType::U8));
+        assert!(capabilities.supports_f16);
+        assert!(capabilities.has_cooperative_matrix());
+        assert_eq!(capabilities.device_memory_bytes, 4 << 30);
     }
 
     #[test]
-    fn the_accelerator_is_carried_through() {
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties());
+    #[should_panic(expected = "CapabilitiesBuilder::subgroup_size was never set")]
+    fn building_without_subgroup_size_fails_at_construction() {
+        Capabilities::builder(any_accelerator())
+            .max_workgroup_invocations(1024)
+            .max_workgroups([65535, 65535, 65535])
+            .build();
+    }
 
-        assert_eq!(capabilities.accelerator, any_accelerator());
+    #[test]
+    #[should_panic(expected = "CapabilitiesBuilder::max_workgroup_invocations was never set")]
+    fn building_without_max_workgroup_invocations_fails_at_construction() {
+        Capabilities::builder(any_accelerator())
+            .subgroup_size(32)
+            .max_workgroups([65535, 65535, 65535])
+            .build();
+    }
+
+    #[test]
+    #[should_panic(expected = "CapabilitiesBuilder::max_workgroups was never set")]
+    fn building_without_max_workgroups_fails_at_construction() {
+        Capabilities::builder(any_accelerator())
+            .subgroup_size(32)
+            .max_workgroup_invocations(1024)
+            .build();
     }
 
     #[test]
@@ -502,33 +509,6 @@ mod tests {
         for (element, expected) in widths {
             assert_eq!(element.bytes(), expected, "{element:?}");
         }
-    }
-
-    /// A transposition in the mapping would otherwise pass every other test, because they all route
-    /// through the same two types.
-    #[test]
-    fn every_element_maps_to_a_distinct_cubecl_type() {
-        let elements = [
-            ElementType::F32,
-            ElementType::F16,
-            ElementType::BF16,
-            ElementType::U8,
-            ElementType::U16,
-            ElementType::U32,
-            ElementType::I8,
-            ElementType::I16,
-            ElementType::I32,
-        ];
-
-        let mut mapped: Vec<ElemType> = elements.iter().map(|element| element.elem()).collect();
-        mapped.sort_by_key(|elem| format!("{elem:?}"));
-        mapped.dedup();
-
-        assert_eq!(
-            mapped.len(),
-            elements.len(),
-            "two elements map to the same CubeCL type"
-        );
     }
 
     #[test]
@@ -552,11 +532,9 @@ mod tests {
             "{}",
             capabilities.alignment
         );
-        assert!(capabilities.max_allocation > 0);
-        assert!(capabilities.max_units_per_cube > 0);
-        assert!(capabilities.plane_size.0 <= capabilities.plane_size.1);
-
-        // Every backend this crate targets guarantees f32 arithmetic and storage.
+        assert!(capabilities.max_workgroup_invocations > 0);
+        assert!(capabilities.subgroup_size > 0);
+        assert!(capabilities.max_workgroups[0] > 0);
         assert!(capabilities.can_store(ElementType::F32));
         assert!(capabilities.can_compute(ElementType::F32));
     }
@@ -567,81 +545,5 @@ mod tests {
         use crate::testing::TEST_ACCELERATOR;
 
         assert!(capabilities_for(TEST_ACCELERATOR, Device::Discrete { index: 99 }).is_none());
-    }
-
-    fn f16_into_f32() -> MmaConfig {
-        let f16_type = ElemType::Float(FloatKind::F16);
-        let f32_type = ElemType::Float(FloatKind::F32);
-
-        MmaConfig {
-            a_type: f16_type,
-            b_type: f16_type,
-            cd_type: f32_type,
-            m: 16,
-            n: 16,
-            k: 16,
-        }
-    }
-
-    #[test]
-    fn a_cooperative_matrix_the_device_lists_is_reported() {
-        let mut properties = properties();
-        let combination = f16_into_f32();
-        properties.features.matmul.cmma.insert(combination);
-
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties);
-
-        assert!(capabilities.has_cooperative_matrix(ElementType::F16, ElementType::F32));
-        assert!(!capabilities.has_cooperative_matrix(ElementType::F32, ElementType::F32));
-        assert!(!capabilities.has_cooperative_matrix(ElementType::F16, ElementType::F16));
-    }
-
-    #[test]
-    fn a_device_without_cooperative_matrices_reports_none() {
-        let properties = properties();
-
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties);
-
-        assert!(!capabilities.has_cooperative_matrix(ElementType::F16, ElementType::F32));
-    }
-
-    #[test]
-    fn a_combination_with_mixed_inputs_is_not_reported() {
-        let mut properties = properties();
-        let mut combination = f16_into_f32();
-        combination.b_type = ElemType::Float(FloatKind::BF16);
-        properties.features.matmul.cmma.insert(combination);
-
-        let capabilities = Capabilities::from_properties(any_accelerator(), &properties);
-
-        assert!(!capabilities.has_cooperative_matrix(ElementType::F16, ElementType::F32));
-        assert!(!capabilities.has_cooperative_matrix(ElementType::BF16, ElementType::F32));
-    }
-
-    #[test]
-    fn the_builder_sets_cooperative_matrices() {
-        let combinations = [(ElementType::F16, ElementType::F32)];
-
-        let capabilities = Capabilities::builder(any_accelerator())
-            .plane_size(32, 32)
-            .max_units_per_cube(1024)
-            .max_cube_count(65535, 65535, 65535)
-            .cooperative_matrix(combinations)
-            .build();
-
-        assert!(capabilities.has_cooperative_matrix(ElementType::F16, ElementType::F32));
-        assert!(!capabilities.has_cooperative_matrix(ElementType::F32, ElementType::F32));
-    }
-
-    #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
-    #[test]
-    fn this_device_reports_its_cooperative_matrices() {
-        use crate::test_device;
-        use crate::testing::TEST_ACCELERATOR;
-
-        let capabilities = capabilities_for(TEST_ACCELERATOR, test_device()).expect("the device opens");
-        let f16_into_f32 = capabilities.has_cooperative_matrix(ElementType::F16, ElementType::F32);
-
-        println!("f16 into f32 cooperative matrix: {f16_into_f32}");
     }
 }

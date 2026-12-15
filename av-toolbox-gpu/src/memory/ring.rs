@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cubecl::server::Handle;
+use av_gpu_client::BufferRange;
 
 use crate::frame::{Channel, Frame, FrameFormat, FrameMeta, Plane, PlaneBuffer};
 
@@ -13,8 +13,8 @@ pub struct RingSpec {
 
 /// Where every plane of every slot sits inside a ring's one allocation.
 ///
-/// Slots are evenly spaced and every plane starts on the device's alignment, so a kernel can take
-/// the whole ring as one binding and index into it, or take a single plane as its own.
+/// Slots are evenly spaced and every plane starts on at least a 4-byte aligned device offset, so a
+/// kernel can take the whole ring as one binding or take a single plane as its own ranged view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingGeometry {
     slots: usize,
@@ -27,6 +27,7 @@ pub struct RingGeometry {
 
 impl RingGeometry {
     pub fn new(spec: &RingSpec, alignment: usize) -> Self {
+        let alignment = alignment.max(4);
         let plane_sizes = spec.format.plane_sizes();
 
         let mut plane_offsets = Vec::with_capacity(plane_sizes.len());
@@ -108,9 +109,14 @@ impl Ring {
         &self.format
     }
 
-    /// The whole ring, for a kernel that indexes across slots itself.
-    pub fn whole(&self) -> &Handle {
-        self.buffer.handle()
+    /// The whole ring buffer, for a kernel that indexes across slots itself.
+    pub fn whole(&self) -> &PlaneBuffer {
+        &self.buffer
+    }
+
+    /// The whole ring as a [BufferRange] for kernel dispatch.
+    pub fn whole_range(&self) -> BufferRange<'_> {
+        self.buffer.as_range()
     }
 
     /// One plane of one slot, as a view into the ring's allocation.
@@ -128,16 +134,12 @@ impl Ring {
         let bytes = self.geometry.plane_bytes(index)?;
         let (width, height) = self.format.channel_dimensions(channel)?;
 
-        let total = self.geometry.total_bytes();
-        let tail = total - offset - bytes;
-
-        let handle = self
-            .buffer
-            .handle()
-            .clone()
-            .offset_start(offset as u64)
-            .offset_end(tail as u64);
-        let buffer = PlaneBuffer::view(Some(self.buffer.clone()), handle, bytes);
+        let buffer = PlaneBuffer::view(
+            Some(self.buffer.clone()),
+            self.buffer.device_buffer().clone(),
+            offset as u64,
+            bytes,
+        );
 
         Some(Plane::new(buffer, width, height))
     }
@@ -160,7 +162,7 @@ mod tests {
     use super::*;
     use crate::memory::pool::BufferPool;
     use crate::testing::CountingAllocator;
-    use crate::{Channel, ColourInfo, FrameLayout, SampleFormat, StreamPolicy, Subsampling};
+    use crate::{Channel, ColourInfo, FrameLayout, SampleFormat, Subsampling};
 
     fn format(width: u32, height: u32) -> FrameFormat {
         FrameFormat {
@@ -208,7 +210,6 @@ mod tests {
         }
     }
 
-    /// A ring is one allocation, so its total has to cover the last plane of the last slot.
     #[test]
     fn the_total_covers_every_slot() {
         let geometry = geometry(3, 64);
@@ -239,11 +240,19 @@ mod tests {
     }
 
     #[test]
-    fn an_alignment_of_one_wastes_nothing() {
-        let geometry = geometry(2, 1);
-        let format = format(64, 64);
+    fn an_alignment_below_four_is_clamped_to_four() {
+        let spec = RingSpec {
+            slots: 2,
+            format: format(10, 10),
+        };
+        let geometry = RingGeometry::new(&spec, 1);
 
-        assert_eq!(geometry.total_bytes(), format.total_bytes() * 2);
+        assert_eq!(geometry.plane_bytes(0), Some(100));
+        assert_eq!(geometry.plane_bytes(1), Some(25));
+        assert_eq!(geometry.plane_offset(0, 1), Some(100));
+        assert_eq!(geometry.plane_offset(0, 2), Some(128));
+        assert_eq!(geometry.slot_offset(1), Some(156));
+        assert_eq!(geometry.total_bytes(), 312);
     }
 
     #[test]
@@ -264,8 +273,6 @@ mod tests {
         assert_eq!(geometry.slot_offset(0), Some(0));
     }
 
-    /// Every other test uses a format whose planes are already aligned, so this is the only one
-    /// that fails if the padding is dropped.
     #[test]
     fn a_plane_that_does_not_fill_its_alignment_is_padded() {
         let spec = RingSpec {
@@ -288,7 +295,7 @@ mod tests {
 
     fn ring(slots: usize) -> (Arc<CountingAllocator>, Ring) {
         let allocator = Arc::new(CountingAllocator::new(64));
-        let pool = BufferPool::new(allocator.clone(), StreamPolicy::SharedStream);
+        let pool = BufferPool::new(allocator.clone());
         let spec = RingSpec {
             slots,
             format: format(64, 64),
@@ -299,8 +306,6 @@ mod tests {
         (allocator, ring)
     }
 
-    /// A ring is one reservation however many slots it holds, which is what lets a temporal kernel
-    /// take it as a single binding.
     #[test]
     fn a_ring_is_one_reservation() {
         let (allocator, ring) = ring(9);
@@ -332,12 +337,10 @@ mod tests {
         assert!(ring.slot_plane(0, Channel::R).is_none());
     }
 
-    /// Slot views are windows onto the ring's one allocation, so dropping one must not hand any
-    /// memory back to the pool while the ring still holds it.
     #[test]
     fn dropping_a_slot_view_recycles_nothing() {
         let allocator = Arc::new(CountingAllocator::new(64));
-        let pool = BufferPool::new(allocator.clone(), StreamPolicy::SharedStream);
+        let pool = BufferPool::new(allocator.clone());
         let ring = pool.ring(RingSpec {
             slots: 2,
             format: format(64, 64),
@@ -349,12 +352,10 @@ mod tests {
         assert_eq!(allocator.count(), 2, "a slot view was recycled into the pool");
     }
 
-    /// A view is a window into the ring's one allocation, so the allocation must not go back to the
-    /// pool while a window is still pointing into it.
     #[test]
     fn a_ring_dropped_while_a_view_lives_recycles_nothing() {
         let allocator = Arc::new(CountingAllocator::new(64));
-        let pool = BufferPool::new(allocator.clone(), StreamPolicy::SharedStream);
+        let pool = BufferPool::new(allocator.clone());
         let spec = RingSpec {
             slots: 2,
             format: format(64, 64),
@@ -381,8 +382,6 @@ mod tests {
         );
     }
 
-    /// Dimensions come from the format and say nothing about where a view points, so the offset is
-    /// the thing worth asserting.
     #[test]
     fn each_slot_view_points_at_its_own_slot() {
         let (_allocator, ring) = ring(3);
@@ -391,31 +390,20 @@ mod tests {
             let expected = ring.geometry().plane_offset(slot, 0).expect("the plane exists");
             let luma = ring.slot_plane(slot, Channel::Y).expect("the ring carries luma");
 
-            assert_eq!(
-                luma.buffer().handle().offset_start,
-                Some(expected as u64),
-                "slot {slot}"
-            );
+            assert_eq!(luma.offset(), expected as u64, "slot {slot}");
         }
     }
 
-    /// A view has to stop at its own plane, not run to the end of the ring, or an overrun on one
-    /// slot lands silently in the next.
     #[test]
     fn a_slot_view_is_bounded_at_its_far_end() {
         let (_allocator, ring) = ring(3);
 
         let luma = ring.slot_plane(0, Channel::Y).expect("the ring carries luma");
 
-        assert_eq!(
-            luma.buffer().handle().size_in_used(),
-            luma.buffer().bytes() as u64,
-            "the view reaches past its own plane",
-        );
+        assert_eq!(luma.bytes(), luma.buffer().bytes());
+        assert_eq!(luma.bytes(), 64 * 64);
     }
 
-    /// Two views onto one slot are separate buffers over the same memory, so a writer taking one
-    /// would corrupt the other and the history the ring is holding.
     #[test]
     fn two_views_of_one_slot_cannot_both_be_taken_for_writing() {
         let (_allocator, ring) = ring(2);

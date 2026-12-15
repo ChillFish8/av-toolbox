@@ -1,32 +1,17 @@
 use std::sync::Arc;
 
-use cubecl::prelude::Client;
-use cubecl_environment::stream::StreamId;
+use av_gpu_client::GpuClient;
 
 use crate::memory::{BufferPool, ClientAllocator};
-use crate::probe::{open_client, supported_device};
-use crate::{
-    Accelerator,
-    Capabilities,
-    Device,
-    FrameContext,
-    Retune,
-    RuntimeError,
-    StreamPolicy,
-    Tuning,
-    resolve,
-};
-
-/// The one stream every client of a [StreamPolicy::SharedStream] backend queues on.
-const SHARED_STREAM: StreamId = StreamId { value: 0 };
+use crate::probe::open_client;
+use crate::{Accelerator, Capabilities, Device, FrameContext, Retune, RuntimeError, Tuning, resolve};
 
 /// What a stage is built against.
 ///
 /// It carries the client the stage will launch kernels on, what that device can do, and the pool its
 /// frames come from.
 pub struct BuildContext {
-    client: Client,
-    cubecl_device: cubecl::Device,
+    client: GpuClient,
     capabilities: Capabilities,
     pool: BufferPool,
     device: Device,
@@ -35,51 +20,14 @@ pub struct BuildContext {
 }
 
 impl BuildContext {
-    fn new(accelerator: Accelerator, device: Device, cubecl_device: cubecl::Device, client: Client) -> Self {
-        let policy = StreamPolicy::for_accelerator(accelerator);
-
-        Self::with_policy(accelerator, device, cubecl_device, client, policy)
-    }
-
-    /// A context whose clients keep work across threads in order by `policy`.
-    ///
-    /// Under [StreamPolicy::SharedStream] the client is pinned to one stream before anything
-    /// clones it, so every clone queues on that stream whichever thread uses it.
-    pub(crate) fn with_policy(
-        accelerator: Accelerator,
-        device: Device,
-        cubecl_device: cubecl::Device,
-        mut client: Client,
-        policy: StreamPolicy,
-    ) -> Self {
-        if policy == StreamPolicy::SharedStream {
-            // Safety: CubeCL gives no contract beyond warning against this. Every clone of this
-            // client is taken after this point, so all of them agree on the stream, and a stream
-            // shared between threads is ordered by the order work reaches it.
-            unsafe {
-                client.set_stream(SHARED_STREAM);
-            }
-        }
-
-        Self::assemble(accelerator, device, cubecl_device, client, policy)
-    }
-
-    fn assemble(
-        accelerator: Accelerator,
-        device: Device,
-        cubecl_device: cubecl::Device,
-        client: Client,
-        policy: StreamPolicy,
-    ) -> Self {
+    fn new(accelerator: Accelerator, device: Device, client: GpuClient) -> Self {
         let capabilities = Capabilities::from_properties(accelerator, client.properties());
-        let pool_client = client.clone();
-        let allocator = ClientAllocator::new(pool_client);
+        let allocator = ClientAllocator::new(client.clone());
         let shared_allocator = Arc::new(allocator);
-        let pool = BufferPool::new(shared_allocator, policy);
+        let pool = BufferPool::new(shared_allocator);
 
         Self {
             client,
-            cubecl_device,
             capabilities,
             pool,
             device,
@@ -88,13 +36,8 @@ impl BuildContext {
         }
     }
 
-    pub fn client(&self) -> &Client {
+    pub fn client(&self) -> &GpuClient {
         &self.client
-    }
-
-    /// The CubeCL device the client was opened on.
-    pub fn cubecl_device(&self) -> &cubecl::Device {
-        &self.cubecl_device
     }
 
     pub const fn capabilities(&self) -> &Capabilities {
@@ -120,10 +63,6 @@ impl BuildContext {
         self.retune
     }
 
-    pub fn stream_policy(&self) -> StreamPolicy {
-        self.pool.stream_policy()
-    }
-
     /// The context this stage's work runs against.
     pub fn frame_context(&self) -> FrameContext {
         FrameContext::new(self.pool.clone(), self.capabilities.clone())
@@ -137,7 +76,7 @@ pub trait BuildTask {
     fn run(self, context: &BuildContext) -> Self::Output;
 }
 
-/// Blocks until the work the calling thread queued on the device has finished.
+/// Blocks until the work queued on the device has finished.
 pub type DeviceSync = Arc<dyn Fn() -> Result<(), RuntimeError> + Send + Sync>;
 
 /// An opened accelerator, ready to build stages against.
@@ -146,54 +85,17 @@ pub struct Backend {
     context: BuildContext,
 }
 
-/// The selector naming the device a client opened on `selected` runs on.
-///
-/// CUDA and ROCm number their devices from zero, so their default is the first one. A wgpu
-/// default is asked of the adapters the backend lists, and a Metal one of the GPUs Metal counts.
-/// A device no selector can name stays [Device::Default].
-fn resolved_selector(selector: Device, selected: &cubecl::Device, overridden: Option<Device>) -> Device {
-    if selector != Device::Default {
-        return selector;
-    }
-
-    match selected {
-        cubecl::Device::Wgpu(wgpu_device) => resolve::wgpu_default(wgpu_device.backend, overridden),
-        cubecl::Device::Cuda(_) | cubecl::Device::Hip(_) => Device::Discrete { index: 0 },
-        #[cfg(feature = "metal")]
-        cubecl::Device::Metal(_) => {
-            let gpus = resolve::MetalGpus::count();
-            gpus.default_selector()
-        },
-        _ => Device::Default,
-    }
-}
-
 impl Backend {
-    /// Opens `accelerator` on `device`, or reports that it cannot run here.
-    ///
-    /// Unlike probing, the client is kept, because everything built against this backend launches
-    /// its kernels on it.
+    /// Opens `accelerator` on `device`, or returns `None` when it cannot run here.
     pub fn open(accelerator: Accelerator, device: Device) -> Option<Self> {
-        // CubeCL reads the override as the client opens, and only for the default device.
-        let wgpu_override = if device == Device::Default {
-            resolve::wgpu_override()
-        } else {
-            None
-        };
-
-        let converted = device.to_cubecl(accelerator);
-        let selected = supported_device(converted)?;
-        let client = open_client(accelerator, device, &selected)?;
-        let resolved = resolved_selector(device, &selected, wgpu_override);
-        let context = BuildContext::new(accelerator, resolved, selected, client);
+        let client = open_client(accelerator, device)?;
+        let resolved = resolve::resolved_selector(accelerator, device, client.properties());
+        let context = BuildContext::new(accelerator, resolved, client);
 
         Some(Self { accelerator, context })
     }
 
     /// Opens the first accelerator this build enables that starts on `device`.
-    ///
-    /// This is the same order [default_accelerators](crate::default_accelerators) gives, so a
-    /// caller that wants a particular backend names it and one that does not takes what works.
     pub fn open_default(device: Device) -> Option<Self> {
         crate::default_accelerators()
             .into_iter()
@@ -216,14 +118,16 @@ impl Backend {
         self.accelerator
     }
 
+    pub fn client(&self) -> &GpuClient {
+        self.context.client()
+    }
+
     /// The context every stage built against this backend shares.
     pub const fn context(&self) -> &BuildContext {
         &self.context
     }
 
     /// The device this backend runs on, with [Device::Default] resolved to the one the backend picked.
-    ///
-    /// It stays [Device::Default] only when no selector can name the device picked.
     pub const fn device(&self) -> Device {
         self.context.device()
     }
@@ -233,25 +137,16 @@ impl Backend {
         self.context.capabilities()
     }
 
-    pub fn stream_policy(&self) -> StreamPolicy {
-        self.context.stream_policy()
-    }
-
     /// The context stages built against this backend do their work through.
     pub fn frame_context(&self) -> FrameContext {
         self.context.frame_context()
     }
 
-    /// A hook blocking until the work the calling thread queued on this device has finished.
+    /// A hook blocking until the work queued on this device has finished.
     pub fn device_sync(&self) -> DeviceSync {
         let client = self.context.client().clone();
 
-        Arc::new(move || {
-            let pending = client.sync();
-            let synced = cubecl::future::block_on(pending);
-
-            synced.map_err(RuntimeError::Sync)
-        })
+        Arc::new(move || client.sync().map_err(RuntimeError::Sync))
     }
 
     /// Runs `task` against this backend's context.
@@ -286,8 +181,6 @@ mod tests {
         assert_eq!(backend.accelerator(), TEST_ACCELERATOR);
         assert!(backend.capabilities().can_compute(crate::ElementType::F32));
 
-        /// Work that reports what it was handed, which is all this needs to prove the dispatch
-        /// reaches a real client.
         struct ReportAlignment;
 
         impl BuildTask for ReportAlignment {
@@ -316,7 +209,6 @@ mod tests {
     #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
     #[test]
     fn the_default_device_resolves_to_one_the_backend_lists() {
-        // Opening the default device would leave the GPU the tests are pinned to.
         if test_device() != Device::Default {
             return;
         }
