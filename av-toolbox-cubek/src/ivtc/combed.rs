@@ -1,234 +1,74 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::ivtc as shader;
+use crate::{DevicePlane, assert_plane};
 
-#[cube(launch_unchecked)]
-fn clear_u32_kernel(values: &mut [u32]) {
-    if ABSOLUTE_POS >= values.len() {
-        terminate!();
-    }
-
-    values[ABSOLUTE_POS] = 0u32;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ClearU32Push {
+    count: u32,
+    row_stride: u32,
 }
 
-#[cube]
-pub(super) fn tap(input: &[f32], width: u32, x: u32, y: u32) -> i32 {
-    let index = (y * width + x) as usize;
-    i32::cast_from(input[index])
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CombMaskPush {
+    samples: u32,
+    width: u32,
+    height: u32,
+    cthresh: i32,
+    row_stride: u32,
 }
 
-/// Whether sample (`x`, `y`) is combed, the way `calcMI` marks it.
-#[cube]
-fn combed_at(input: &[f32], width: u32, height: u32, x: u32, y: u32, cthresh: i32) -> bool {
-    let cthresh6 = cthresh * 6;
-    let last = height - 1;
-    let here = tap(input, width, x, y);
-    let mut combed = false;
-
-    if y == 0 {
-        let below = tap(input, width, x, 1);
-        let first = here - below;
-        if first > cthresh || first < -cthresh {
-            let two_below = tap(input, width, x, 2);
-            let curve = two_below + here * 4 + two_below - below * 6;
-            combed = i32::abs(curve) > cthresh6;
-        }
-    } else if y == last {
-        let above = tap(input, width, x, y - 1);
-        let first = here - above;
-        if first > cthresh || first < -cthresh {
-            let two_above = tap(input, width, x, y - 2);
-            let curve = two_above * 2 + here * 4 - above * 6;
-            combed = i32::abs(curve) > cthresh6;
-        }
-    } else {
-        let above = tap(input, width, x, y - 1);
-        let below = tap(input, width, x, y + 1);
-        let first = here - above;
-        let second = here - below;
-        let peak = first > cthresh && second > cthresh;
-        let trough = first < -cthresh && second < -cthresh;
-
-        if peak || trough {
-            // Row 1 mirrors its missing upper tap from below, and row `height - 2` its lower tap from above.
-            let mut outer_above_row = 3u32;
-            let mut outer_below_row = 3u32;
-            if y > 1 {
-                outer_above_row = y - 2;
-                outer_below_row = y + 2;
-                if y == last - 1 {
-                    outer_below_row = y - 2;
-                }
-            }
-
-            let outer_above = tap(input, width, x, outer_above_row);
-            let outer_below = tap(input, width, x, outer_below_row);
-            let curve = outer_above + here * 4 + outer_below - (above + below) * 3;
-            combed = i32::abs(curve) > cthresh6;
-        }
-    }
-
-    combed
-}
-
-#[cube(launch_unchecked)]
-fn comb_mask_kernel(input: &[f32], mask: &mut [u32], width: u32, height: u32, cthresh: i32) {
-    if ABSOLUTE_POS >= mask.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let x = position % width;
-    let y = position / width;
-
-    let mut combed = true;
-    if cthresh >= 0 {
-        combed = combed_at(input, width, height, x, y, cthresh);
-    }
-
-    if combed {
-        mask[ABSOLUTE_POS] = 255u32;
-    } else {
-        mask[ABSOLUTE_POS] = 0u32;
-    }
-}
-
-/// Whether sample (`x`, `y`) of `mask` is set along with at least one of its 8 neighbours.
-#[cube]
-fn clustered(mask: &[u32], width: u32, x: u32, y: u32) -> bool {
-    let centre = mask[(y * width + x) as usize] == 255u32;
-
-    let mut set_count = 0u32;
-    for row_offset in 0..3u32 {
-        for column_offset in 0..3u32 {
-            let row = y + row_offset - 1u32;
-            let column = x + column_offset - 1u32;
-            let index = (row * width + column) as usize;
-            if mask[index] == 255u32 {
-                set_count += 1u32;
-            }
-        }
-    }
-
-    // The count includes the centre, so a neighbour is set once it passes one.
-    let neighboured = set_count > 1u32;
-    centre && neighboured
-}
-
-#[cube]
-fn mark(luma: &mut [u32], luma_width: u32, row: u32, column: u32, shift_x: u32) {
-    let start = row * luma_width + column;
-    luma[start as usize] = 255u32;
-    if shift_x > 0 {
-        luma[(start + 1) as usize] = 255u32;
-    }
-}
-
-#[cube(launch_unchecked)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
-fn chroma_into_luma_kernel(
-    u: &[u32],
-    v: &[u32],
-    luma: &mut [u32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ChromaIntoLumaPush {
+    samples: u32,
     chroma_width: u32,
     chroma_height: u32,
     luma_width: u32,
     shift_x: u32,
     shift_y: u32,
-) {
-    if ABSOLUTE_POS >= u.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let x = position % chroma_width;
-    let y = position / chroma_width;
-    let inside = x >= 1 && x < chroma_width - 1 && y >= 1 && y < chroma_height - 1;
-    if !inside {
-        terminate!();
-    }
-
-    let combed = clustered(u, chroma_width, x, y) || clustered(v, chroma_width, x, y);
-    if combed {
-        let row = y << shift_y;
-        let column = x << shift_x;
-        mark(luma, luma_width, row, column, shift_x);
-
-        if shift_y > 0 {
-            mark(luma, luma_width, row + 1, column, shift_x);
-            if y % 2 == 1 {
-                mark(luma, luma_width, row - 1, column, shift_x);
-            } else {
-                mark(luma, luma_width, row + 2, column, shift_x);
-            }
-        }
-    }
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn block_counts_kernel(
-    mask: &[u32],
-    counts: &mut [Atomic<u32>],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BlockCountsPush {
+    units: u32,
     width: u32,
-    height: u32,
     block_x: u32,
     block_y: u32,
     blocks_across: u32,
-) {
-    let position = ABSOLUTE_POS as u32;
-    if position >= width * (height - 2) {
-        terminate!();
-    }
-
-    let x = position % width;
-    let y = position / width + 1;
-    let above = mask[((y - 1) * width + x) as usize] == 255u32;
-    let here = mask[(y * width + x) as usize] == 255u32;
-    let below = mask[((y + 1) * width + x) as usize] == 255u32;
-
-    if above && here && below {
-        let half_x = block_x / 2;
-        let half_y = block_y / 2;
-        let row_stride = blocks_across * 4;
-        let first_row = (y / block_y) * row_stride;
-        let second_row = ((y + half_y) / block_y) * row_stride;
-        let first_column = (x / block_x) * 4;
-        let second_column = ((x + half_x) / block_x) * 4;
-
-        counts[(first_row + first_column) as usize].fetch_add(1u32);
-        counts[(first_row + second_column + 1) as usize].fetch_add(1u32);
-        counts[(second_row + first_column + 2) as usize].fetch_add(1u32);
-        counts[(second_row + second_column + 3) as usize].fetch_add(1u32);
-    }
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn max_count_kernel(counts: &[u32], results: &mut [Atomic<u32>], slot: u32) {
-    if ABSOLUTE_POS >= counts.len() {
-        terminate!();
-    }
-
-    results[slot as usize].fetch_max(counts[ABSOLUTE_POS]);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MaxCountPush {
+    count_len: u32,
+    slot: u32,
+    row_stride: u32,
 }
 
-pub(super) fn clear(client: &Client, dispatch: &impl Dispatch, plane: DevicePlane<'_>) {
-    let values = plane.array();
+pub(super) fn clear(client: &GpuClient, plane: DevicePlane<'_>) -> Result<(), GpuError> {
     let samples = plane.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &shader::CLEAR_U32;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ClearU32Push {
+        count: samples as u32,
+        row_stride,
+    };
+    let bindings = [plane.range()];
 
-    // Safety: the plane holds `samples` u32 values and the kernel writes nothing past them.
-    unsafe {
-        clear_u32_kernel::launch_unchecked(client, cubes, unit, values);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// A plane of f32 code values and the u32 comb mask it builds, both of one size.
+#[derive(Debug, Clone, Copy)]
 pub struct CombPlanes<'a> {
     pub input: DevicePlane<'a>,
     pub mask: DevicePlane<'a>,
@@ -238,7 +78,7 @@ pub struct CombPlanes<'a> {
 ///
 /// `cthresh` is already scaled to the input's bit depth. A negative `cthresh` marks every sample. The plane
 /// must be at least 4 rows tall.
-pub fn comb_mask(client: &Client, dispatch: &impl Dispatch, planes: CombPlanes<'_>, cthresh: i32) {
+pub fn comb_mask(client: &GpuClient, planes: CombPlanes<'_>, cthresh: i32) -> Result<(), GpuError> {
     let width = planes.input.width();
     let height = planes.input.height();
     assert!(height >= 4, "the comb mask needs 4 rows, the plane has {height}");
@@ -246,19 +86,23 @@ pub fn comb_mask(client: &Client, dispatch: &impl Dispatch, planes: CombPlanes<'
     assert_plane(&planes.mask, width, height, "mask");
 
     let samples = planes.mask.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-    let input = planes.input.array();
-    let mask = planes.mask.array();
+    let kernel = &shader::COMB_MASK;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = CombMaskPush {
+        samples: samples as u32,
+        width,
+        height,
+        cthresh,
+        row_stride,
+    };
+    let bindings = [planes.input.range(), planes.mask.range()];
 
-    // Safety: both planes hold `samples` values, every tap stays inside the plane's 4 or more rows, and each
-    // unit writes only its own sample.
-    unsafe {
-        comb_mask_kernel::launch_unchecked(client, cubes, unit, input, mask, width, height, cthresh);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The U and V comb masks and the luma comb mask they mark into.
+#[derive(Debug, Clone, Copy)]
 pub struct ChromaMasks<'a> {
     pub u: DevicePlane<'a>,
     pub v: DevicePlane<'a>,
@@ -270,12 +114,11 @@ pub struct ChromaMasks<'a> {
 /// `shift_x` and `shift_y` are the chroma subsampling, so the chroma planes are the luma plane shifted down
 /// by them. Chroma samples on the plane's edge are never tested, though they still count as neighbours.
 pub fn chroma_into_luma(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     masks: ChromaMasks<'_>,
     shift_x: u32,
     shift_y: u32,
-) {
+) -> Result<(), GpuError> {
     let luma_width = masks.luma.width();
     let luma_height = masks.luma.height();
     let chroma_width = masks.u.width();
@@ -290,30 +133,21 @@ pub fn chroma_into_luma(
     assert_plane(&masks.luma, luma_width, luma_height, "luma mask");
 
     let samples = masks.u.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-    let u = masks.u.array();
-    let v = masks.v.array();
-    let luma = masks.luma.array();
+    let kernel = &shader::CHROMA_INTO_LUMA;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ChromaIntoLumaPush {
+        samples: samples as u32,
+        chroma_width,
+        chroma_height,
+        luma_width,
+        shift_x,
+        shift_y,
+        row_stride,
+    };
+    let bindings = [masks.u.range(), masks.v.range(), masks.luma.range()];
 
-    // Safety: both chroma masks hold `samples` values and only units inside their edge read neighbours. The
-    // luma rows and columns marked stay inside the luma mask the chroma subsamples. Units that mark one luma
-    // sample all write 255.
-    unsafe {
-        chroma_into_luma_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            u,
-            v,
-            luma,
-            chroma_width,
-            chroma_height,
-            luma_width,
-            shift_x,
-            shift_y,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The width and height of one block a mic counts.
@@ -340,6 +174,7 @@ pub fn mic_count_len(width: u32, height: u32, blocks: MicBlocks) -> usize {
 /// The luma comb mask, the counts one mic works in and the results it writes into.
 ///
 /// `counts` holds [mic_count_len] `u32` values and `results` one `u32` per slot.
+#[derive(Debug, Clone, Copy)]
 pub struct MicPlanes<'a> {
     pub mask: DevicePlane<'a>,
     pub counts: DevicePlane<'a>,
@@ -347,8 +182,8 @@ pub struct MicPlanes<'a> {
 }
 
 /// Zeroes every slot of `results`.
-pub fn clear_mics(client: &Client, dispatch: &impl Dispatch, results: DevicePlane<'_>) {
-    clear(client, dispatch, results);
+pub fn clear_mics(client: &GpuClient, results: DevicePlane<'_>) -> Result<(), GpuError> {
+    clear(client, results)
 }
 
 /// Raises `results[slot]` to the mic of `planes.mask`, as VIVTC's `calcMI` counts it.
@@ -356,7 +191,7 @@ pub fn clear_mics(client: &Client, dispatch: &impl Dispatch, results: DevicePlan
 /// The mic is the highest count of samples in any block of four offset grids whose mask is set on their own
 /// row and the rows above and below. Each side of a block must be a power of 2. `results[slot]` must be
 /// cleared first, with [clear_mics].
-pub fn mic(client: &Client, dispatch: &impl Dispatch, planes: MicPlanes<'_>, blocks: MicBlocks, slot: u32) {
+pub fn mic(client: &GpuClient, planes: MicPlanes<'_>, blocks: MicBlocks, slot: u32) -> Result<(), GpuError> {
     let width = planes.mask.width();
     let height = planes.mask.height();
     assert!(height >= 3, "a mic needs 3 rows, the mask has {height}");
@@ -380,30 +215,38 @@ pub fn mic(client: &Client, dispatch: &impl Dispatch, planes: MicPlanes<'_>, blo
         planes.results.samples(),
     );
 
-    clear(client, dispatch, planes.counts);
+    clear(client, planes.counts)?;
 
+    let max_workgroups = client.properties().max_workgroups;
     let units = width as usize * (height as usize - 2);
-    let cubes = dispatch.cube_count(units);
-    let unit = dispatch.cube_dim();
-    let across = blocks_across(width, blocks);
-    let mask = planes.mask.array();
-    let counts = planes.counts.array();
+    let counts_kernel = &shader::BLOCK_COUNTS;
+    let (counts_groups, counts_stride) = row_stride_1d(units, counts_kernel.workgroup[0], max_workgroups);
+    let counts_push = BlockCountsPush {
+        units: units as u32,
+        width,
+        block_x: blocks.x,
+        block_y: blocks.y,
+        blocks_across: blocks_across(width, blocks),
+        row_stride: counts_stride,
+    };
+    let counts_bindings = [planes.mask.range(), planes.counts.range()];
+    launch_groups(
+        client,
+        counts_kernel,
+        &[],
+        &counts_push,
+        &counts_bindings,
+        counts_groups,
+    )?;
 
-    // Safety: each unit reads its own mask sample and the ones above and below inside the plane, and adds
-    // into counts of blocks that hold its sample, which `mic_count_len` sizes.
-    unsafe {
-        block_counts_kernel::launch_unchecked(
-            client, cubes, unit, mask, counts, width, height, blocks.x, blocks.y, across,
-        );
-    }
+    let max_kernel = &shader::MAX_COUNT;
+    let (max_groups, max_stride) = row_stride_1d(count_len, max_kernel.workgroup[0], max_workgroups);
+    let max_push = MaxCountPush {
+        count_len: count_len as u32,
+        slot,
+        row_stride: max_stride,
+    };
+    let max_bindings = [planes.counts.range(), planes.results.range()];
 
-    let cubes = dispatch.cube_count(count_len);
-    let unit = dispatch.cube_dim();
-    let counts = planes.counts.array();
-    let results = planes.results.array();
-
-    // Safety: each unit reads its own count, and `slot` is inside the results.
-    unsafe {
-        max_count_kernel::launch_unchecked(client, cubes, unit, counts, results, slot);
-    }
+    launch_groups(client, max_kernel, &[], &max_push, &max_bindings, max_groups)
 }

@@ -24,7 +24,7 @@ use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::pointwise::TIE_GAP;
 use super::{DEVICE_TOLERANCE, codes};
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// The most samples of a frame the composite search clip test may leave out as ties.
 const MAX_TIE_SKIPS: usize = 16;
@@ -56,10 +56,9 @@ impl BuildTask for StepRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let (width, height) = (self.size.0 as u32, self.size.1 as u32);
         let bytes = self.size.0 * self.size.1 * size_of::<f32>();
-        let tables = QtgmcTables::new(client, &[(width, height)]);
+        let tables = QtgmcTables::new(client, &[(width, height)]).expect("qtgmc tables should upload");
 
         let first = empty(client, bytes);
         let second = empty(client, bytes);
@@ -67,8 +66,8 @@ impl BuildTask for StepRun {
 
         let mut results = Vec::with_capacity(self.frames.len());
         for inputs in &self.frames {
-            let handles: Vec<_> = inputs.iter().map(|values| upload_f32(client, values)).collect();
-            let input = plane(&handles[0], width, height);
+            let buffers: Vec<_> = inputs.iter().map(|values| upload_f32(client, values)).collect();
+            let input = plane(&buffers[0], width, height);
             let scratch = StepScratch {
                 first: plane(&first, width, height),
                 second: plane(&second, width, height),
@@ -79,27 +78,27 @@ impl BuildTask for StepRun {
                 Step::Search => {
                     let planes = SearchPlanes {
                         repaired: input,
-                        bob: plane(&handles[1], width, height),
+                        bob: plane(&buffers[1], width, height),
                         scratch,
                         output: output_plane,
                     };
-                    search_clip_from_repaired(client, &sizing, &tables, planes, self.bits);
+                    search_clip_from_repaired(client, &tables, planes, self.bits)
+                        .expect("search_clip_from_repaired should dispatch");
                 },
                 Step::Resharpen => {
-                    smode2_resharpen(client, &sizing, input, scratch, output_plane, STRENGTH, self.bits);
+                    smode2_resharpen(client, input, scratch, output_plane, STRENGTH, self.bits)
+                        .expect("smode2_resharpen should dispatch");
                 },
                 Step::BackBlend => {
                     let planes = BackBlendPlanes {
                         sharpened: input,
-                        unsharpened: plane(&handles[1], width, height),
+                        unsharpened: plane(&buffers[1], width, height),
                         scratch,
                         output: output_plane,
                     };
-                    back_blend(client, &sizing, &tables, planes, self.bits);
+                    back_blend(client, &tables, planes, self.bits).expect("back_blend should dispatch");
                 },
             }
-
-            cubecl::future::block_on(client.sync()).expect("the device should finish");
 
             results.push(read_f32(client, &output));
         }
@@ -280,7 +279,7 @@ impl BuildTask for TablesRun {
     type Output = Vec<(usize, Parity, Parity, u32)>;
 
     fn run(self, build: &BuildContext) -> Self::Output {
-        let tables = QtgmcTables::new(build.client(), &self.planes);
+        let tables = QtgmcTables::new(build.client(), &self.planes).expect("qtgmc tables should upload");
 
         let mut found = Vec::new();
         for plane_index in 0..self.planes.len() {

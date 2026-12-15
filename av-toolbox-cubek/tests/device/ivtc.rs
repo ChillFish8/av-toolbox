@@ -42,10 +42,9 @@ use av_toolbox_cubek::testing::{
     synthetic_clips,
     vfm_matched_frames,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
-use cubecl::server::Handle;
+use av_toolbox_gpu::{BuildContext, BuildTask, GpuBuffer};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, read_u32, upload_f32, upload_u32};
+use crate::support::{backend, empty, plane, read_f32, read_u32, upload_f32, upload_u32};
 
 fn to_floats(samples: &[i32]) -> Vec<f32> {
     samples.iter().map(|sample| *sample as f32).collect()
@@ -72,7 +71,6 @@ impl BuildTask for Weave {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let bytes = self.matching.len() * size_of::<f32>();
 
         let matching = upload_f32(client, &self.matching);
@@ -84,9 +82,7 @@ impl BuildTask for Weave {
             other: plane(&other, self.width, self.height),
             output: plane(&output, self.width, self.height),
         };
-        weave(client, &sizing, planes, self.matching_parity);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        weave(client, planes, self.matching_parity).expect("weave should dispatch");
 
         read_f32(client, &output)
     }
@@ -156,7 +152,6 @@ impl BuildTask for Differences {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let segment_count = segments(self.width);
         let sum_bytes = self.height as usize * segment_count as usize * size_of::<u32>();
 
@@ -169,9 +164,7 @@ impl BuildTask for Differences {
             second: plane(&second, self.width, self.height),
             sums: plane(&sums, segment_count, self.height),
         };
-        difference_sums(client, &sizing, planes);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        difference_sums(client, planes).expect("difference_sums should dispatch");
 
         read_u32(client, &sums)
     }
@@ -253,12 +246,11 @@ struct CombAndCount {
 fn device_comb_mask(
     build: &BuildContext,
     input: &[f32],
-    mask: &Handle,
+    mask: &GpuBuffer,
     size: (u32, u32),
     cthresh: i32,
-) -> Handle {
+) -> GpuBuffer {
     let client = build.client();
-    let sizing = Sizing(build.frame_context());
     let (width, height) = size;
     let input = upload_f32(client, input);
 
@@ -266,7 +258,7 @@ fn device_comb_mask(
         input: plane(&input, width, height),
         mask: plane(mask, width, height),
     };
-    comb_mask(client, &sizing, planes, cthresh);
+    comb_mask(client, planes, cthresh).expect("comb_mask should dispatch");
 
     input
 }
@@ -276,7 +268,6 @@ impl BuildTask for CombAndCount {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let luma_size = (LUMA_WIDTH, LUMA_HEIGHT);
         let chroma_size = (LUMA_WIDTH / 2, LUMA_HEIGHT / 2);
         let luma_bytes = (LUMA_WIDTH * LUMA_HEIGHT) as usize * size_of::<u32>();
@@ -286,7 +277,7 @@ impl BuildTask for CombAndCount {
 
         let counts = empty(client, count_len * size_of::<u32>());
         let results = empty(client, slots as usize * size_of::<u32>());
-        clear_mics(client, &sizing, plane(&results, slots, 1));
+        clear_mics(client, plane(&results, slots, 1)).expect("clear_mics should dispatch");
 
         let mut masks = Vec::new();
         let mut inputs = Vec::new();
@@ -309,19 +300,17 @@ impl BuildTask for CombAndCount {
                 v: plane(&v, chroma_size.0, chroma_size.1),
                 luma: plane(&luma, LUMA_WIDTH, LUMA_HEIGHT),
             };
-            chroma_into_luma(client, &sizing, chroma_masks, 1, 1);
+            chroma_into_luma(client, chroma_masks, 1, 1).expect("chroma_into_luma should dispatch");
 
             let mic_planes = MicPlanes {
                 mask: plane(&luma, LUMA_WIDTH, LUMA_HEIGHT),
                 counts: plane(&counts, count_len as u32, 1),
                 results: plane(&results, slots, 1),
             };
-            mic(client, &sizing, mic_planes, BLOCKS, slot as u32);
+            mic(client, mic_planes, BLOCKS, slot as u32).expect("mic should dispatch");
 
             masks.push((luma, u, v));
         }
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
 
         let masks = masks
             .iter()
@@ -460,9 +449,8 @@ struct FieldCompares {
 }
 
 /// Uploads one plane's frames and launches its field compare, handing back every buffer it uses.
-fn launch_compare(build: &BuildContext, compare: &ComparePlane) -> [Handle; 6] {
+fn launch_compare(build: &BuildContext, compare: &ComparePlane) -> [GpuBuffer; 6] {
     let client = build.client();
-    let sizing = Sizing(build.frame_context());
     let (width, height) = (compare.width, compare.height);
     let samples = (width * height) as usize;
     let sums_len = compare_sums_len(width, height);
@@ -484,7 +472,7 @@ fn launch_compare(build: &BuildContext, compare: &ComparePlane) -> [Handle; 6] {
         map: plane(&map, width, height),
         sums: plane(&sums, sums_len as u32, 1),
     };
-    compare_fields(client, &sizing, planes, compare.pass);
+    compare_fields(client, planes, compare.pass).expect("compare_fields should dispatch");
 
     [previous, current, next, differences, map, sums]
 }
@@ -494,13 +482,11 @@ impl BuildTask for FieldCompares {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let launched: Vec<[Handle; 6]> = self
+        let launched: Vec<[GpuBuffer; 6]> = self
             .planes
             .iter()
             .map(|compare| launch_compare(build, compare))
             .collect();
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
 
         launched
             .iter()
@@ -682,7 +668,6 @@ impl BuildTask for ChromaMarking {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let chroma_width = LUMA_WIDTH >> self.shift_x;
         let chroma_height = LUMA_HEIGHT >> self.shift_y;
 
@@ -698,9 +683,8 @@ impl BuildTask for ChromaMarking {
             v: plane(&v_mask, chroma_width, chroma_height),
             luma: plane(&luma, LUMA_WIDTH, LUMA_HEIGHT),
         };
-        chroma_into_luma(client, &sizing, masks, self.shift_x, self.shift_y);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        chroma_into_luma(client, masks, self.shift_x, self.shift_y)
+            .expect("chroma_into_luma should dispatch");
 
         let marked = read_u32(client, &luma);
         to_bytes(&marked)
@@ -780,8 +764,6 @@ impl BuildTask for CombMasks {
             let input = device_comb_mask(build, samples, &mask, (*width, *height), self.cthresh);
             launched.push((input, mask));
         }
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
 
         launched
             .iter()
@@ -911,7 +893,6 @@ impl BuildTask for DecimateCells {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let (luma_width, luma_height) = self.dims[0];
         let (across, down) = half_block_grid(luma_width, luma_height, self.halves[0]);
         let cell_count = across as usize * down as usize;
@@ -928,9 +909,8 @@ impl BuildTask for DecimateCells {
                 current: plane(&current, width, height),
                 cells: plane(&plane_cells, across, down),
             };
-            half_block_differences(client, &sizing, planes, self.halves[plane_index], across);
-
-            cubecl::future::block_on(client.sync()).expect("the device should finish");
+            half_block_differences(client, planes, self.halves[plane_index], across)
+                .expect("half_block_differences should dispatch");
 
             let found = read_u32(client, &plane_cells);
             for (cell, value) in cells.iter_mut().zip(found) {

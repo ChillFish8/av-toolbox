@@ -26,7 +26,6 @@ pub use self::reference::{
     reference_clamped_difference,
     reference_repair_blend,
     reference_resharpen,
-    reference_sad_mask,
     reference_search_clip,
     reference_search_inputs,
     reference_shimmer,
@@ -34,4 +33,3 @@ pub use self::reference::{
     reference_tr0,
     reference_vertical_blur,
 };
-pub use super::qtgmc_fixtures::{FixturePlane, QtgmcFixture, qtgmc_fixture, write_qtgmc_inputs};

@@ -40,13 +40,8 @@ mod lineart;
 mod dehalo;
 mod dering;
 
-// Slice 1G: deinterlace + ivtc
-
-#[cfg(any())]
 mod bwdif;
-#[cfg(any())]
 mod ivtc;
-#[cfg(any())]
 mod qtgmc;
 
 // Slice 1I: aa
@@ -105,8 +100,6 @@ pub use self::based::{
 };
 // Re-exports for Slice 1C: blur + neighbourhood
 pub use self::bilateral::{reference_bilateral, reference_range_weight};
-// Re-exports for Slice 1G: deinterlace + ivtc
-#[cfg(any())]
 pub use self::bwdif::{BWDIF_FIXTURES, BwdifFixture, BwdifReferencePlanes, reference_bwdif};
 #[cfg(any())]
 pub use self::cnn::{SyntheticLayer, reference_layer, reference_relu, synthetic_layer};
@@ -176,7 +169,6 @@ pub use self::h264::{
 };
 pub use self::heatmap::{reference_colour, reference_heatmap, reference_strength};
 pub use self::hysteresis::reference_hysteresis;
-#[cfg(any())]
 pub use self::ivtc::{
     DecimateDropFixture,
     DecimateMetricFixture,
@@ -309,14 +301,11 @@ pub use self::qed::{
     reference_qed,
     reference_qed_plane,
 };
-#[cfg(any())]
 pub use self::qtgmc::{
     FieldClip,
-    FixturePlane,
     Interpolate,
     ProgressiveClip,
     QtgmcFieldSteps,
-    QtgmcFixture,
     QtgmcReferenceRun,
     QtgmcReferenceSettings,
     ReferenceInput,
@@ -325,7 +314,6 @@ pub use self::qtgmc::{
     badly_clips,
     field_clips,
     qtgmc_deltas,
-    qtgmc_fixture,
     reference_back_blend,
     reference_blur_and_spread,
     reference_bob,
@@ -336,14 +324,12 @@ pub use self::qtgmc::{
     reference_qtgmc_run,
     reference_repair_blend,
     reference_resharpen,
-    reference_sad_mask,
     reference_search_clip,
     reference_search_inputs,
     reference_shimmer,
     reference_temporal_limits,
     reference_tr0,
     reference_vertical_blur,
-    write_qtgmc_inputs,
 };
 pub use self::qtgmc_fixtures::{FixturePlane, QtgmcFixture, qtgmc_fixture, write_qtgmc_inputs};
 pub use self::resize::{
@@ -377,7 +363,6 @@ pub use self::warp::{
     reference_warp_sharp,
 };
 use crate::Edge;
-#[cfg(any())]
 pub use crate::ivtc::{FieldSums, MatchSums};
 
 /// A small fixed-seed generator, so every run draws the same planes.

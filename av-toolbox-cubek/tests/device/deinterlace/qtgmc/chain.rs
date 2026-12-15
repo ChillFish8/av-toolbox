@@ -47,16 +47,12 @@ use av_toolbox_cubek::testing::{
     reference_qtgmc_field,
     reference_search_inputs,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{BuildContext, BuildTask, GpuBuffer, GpuClient};
 
 use super::DEVICE_TOLERANCE;
 use super::pointwise::TIE_GAP;
 use crate::motion::{CHROMA, DevicePyramid, read_field};
-use crate::support::{Sizing, backend, empty, plane, read_f32, read_u32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, read_u32, upload_f32};
 
 /// How many frames of the clip the chain runs over.
 const FRAMES: usize = 5;
@@ -108,8 +104,7 @@ struct ChainRun {
 
 /// The device, its tables and the clip's format.
 struct Device<'a> {
-    client: &'a Client,
-    sizing: Sizing,
+    client: &'a GpuClient,
     tables: QtgmcTables,
     sizes: [(u32, u32); 3],
     bits: u32,
@@ -118,106 +113,95 @@ struct Device<'a> {
 const SCALES: [PlaneScale; 3] = [PlaneScale::LUMA, CHROMA, CHROMA];
 
 impl Device<'_> {
-    fn empty(&self, plane_index: usize) -> Handle {
+    fn empty(&self, plane_index: usize) -> GpuBuffer {
         let (width, height) = self.sizes[plane_index];
 
         empty(self.client, (width * height) as usize * size_of::<f32>())
     }
 
-    fn plane<'h>(&self, handle: &'h Handle, plane_index: usize) -> DevicePlane<'h> {
+    fn plane<'h>(&self, buffer: &'h GpuBuffer, plane_index: usize) -> DevicePlane<'h> {
         let (width, height) = self.sizes[plane_index];
 
-        plane(handle, width, height)
+        plane(buffer, width, height)
     }
 
-    fn scratch<'h>(&self, handles: &'h [Handle; 2], plane_index: usize) -> StepScratch<'h> {
+    fn scratch<'h>(&self, buffers: &'h [GpuBuffer; 2], plane_index: usize) -> StepScratch<'h> {
         StepScratch {
-            first: self.plane(&handles[0], plane_index),
-            second: self.plane(&handles[1], plane_index),
+            first: self.plane(&buffers[0], plane_index),
+            second: self.plane(&buffers[1], plane_index),
         }
     }
 
-    fn scratch_handles(&self, plane_index: usize) -> [Handle; 2] {
+    fn scratch_buffers(&self, plane_index: usize) -> [GpuBuffer; 2] {
         [0, 1].map(|_| self.empty(plane_index))
     }
 
-    fn read(&self, handle: &Handle) -> Vec<f32> {
-        cubecl::future::block_on(self.client.sync()).expect("the device should finish");
-
-        read_f32(self.client, handle)
+    fn read(&self, buffer: &GpuBuffer) -> Vec<f32> {
+        read_f32(self.client, buffer)
     }
 
     fn bob(&self, frame: &[f32], parity: Parity, plane_index: usize) -> Vec<f32> {
-        let frame_handle = upload_f32(self.client, frame);
+        let frame_buffer = upload_f32(self.client, frame);
         let output = self.empty(plane_index);
 
         let planes = BobPlanes {
-            frame: self.plane(&frame_handle, plane_index),
+            frame: self.plane(&frame_buffer, plane_index),
             output: self.plane(&output, plane_index),
         };
-        bob(
-            self.client,
-            &self.sizing,
-            planes,
-            self.tables.bob(plane_index, parity),
-        );
+        bob(self.client, planes, self.tables.bob(plane_index, parity)).expect("bob should dispatch");
 
         self.read(&output)
     }
 
     fn tr0(&self, bobs: &[Vec<f32>], tr0: u32) -> Vec<f32> {
-        let handles: Vec<Handle> = bobs
+        let buffers: Vec<GpuBuffer> = bobs
             .iter()
             .map(|values| upload_f32(self.client, values))
             .collect();
-        let planes: Vec<_> = handles.iter().map(|handle| self.plane(handle, 0)).collect();
+        let planes: Vec<_> = buffers.iter().map(|buffer| self.plane(buffer, 0)).collect();
         let weights: Vec<f32> = tr0_taps(tr0).iter().map(|(_, weight)| *weight).collect();
         let output = self.empty(0);
 
-        weighted_sum(
-            self.client,
-            &self.sizing,
-            &planes,
-            &weights,
-            self.plane(&output, 0),
-        );
+        weighted_sum(self.client, &planes, &weights, self.plane(&output, 0))
+            .expect("weighted_sum should dispatch");
 
         self.read(&output)
     }
 
     fn shimmer(&self, input: &[f32], reference: &[f32], plane_index: usize) -> Vec<f32> {
-        let input_handle = upload_f32(self.client, input);
-        let reference_handle = upload_f32(self.client, reference);
+        let input_buffer = upload_f32(self.client, input);
+        let reference_buffer = upload_f32(self.client, reference);
         let scratch = [0, 1, 2, 3].map(|_| self.empty(plane_index));
         let output = self.empty(plane_index);
 
         let planes = ShimmerPlanes {
-            input: self.plane(&input_handle, plane_index),
-            reference: self.plane(&reference_handle, plane_index),
+            input: self.plane(&input_buffer, plane_index),
+            reference: self.plane(&reference_buffer, plane_index),
             difference: self.plane(&scratch[0], plane_index),
             first: self.plane(&scratch[1], plane_index),
             positive_choke: self.plane(&scratch[2], plane_index),
             negative_choke: self.plane(&scratch[3], plane_index),
             output: self.plane(&output, plane_index),
         };
-        shimmer(self.client, &self.sizing, planes, self.bits);
+        shimmer(self.client, planes, self.bits).expect("shimmer should dispatch");
 
         self.read(&output)
     }
 
     fn search_clip(&self, repaired: &[f32], bob_plane: &[f32]) -> Vec<f32> {
-        let repaired_handle = upload_f32(self.client, repaired);
-        let bob_handle = upload_f32(self.client, bob_plane);
-        let scratch = self.scratch_handles(0);
+        let repaired_buffer = upload_f32(self.client, repaired);
+        let bob_buffer = upload_f32(self.client, bob_plane);
+        let scratch = self.scratch_buffers(0);
         let output = self.empty(0);
 
         let planes = SearchPlanes {
-            repaired: self.plane(&repaired_handle, 0),
-            bob: self.plane(&bob_handle, 0),
+            repaired: self.plane(&repaired_buffer, 0),
+            bob: self.plane(&bob_buffer, 0),
             scratch: self.scratch(&scratch, 0),
             output: self.plane(&output, 0),
         };
-        search_clip_from_repaired(self.client, &self.sizing, &self.tables, planes, self.bits);
+        search_clip_from_repaired(self.client, &self.tables, planes, self.bits)
+            .expect("search_clip_from_repaired should dispatch");
 
         self.read(&output)
     }
@@ -228,11 +212,11 @@ impl Device<'_> {
 
         normalise(
             self.client,
-            &self.sizing,
             self.plane(&input, 0),
             self.plane(&output, 0),
             self.bits,
-        );
+        )
+        .expect("normalise should dispatch");
 
         self.read(&output)
     }
@@ -242,7 +226,7 @@ impl Device<'_> {
         let levels = MotionSettings::default().pyramid_levels;
 
         let pyramid = DevicePyramid::upload(self.client, luma, width, height, levels);
-        build_pyramid(self.client, &self.sizing, &pyramid.pyramid());
+        build_pyramid(self.client, &pyramid.pyramid()).expect("build_pyramid should dispatch");
 
         pyramid
     }
@@ -257,17 +241,17 @@ impl Device<'_> {
         let mut fields = Vec::with_capacity(neighbours.len());
         for neighbour in neighbours {
             let neighbour_pyramid = self.pyramid(neighbour);
-            let buffers = FieldBuffers::new(self.client, &grid);
+            let buffers = FieldBuffers::new(self.client, &grid).expect("field buffers should allocate");
             let field = buffers.field(settings.pel, false);
             search(
                 self.client,
-                &self.sizing,
                 &centre_pyramid.pyramid(),
                 &neighbour_pyramid.pyramid(),
                 &field,
                 &settings,
                 None,
-            );
+            )
+            .expect("search should dispatch");
             fields.push(buffers);
         }
 
@@ -276,7 +260,7 @@ impl Device<'_> {
 
     fn flags(&self, fields: &[FieldBuffers]) -> SceneFlags {
         let pel = MotionSettings::default().pel;
-        let flags = SceneFlags::new(self.client, fields.len() as u32);
+        let flags = SceneFlags::new(self.client, fields.len() as u32).expect("scene flags should allocate");
         let device_fields: Vec<_> = fields.iter().map(|buffers| buffers.field(pel, false)).collect();
 
         scene_change_flags(
@@ -284,7 +268,8 @@ impl Device<'_> {
             &device_fields,
             flags.plane(),
             QtgmcReferenceSettings::SCENE_CHANGE,
-        );
+        )
+        .expect("scene_change_flags should dispatch");
 
         flags
     }
@@ -303,23 +288,17 @@ impl Device<'_> {
 
         let mut compensated = Vec::with_capacity(neighbours.len());
         for (index, neighbour) in neighbours {
-            let neighbour_handle = upload_f32(self.client, neighbour);
+            let neighbour_buffer = upload_f32(self.client, neighbour);
             let output = self.empty(plane_index);
             let planes = CompensatePlanes {
                 centre: self.plane(&centre, plane_index),
-                neighbour: self.plane(&neighbour_handle, plane_index),
+                neighbour: self.plane(&neighbour_buffer, plane_index),
                 output: self.plane(&output, plane_index),
             };
             let field = fields[*index].field(pel, false);
             let flag = flags.flag(*index as u32);
-            compensate(
-                self.client,
-                &self.sizing,
-                planes,
-                &field,
-                flag,
-                SCALES[plane_index],
-            );
+            compensate(self.client, planes, &field, flag, SCALES[plane_index])
+                .expect("compensate should dispatch");
 
             compensated.push(output);
         }
@@ -328,16 +307,16 @@ impl Device<'_> {
         let lower = self.empty(plane_index);
         let neighbour_planes: Vec<_> = compensated
             .iter()
-            .map(|handle| self.plane(handle, plane_index))
+            .map(|buffer| self.plane(buffer, plane_index))
             .collect();
         temporal_limits(
             self.client,
-            &self.sizing,
             self.plane(&centre, plane_index),
             &neighbour_planes,
             self.plane(&upper, plane_index),
             self.plane(&lower, plane_index),
-        );
+        )
+        .expect("temporal_limits should dispatch");
 
         (self.read(&upper), self.read(&lower))
     }
@@ -353,8 +332,8 @@ impl Device<'_> {
     ) -> Vec<f32> {
         let (fields, flags) = motion;
         let pel = MotionSettings::default().pel;
-        let centre_handle = upload_f32(self.client, centre);
-        let handles: Vec<Handle> = neighbours
+        let centre_buffer = upload_f32(self.client, centre);
+        let buffers: Vec<GpuBuffer> = neighbours
             .iter()
             .map(|(_, values)| upload_f32(self.client, values))
             .collect();
@@ -362,93 +341,93 @@ impl Device<'_> {
 
         let degrain_neighbours: Vec<DegrainNeighbour<'_>> = neighbours
             .iter()
-            .zip(&handles)
-            .map(|((index, _), handle)| DegrainNeighbour {
-                plane: self.plane(handle, plane_index),
+            .zip(&buffers)
+            .map(|((index, _), buffer)| DegrainNeighbour {
+                plane: self.plane(buffer, plane_index),
                 field: fields[*index].field(pel, false),
                 flag: flags.flag(*index as u32),
             })
             .collect();
         degrain(
             self.client,
-            &self.sizing,
-            self.plane(&centre_handle, plane_index),
+            self.plane(&centre_buffer, plane_index),
             &degrain_neighbours,
             self.plane(&output, plane_index),
             settings,
             SCALES[plane_index],
             plane_index > 0,
-        );
+        )
+        .expect("degrain should dispatch");
 
         self.read(&output)
     }
 
     fn merge(&self, first: &[f32], second: &[f32], weight: f32, plane_index: usize) -> Vec<f32> {
-        let first_handle = upload_f32(self.client, first);
-        let second_handle = upload_f32(self.client, second);
+        let first_buffer = upload_f32(self.client, first);
+        let second_buffer = upload_f32(self.client, second);
         let output = self.empty(plane_index);
 
         merge(
             self.client,
-            &self.sizing,
-            self.plane(&first_handle, plane_index),
-            self.plane(&second_handle, plane_index),
+            self.plane(&first_buffer, plane_index),
+            self.plane(&second_buffer, plane_index),
             self.plane(&output, plane_index),
             weight,
-        );
+        )
+        .expect("merge should dispatch");
 
         self.read(&output)
     }
 
     fn resharpen(&self, input: &[f32], strength: f32, plane_index: usize) -> Vec<f32> {
-        let input_handle = upload_f32(self.client, input);
-        let scratch = self.scratch_handles(plane_index);
+        let input_buffer = upload_f32(self.client, input);
+        let scratch = self.scratch_buffers(plane_index);
         let output = self.empty(plane_index);
 
         smode2_resharpen(
             self.client,
-            &self.sizing,
-            self.plane(&input_handle, plane_index),
+            self.plane(&input_buffer, plane_index),
             self.scratch(&scratch, plane_index),
             self.plane(&output, plane_index),
             strength,
             self.bits,
-        );
+        )
+        .expect("smode2_resharpen should dispatch");
 
         self.read(&output)
     }
 
     fn back_blend(&self, sharpened: &[f32], unsharpened: &[f32]) -> Vec<f32> {
-        let sharpened_handle = upload_f32(self.client, sharpened);
-        let unsharpened_handle = upload_f32(self.client, unsharpened);
-        let scratch = self.scratch_handles(0);
+        let sharpened_buffer = upload_f32(self.client, sharpened);
+        let unsharpened_buffer = upload_f32(self.client, unsharpened);
+        let scratch = self.scratch_buffers(0);
         let output = self.empty(0);
 
         let planes = BackBlendPlanes {
-            sharpened: self.plane(&sharpened_handle, 0),
-            unsharpened: self.plane(&unsharpened_handle, 0),
+            sharpened: self.plane(&sharpened_buffer, 0),
+            unsharpened: self.plane(&unsharpened_buffer, 0),
             scratch: self.scratch(&scratch, 0),
             output: self.plane(&output, 0),
         };
-        back_blend(self.client, &self.sizing, &self.tables, planes, self.bits);
+        back_blend(self.client, &self.tables, planes, self.bits).expect("back_blend should dispatch");
 
         self.read(&output)
     }
 
     fn clamp(&self, input: &[f32], upper: &[f32], lower: &[f32], plane_index: usize) -> Vec<f32> {
-        let input_handle = upload_f32(self.client, input);
-        let upper_handle = upload_f32(self.client, upper);
-        let lower_handle = upload_f32(self.client, lower);
+        let input_buffer = upload_f32(self.client, input);
+        let upper_buffer = upload_f32(self.client, upper);
+        let lower_buffer = upload_f32(self.client, lower);
         let output = self.empty(plane_index);
 
         clamp_between(
             self.client,
-            &self.sizing,
-            self.plane(&input_handle, plane_index),
-            self.plane(&upper_handle, plane_index),
-            self.plane(&lower_handle, plane_index),
+            self.plane(&input_buffer, plane_index),
+            self.plane(&upper_buffer, plane_index),
+            self.plane(&lower_buffer, plane_index),
             self.plane(&output, plane_index),
-        );
+        )
+        .expect("clamp_between should dispatch");
 
         self.read(&output)
     }
@@ -477,8 +456,7 @@ impl BuildTask for ChainRun {
         let client = build.client();
         let device = Device {
             client,
-            sizing: Sizing(build.frame_context()),
-            tables: QtgmcTables::new(client, &self.sizes),
+            tables: QtgmcTables::new(client, &self.sizes).expect("qtgmc tables should upload"),
             sizes: self.sizes,
             bits: self.bits,
         };
@@ -509,7 +487,7 @@ impl BuildTask for ChainRun {
             .iter()
             .map(|buffers| read_field(client, buffers, false))
             .collect();
-        let flag_values = read_u32(client, flags.plane().handle());
+        let flag_values = read_u32(client, flags.plane().range().buffer);
         let found_flags = flag_values.iter().map(|flag| *flag != 0).collect();
         let back_blended = device.back_blend(&steps.resharpened[0], &steps.smoothed[0]);
 

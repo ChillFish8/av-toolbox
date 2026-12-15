@@ -2,7 +2,7 @@ use av_toolbox_cubek::deinterlace::qtgmc::temporal_limits;
 use av_toolbox_cubek::testing::{assert_plane_within, reference_temporal_limits};
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// The limits of a centre row and its neighbours on the device.
 struct LimitsRun {
@@ -15,27 +15,26 @@ impl BuildTask for LimitsRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let width = self.centre.len() as u32;
         let bytes = self.centre.len() * size_of::<f32>();
 
         let centre = upload_f32(client, &self.centre);
-        let handles: Vec<_> = self
+        let buffers: Vec<_> = self
             .neighbours
             .iter()
             .map(|neighbour| upload_f32(client, neighbour))
             .collect();
-        let neighbours: Vec<_> = handles.iter().map(|handle| plane(handle, width, 1)).collect();
+        let neighbours: Vec<_> = buffers.iter().map(|buffer| plane(buffer, width, 1)).collect();
         let upper = empty(client, bytes);
         let lower = empty(client, bytes);
         temporal_limits(
             client,
-            &sizing,
             plane(&centre, width, 1),
             &neighbours,
             plane(&upper, width, 1),
             plane(&lower, width, 1),
-        );
+        )
+        .expect("temporal_limits should dispatch");
 
         (read_f32(client, &upper), read_f32(client, &lower))
     }

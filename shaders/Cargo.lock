@@ -145,6 +145,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-toolbox-shaders-deinterlace"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
+name = "av-toolbox-shaders-ivtc"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
 name = "av-toolbox-shaders-motion"
 version = "0.1.0"
 dependencies = [

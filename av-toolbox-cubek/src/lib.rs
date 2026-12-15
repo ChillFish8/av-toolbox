@@ -53,11 +53,7 @@ pub mod sobel;
 
 pub mod dehalo;
 
-// Slice 1G: deinterlace + ivtc
-
-#[cfg(any())]
 pub mod deinterlace;
-#[cfg(any())]
 pub mod ivtc;
 
 // Slice 1I: aa

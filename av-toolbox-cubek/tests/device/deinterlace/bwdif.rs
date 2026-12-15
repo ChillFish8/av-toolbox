@@ -2,7 +2,7 @@ use av_toolbox_cubek::deinterlace::{BwdifField, BwdifPlanes, bwdif_field};
 use av_toolbox_cubek::testing::{BWDIF_FIXTURES, BwdifReferencePlanes, assert_plane_within, reference_bwdif};
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// The furthest a device sample may sit from the CPU, for fused multiply-adds.
 const TOLERANCE: f32 = 1e-3;
@@ -23,8 +23,6 @@ impl BuildTask for FieldPass {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.current.len() * size_of::<f32>();
 
         let previous = upload_f32(client, &self.previous);
@@ -39,12 +37,10 @@ impl BuildTask for FieldPass {
             next: plane(&next, self.width, self.height),
             spatial: spatial
                 .as_ref()
-                .map(|handle| plane(handle, self.width, self.height)),
+                .map(|buffer| plane(buffer, self.width, self.height)),
             output: plane(&output, self.width, self.height),
         };
-        bwdif_field(client, &sizing, planes, self.field);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        bwdif_field(client, planes, self.field).expect("bwdif_field should dispatch");
 
         read_f32(client, &output)
     }

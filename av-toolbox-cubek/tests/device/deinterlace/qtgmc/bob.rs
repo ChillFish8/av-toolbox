@@ -3,7 +3,7 @@ use av_toolbox_cubek::testing::{assert_plane_within, qtgmc_fixture, reference_bo
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{DEVICE_TOLERANCE, FIXTURE_TOLERANCE, assert_fixture_within, codes, peak};
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// One frame bobbed on the device.
 struct BobRun {
@@ -18,19 +18,16 @@ impl BuildTask for BobRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
 
         let frame = upload_f32(client, &self.frame);
         let output = empty(client, self.frame.len() * size_of::<f32>());
-        let weights = BobWeights::new(client, self.height, self.parity);
+        let weights = BobWeights::new(client, self.height, self.parity).expect("bob weights should upload");
 
         let planes = BobPlanes {
             frame: plane(&frame, self.width, self.height),
             output: plane(&output, self.width, self.height),
         };
-        bob(client, &sizing, planes, &weights);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        bob(client, planes, &weights).expect("bob should dispatch");
 
         read_f32(client, &output)
     }

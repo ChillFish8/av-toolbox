@@ -3,7 +3,7 @@ use av_toolbox_cubek::testing::{QtgmcFixture, assert_plane_within, qtgmc_fixture
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{DEVICE_TOLERANCE, FIXTURE_TOLERANCE, assert_fixture_within, codes, peak};
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// The luma plane of every bob frame of a clip.
 fn luma_bobs(fixture: &QtgmcFixture) -> Vec<Vec<f32>> {
@@ -47,19 +47,16 @@ impl BuildTask for AverageRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
 
-        let handles: Vec<_> = self.window.iter().map(|bob| upload_f32(client, bob)).collect();
-        let planes: Vec<_> = handles
+        let buffers: Vec<_> = self.window.iter().map(|bob| upload_f32(client, bob)).collect();
+        let planes: Vec<_> = buffers
             .iter()
-            .map(|handle| plane(handle, self.width, self.height))
+            .map(|buffer| plane(buffer, self.width, self.height))
             .collect();
         let output = empty(client, self.window[0].len() * size_of::<f32>());
 
         let output_plane = plane(&output, self.width, self.height);
-        weighted_sum(client, &sizing, &planes, &self.weights, output_plane);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        weighted_sum(client, &planes, &self.weights, output_plane).expect("weighted_sum should dispatch");
 
         read_f32(client, &output)
     }

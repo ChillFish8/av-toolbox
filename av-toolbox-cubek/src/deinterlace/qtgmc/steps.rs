@@ -1,4 +1,4 @@
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
 
 use super::{
     QtgmcTables,
@@ -10,28 +10,22 @@ use super::{
     subtract,
     vertical_midpoint,
 };
+use crate::DevicePlane;
 use crate::neighbourhood::{Edge, NeighbourPlanes, Smooth, smooth_with_edge};
-use crate::{DevicePlane, Dispatch};
+use crate::plane::are_distinct;
 
 /// Scratch planes the composite steps pass through, all of one plane size.
+#[derive(Debug, Clone, Copy)]
 pub struct StepScratch<'a> {
     pub first: DevicePlane<'a>,
     pub second: DevicePlane<'a>,
-}
-
-/// Whether every plane is held by a separate handle.
-fn are_distinct(planes: &[DevicePlane<'_>]) -> bool {
-    planes.iter().enumerate().all(|(index, plane)| {
-        planes[index + 1..]
-            .iter()
-            .all(|other| !std::ptr::eq(plane.handle(), other.handle()))
-    })
 }
 
 /// The weight of `repaired` in the search clip's blur.
 const SEARCH_REPAIRED_WEIGHT: f32 = 0.1;
 
 /// The planes the search clip is built from, all of one size and all separate.
+#[derive(Debug, Clone, Copy)]
 pub struct SearchPlanes<'a> {
     pub repaired: DevicePlane<'a>,
     pub bob: DevicePlane<'a>,
@@ -41,12 +35,11 @@ pub struct SearchPlanes<'a> {
 
 /// Builds the clip motion is searched on from `repaired` and the `bob`.
 pub fn search_clip_from_repaired(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     tables: &QtgmcTables,
     planes: SearchPlanes<'_>,
     bits: u32,
-) {
+) -> Result<(), GpuError> {
     let SearchPlanes {
         repaired,
         bob,
@@ -55,44 +48,49 @@ pub fn search_clip_from_repaired(
     } = planes;
     let StepScratch { first, second } = scratch;
     debug_assert!(
-        are_distinct(&[repaired, bob, first, second, output]),
+        are_distinct(&[
+            repaired.range(),
+            bob.range(),
+            first.range(),
+            second.range(),
+            output.range(),
+        ]),
         "the search clip planes must all be separate"
     );
 
-    blur_and_spread(client, dispatch, &tables.narrow, repaired, first);
-
-    merge(client, dispatch, first, repaired, second, SEARCH_REPAIRED_WEIGHT);
-    search_clip(client, dispatch, second, repaired, bob, output, bits);
+    blur_and_spread(client, &tables.narrow, repaired, first)?;
+    merge(client, first, repaired, second, SEARCH_REPAIRED_WEIGHT)?;
+    search_clip(client, second, repaired, bob, output, bits)
 }
 
 /// Resharpens `input` as SMode 2 does, by `strength`.
 pub fn smode2_resharpen(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     scratch: StepScratch<'_>,
     output: DevicePlane<'_>,
     strength: f32,
     bits: u32,
-) {
+) -> Result<(), GpuError> {
     let StepScratch { first, second } = scratch;
     debug_assert!(
-        are_distinct(&[input, first, second, output]),
+        are_distinct(&[input.range(), first.range(), second.range(), output.range()]),
         "the resharpen planes must all be separate"
     );
 
-    vertical_midpoint(client, dispatch, input, first);
+    vertical_midpoint(client, input, first)?;
 
     let smoothing = NeighbourPlanes {
         input: first,
         output: second,
     };
-    smooth_with_edge(client, dispatch, smoothing, Smooth::Binomial, Edge::Clamp);
+    smooth_with_edge(client, smoothing, Smooth::Binomial, Edge::Clamp)?;
 
-    resharpen(client, dispatch, input, second, output, strength, bits);
+    resharpen(client, input, second, output, strength, bits)
 }
 
 /// The planes the back-blend is built from, all of one size and all separate.
+#[derive(Debug, Clone, Copy)]
 pub struct BackBlendPlanes<'a> {
     pub sharpened: DevicePlane<'a>,
     pub unsharpened: DevicePlane<'a>,
@@ -102,12 +100,11 @@ pub struct BackBlendPlanes<'a> {
 
 /// Removes the blur of what sharpening added to luma from `sharpened`.
 pub fn back_blend(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     tables: &QtgmcTables,
     planes: BackBlendPlanes<'_>,
     bits: u32,
-) {
+) -> Result<(), GpuError> {
     let BackBlendPlanes {
         sharpened,
         unsharpened,
@@ -116,11 +113,17 @@ pub fn back_blend(
     } = planes;
     let StepScratch { first, second } = scratch;
     debug_assert!(
-        are_distinct(&[sharpened, unsharpened, first, second, output]),
+        are_distinct(&[
+            sharpened.range(),
+            unsharpened.range(),
+            first.range(),
+            second.range(),
+            output.range(),
+        ]),
         "the back-blend planes must all be separate"
     );
 
-    clamped_difference(client, dispatch, sharpened, unsharpened, first, bits);
-    blur_and_spread(client, dispatch, &tables.wide, first, second);
-    subtract(client, dispatch, sharpened, second, output, bits);
+    clamped_difference(client, sharpened, unsharpened, first, bits)?;
+    blur_and_spread(client, &tables.wide, first, second)?;
+    subtract(client, sharpened, second, output, bits)
 }

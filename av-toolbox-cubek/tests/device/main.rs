@@ -42,11 +42,7 @@ mod sobel;
 
 mod dehalo;
 
-// Slice 1G: deinterlace + ivtc
-
-#[cfg(any())]
 mod deinterlace;
-#[cfg(any())]
 mod ivtc;
 
 // Slice 1I: aa

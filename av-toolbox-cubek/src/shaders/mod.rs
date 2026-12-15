@@ -73,10 +73,16 @@ pub(crate) mod analysis;
 )]
 pub(crate) mod dehalo;
 
-// Slice 1G: deinterlace + ivtc
-//
-// pub(crate) mod deinterlace;
-// pub(crate) mod ivtc;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod deinterlace;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod ivtc;
 
 // Slice 1I: aa
 //
@@ -124,11 +130,8 @@ mod tests {
             super::warp::ALL,
             super::analysis::ALL,
             super::dehalo::ALL,
-            // Slice 1G: deinterlace + ivtc
-            //
-            // super::deinterlace::ALL,
-            // super::ivtc::ALL,
-
+            super::deinterlace::ALL,
+            super::ivtc::ALL,
             // Slice 1I: aa
             //
             // super::aa::ALL,

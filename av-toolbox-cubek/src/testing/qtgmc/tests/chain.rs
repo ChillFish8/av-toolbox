@@ -12,7 +12,6 @@ use crate::testing::qtgmc::{
     badly_clips,
     field_clips,
     qtgmc_deltas,
-    qtgmc_fixture,
     reference_bob,
     reference_qtgmc,
     reference_qtgmc_field,
@@ -22,6 +21,7 @@ use crate::testing::qtgmc::{
 use crate::testing::{
     ReferenceNeighbour,
     assert_plane_within,
+    qtgmc_fixture,
     reference_compensate,
     reference_degrain,
     reference_scene_changed,

@@ -2,7 +2,7 @@ use av_toolbox_cubek::deinterlace::qtgmc::{GaussTables, blur_and_spread};
 use av_toolbox_cubek::testing::{assert_plane_within, reference_blur_and_spread};
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, seeded_plane, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, seeded_plane, upload_f32};
 
 /// How far the fused blur may sit from the chain it replaces, on data between 0 and 1.
 const CHAIN_TOLERANCE: f32 = 1e-6;
@@ -27,21 +27,19 @@ impl BuildTask for SpreadRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
 
         let mut results = Vec::with_capacity(self.cases.len());
         for case in &self.cases {
             let size = (case.width, case.height);
-            let gauss = GaussTables::new(client, size, case.sharpness);
+            let gauss = GaussTables::new(client, size, case.sharpness).expect("gauss tables should upload");
             let values = seeded_plane(case.width, case.height);
             let input = upload_f32(client, &values);
             let output = empty(client, values.len() * size_of::<f32>());
 
             let input_plane = plane(&input, case.width, case.height);
             let output_plane = plane(&output, case.width, case.height);
-            blur_and_spread(client, &sizing, &gauss, input_plane, output_plane);
-
-            cubecl::future::block_on(client.sync()).expect("the device should finish");
+            blur_and_spread(client, &gauss, input_plane, output_plane)
+                .expect("blur_and_spread should dispatch");
 
             results.push(read_f32(client, &output));
         }
