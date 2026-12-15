@@ -1,18 +1,12 @@
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_gpu::FrameContext;
-use cubecl::prelude::Client;
-
-use crate::sizing::Sizing;
+use av_toolbox_gpu::{GpuClient, GpuError};
 
 /// Writes `round(clamp(v, 0, peak) * 255 / peak)` from `input` into `output` as u8.
 pub fn store_mask(
-    client: &Client,
-    context: &FrameContext,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     peak: f32,
-) {
-    let sizing = Sizing(context);
-
-    crate::luma::store_mask(client, &sizing, input, output, peak);
+) -> Result<(), GpuError> {
+    crate::luma::store_mask(client, input, output, peak)
 }

@@ -21,18 +21,19 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
     Mask as GpuMask,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
 };
-use cubecl::prelude::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::dispatch::gpu_error;
 use crate::luma::{Luma, accepts_luma, load_luma_code_values, produces_luma_mask, store_mask};
-use crate::sizing::{Scratch, Sizing, mask_plane};
+use crate::sizing::{Scratch, mask_plane};
 
 /// What sets one `edges/*` stage apart from another.
 pub(crate) trait EdgeOperator: 'static {
@@ -232,7 +233,7 @@ impl<O: EdgeOperator> MaskDefinition for Edges<O> {
 }
 
 struct EdgesMask {
-    client: Client,
+    client: GpuClient,
     stage: String,
     luma: Luma,
     operator: Operator,
@@ -254,13 +255,12 @@ impl Mask for EdgesMask {
         };
 
         let context = &*context;
-        let sizing = Sizing(context);
         let width = self.luma.width;
         let height = self.luma.height;
 
         let luma_scratch = Scratch::new::<f32>(context, width, height);
         let luma_plane = luma_scratch.plane();
-        load_luma_code_values(&self.client, &sizing, &self.stage, &frame, &self.luma, luma_plane)?;
+        load_luma_code_values(&self.client, &self.stage, &frame, &self.luma, luma_plane)?;
 
         let edge_scratch = Scratch::new::<f32>(context, width, height);
         let edge_plane = edge_scratch.plane();
@@ -268,14 +268,16 @@ impl Mask for EdgesMask {
             input: luma_plane,
             output: edge_plane,
         };
-        edges(&self.client, &sizing, edge_planes, self.operator, self.limits);
+        edges(&self.client, edge_planes, self.operator, self.limits)
+            .map_err(|error| gpu_error(&self.stage, error))?;
 
         let meta = frame.meta().clone();
         let format = self.luma.mask_format();
         let output = context.alloc_mask(&format, meta);
         let output_plane = mask_plane(&output);
         let peak = self.luma.peak();
-        store_mask(&self.client, &sizing, edge_plane, output_plane, peak);
+        store_mask(&self.client, edge_plane, output_plane, peak)
+            .map_err(|error| gpu_error(&self.stage, error))?;
 
         Ok(output)
     }

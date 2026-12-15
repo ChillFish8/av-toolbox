@@ -457,7 +457,7 @@ dependencies = [
  "av-toolbox-cubek",
  "av-toolbox-gpu",
  "av-toolbox-masks",
- "cubecl",
+ "bytemuck",
  "schemars",
  "serde",
  "serde_json",

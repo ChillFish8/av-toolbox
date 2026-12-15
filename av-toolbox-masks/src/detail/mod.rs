@@ -4,96 +4,75 @@ mod range;
 
 use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::neighbourhood::{ChainPlanes, Expansion, Extreme, Step, chain, expansion_passes};
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 pub(crate) use self::mask::DetailMask;
 pub(crate) use self::neo::Neo;
 pub(crate) use self::range::Range;
-use crate::sizing::Sizing;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::detail as detail_shaders;
 
-#[cube(launch_unchecked)]
-fn subtract_kernel(maximum: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = maximum[ABSOLUTE_POS] - output[ABSOLUTE_POS];
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ElementwisePush {
+    samples: u32,
+    row_stride: u32,
 }
 
 /// Writes `maximum - output` into `output`.
-fn subtract(client: &Client, sizing: &Sizing<'_>, maximum: DevicePlane<'_>, output: DevicePlane<'_>) {
+fn subtract(client: &GpuClient, maximum: DevicePlane<'_>, output: DevicePlane<'_>) -> Result<(), GpuError> {
     let samples = output.samples();
-    let read = maximum.array();
-    let written = output.array();
-    let cubes = sizing.0.cube_count(samples);
-    let shape = sizing.0.cube_dim();
+    let kernel = &detail_shaders::SUBTRACT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ElementwisePush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [maximum.range(), output.range()];
 
-    // Safety: `maximum` and `output` each hold `samples` f32 values.
-    unsafe {
-        subtract_kernel::launch_unchecked(client, cubes, shape, read, written);
-    }
-}
-
-#[cube(launch_unchecked)]
-fn join_maximum_kernel(first: &[f32], second: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = f32::max(first[ABSOLUTE_POS], second[ABSOLUTE_POS]);
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes the larger of `first` and `second` at each sample into `output`.
 fn join_maximum(
-    client: &Client,
-    sizing: &Sizing<'_>,
+    client: &GpuClient,
     first: DevicePlane<'_>,
     second: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let first_array = first.array();
-    let second_array = second.array();
-    let written = output.array();
-    let cubes = sizing.0.cube_count(samples);
-    let shape = sizing.0.cube_dim();
+    let kernel = &detail_shaders::JOIN_MAXIMUM;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ElementwisePush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [first.range(), second.range(), output.range()];
 
-    // Safety: `first`, `second` and `output` each hold `samples` f32 values.
-    unsafe {
-        join_maximum_kernel::launch_unchecked(client, cubes, shape, first_array, second_array, written);
-    }
-}
-
-#[cube(launch_unchecked)]
-fn excess_over_kernel(first: &[f32], second: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = f32::max(first[ABSOLUTE_POS] - second[ABSOLUTE_POS], 0.0);
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes how far `first` rises above `second` at each sample into `output`, or 0 where it does not.
 fn excess_over(
-    client: &Client,
-    sizing: &Sizing<'_>,
+    client: &GpuClient,
     first: DevicePlane<'_>,
     second: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let first_array = first.array();
-    let second_array = second.array();
-    let written = output.array();
-    let cubes = sizing.0.cube_count(samples);
-    let shape = sizing.0.cube_dim();
+    let kernel = &detail_shaders::EXCESS_OVER;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ElementwisePush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [first.range(), second.range(), output.range()];
 
-    // Safety: `first`, `second` and `output` each hold `samples` f32 values.
-    unsafe {
-        excess_over_kernel::launch_unchecked(client, cubes, shape, first_array, second_array, written);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes the local maximum minus the local minimum of `input` over `radius` into `output`.
@@ -101,14 +80,13 @@ fn excess_over(
 /// Overwrites `scratch`, `maximum` and `output`, and leaves `input` untouched. `radius` must be at
 /// least 1, since with no passes nothing is written.
 pub(crate) fn range(
-    client: &Client,
-    sizing: &Sizing<'_>,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     scratch: DevicePlane<'_>,
     maximum: DevicePlane<'_>,
     output: DevicePlane<'_>,
     radius: u32,
-) {
+) -> Result<(), GpuError> {
     debug_assert!(radius >= 1, "range needs a radius of at least 1");
 
     let passes = expansion_passes(radius, radius, Expansion::Ellipse);
@@ -126,14 +104,14 @@ pub(crate) fn range(
         scratch,
         output: maximum,
     };
-    chain(client, sizing, maximum_planes, &maximum_steps);
+    chain(client, maximum_planes, &maximum_steps)?;
 
     let minimum_planes = ChainPlanes {
         input,
         scratch,
         output,
     };
-    chain(client, sizing, minimum_planes, &minimum_steps);
+    chain(client, minimum_planes, &minimum_steps)?;
 
-    subtract(client, sizing, maximum, output);
+    subtract(client, maximum, output)
 }

@@ -10,6 +10,8 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameRate,
+    GpuClient,
+    GpuError,
     MaskFormat,
     OutputFormats,
     ResolvedFormats,
@@ -17,11 +19,10 @@ use av_toolbox_gpu::{
     StreamFormat,
     StreamTemplate,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 
-use crate::sizing::Sizing;
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::shaders::detail as detail_shaders;
 
 /// Takes the luma of YUV and Grey frames at any sample format.
 pub(crate) fn accepts_luma(stage: &str, offered: StreamFormat) -> Result<FormatSet, StageError> {
@@ -152,22 +153,28 @@ impl Luma {
     }
 }
 
-#[cube(launch_unchecked)]
-fn normalise<E: Int>(input: &[E], output: &mut [f32], scale: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = f32::cast_from(input[ABSOLUTE_POS]) * scale;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct NormalisePush {
+    samples: u32,
+    row_stride: u32,
+    scale: f32,
 }
 
-#[cube(launch_unchecked)]
-fn scale_kernel(values: &mut [f32], scale: f32) {
-    if ABSOLUTE_POS >= values.len() {
-        terminate!();
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ScalePush {
+    samples: u32,
+    row_stride: u32,
+    scale: f32,
+}
 
-    values[ABSOLUTE_POS] *= scale;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct StoreMaskPush {
+    samples: u32,
+    row_stride: u32,
+    peak: f32,
 }
 
 fn no_luma(stage: &str) -> StageError {
@@ -176,24 +183,27 @@ fn no_luma(stage: &str) -> StageError {
     StageError::msg(message)
 }
 
-fn scale_codes(client: &Client, sizing: &Sizing<'_>, values: DevicePlane<'_>, scale: f32) {
+fn scale_codes(client: &GpuClient, values: DevicePlane<'_>, scale: f32) -> Result<(), GpuError> {
     if scale == 1.0 {
-        return;
+        return Ok(());
     }
 
-    let written = values.array();
-    let cubes = sizing.0.cube_count(values.samples());
-    let shape = sizing.0.cube_dim();
+    let samples = values.samples();
+    let kernel = &detail_shaders::SCALE_IN_PLACE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ScalePush {
+        samples: samples as u32,
+        row_stride,
+        scale,
+    };
+    let bindings = [values.range()];
 
-    // Safety: `values` holds `samples` f32 values and the kernel stays inside its length.
-    unsafe {
-        scale_kernel::launch_unchecked(client, cubes, shape, written, scale);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 fn load_luma_scaled(
-    client: &Client,
-    sizing: &Sizing<'_>,
+    client: &GpuClient,
     stage: &str,
     frame: &Frame,
     luma: &Luma,
@@ -203,40 +213,34 @@ fn load_luma_scaled(
     let plane = frame.plane(Channel::Y).ok_or_else(|| no_luma(stage))?;
 
     if let Some(codes) = luma.float_codes {
-        let handle = plane.buffer().handle();
-
-        // Safety: an F32 luma plane holds exactly `width * height` f32 samples.
-        let source = unsafe { DevicePlane::new(handle, luma.width, luma.height) };
-        float_to_whole_codes(client, sizing, source, output, codes);
-        scale_codes(client, sizing, output, scale);
+        let source = DevicePlane::from_plane(plane);
+        float_to_whole_codes(client, source, output, codes).map_err(|error| gpu_error(stage, error))?;
+        scale_codes(client, output, scale).map_err(|error| gpu_error(stage, error))?;
 
         return Ok(());
     }
 
-    let written = output.array();
     let samples = luma.samples();
-    let cubes = sizing.0.cube_count(samples);
-    let shape = sizing.0.cube_dim();
+    let kernel = if luma.wide {
+        &detail_shaders::NORMALISE_U16
+    } else {
+        &detail_shaders::NORMALISE_U8
+    };
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = NormalisePush {
+        samples: samples as u32,
+        row_stride,
+        scale,
+    };
+    let bindings = [plane.as_range(), output.range()];
 
-    // Safety: the luma plane holds `samples` values of the declared width, `output` holds
-    // `samples` f32 values, and the kernel writes nothing past the output's length.
-    unsafe {
-        if luma.wide {
-            let read = plane.array::<u16>();
-            normalise::launch_unchecked::<u16>(client, cubes, shape, read, written, scale);
-        } else {
-            let read = plane.array::<u8>();
-            normalise::launch_unchecked::<u8>(client, cubes, shape, read, written, scale);
-        }
-    }
-
-    Ok(())
+    launch_groups(client, kernel, &[], &push, &bindings, groups).map_err(|error| gpu_error(stage, error))
 }
 
 /// Writes the frame's luma into `output` as f32 between 0 and 1.
 pub(crate) fn load_luma(
-    client: &Client,
-    sizing: &Sizing<'_>,
+    client: &GpuClient,
     stage: &str,
     frame: &Frame,
     luma: &Luma,
@@ -244,51 +248,40 @@ pub(crate) fn load_luma(
 ) -> Result<(), StageError> {
     let scale = 1.0 / luma.largest;
 
-    load_luma_scaled(client, sizing, stage, frame, luma, output, scale)
+    load_luma_scaled(client, stage, frame, luma, output, scale)
 }
 
 /// Writes the frame's luma into `output` as f32 code values, unscaled.
 pub(crate) fn load_luma_code_values(
-    client: &Client,
-    sizing: &Sizing<'_>,
+    client: &GpuClient,
     stage: &str,
     frame: &Frame,
     luma: &Luma,
     output: DevicePlane<'_>,
 ) -> Result<(), StageError> {
-    load_luma_scaled(client, sizing, stage, frame, luma, output, 1.0)
-}
-
-#[cube(launch_unchecked)]
-fn store_mask_kernel(input: &[f32], output: &mut [u8], peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let clamped = f32::clamp(input[ABSOLUTE_POS], 0.0, peak);
-    let scaled = f32::round(clamped * 255.0 / peak);
-
-    output[ABSOLUTE_POS] = u8::cast_from(scaled);
+    load_luma_scaled(client, stage, frame, luma, output, 1.0)
 }
 
 /// Writes `round(clamp(v, 0, peak) * 255 / peak)` from `input` into `output` as u8.
 pub(crate) fn store_mask(
-    client: &Client,
-    sizing: &Sizing<'_>,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     peak: f32,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let read = input.array();
-    let written = output.array();
-    let cubes = sizing.0.cube_count(samples);
-    let shape = sizing.0.cube_dim();
+    let words = samples.div_ceil(4);
+    let kernel = &detail_shaders::STORE_MASK;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+    let push = StoreMaskPush {
+        samples: samples as u32,
+        row_stride,
+        peak,
+    };
+    let bindings = [input.range(), output.range()];
 
-    // Safety: `input` holds `samples` f32 values and `output` holds `samples` u8 values.
-    unsafe {
-        store_mask_kernel::launch_unchecked(client, cubes, shape, read, written, peak);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The code value a `fraction` of `peak` binarizes at, or `None` when `fraction` is 0 and binarizing

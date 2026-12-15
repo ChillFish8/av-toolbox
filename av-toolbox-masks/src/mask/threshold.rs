@@ -17,6 +17,7 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
     Mask as GpuMask,
     MaskFormat,
     Offered,
@@ -24,13 +25,13 @@ use av_toolbox_gpu::{
     ResolvedFormats,
     StreamFormat,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{accepts_mask, produces_mask};
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::shaders::combine as combine_shaders;
 
 const NAME: &str = "mask/threshold";
 
@@ -50,22 +51,16 @@ fn default_cutoff() -> u8 {
     128
 }
 
-#[cube(launch_unchecked)]
-fn harden(input: &[u8], output: &mut [u8], cutoff: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let sample = u32::cast_from(input[ABSOLUTE_POS]);
-    if sample >= cutoff {
-        output[ABSOLUTE_POS] = 255u8;
-    } else {
-        output[ABSOLUTE_POS] = 0u8;
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct HardenPush {
+    samples: u32,
+    row_stride: u32,
+    cutoff: u32,
 }
 
 struct ThresholdMask {
-    client: Client,
+    client: GpuClient,
     cutoff: u8,
 }
 
@@ -82,19 +77,19 @@ impl Mask for ThresholdMask {
         };
 
         let output = context.alloc_mask(&format, meta);
-
         let samples = output.plane().samples();
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
-        let read = input.plane().array::<u8>();
-        let write = output.plane().array::<u8>();
-        let cutoff = u32::from(self.cutoff);
-
-        // Safety: both bindings name exactly as many elements as their plane holds, and the kernel
-        // writes nothing past the length it is given.
-        unsafe {
-            harden::launch_unchecked(&self.client, cubes, shape, read, write, cutoff);
-        }
+        let words = samples.div_ceil(4);
+        let kernel = &combine_shaders::HARDEN;
+        let max_workgroups = self.client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+        let push = HardenPush {
+            samples: samples as u32,
+            row_stride,
+            cutoff: u32::from(self.cutoff),
+        };
+        let bindings = [input.plane().as_range(), output.plane().as_range()];
+        launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }

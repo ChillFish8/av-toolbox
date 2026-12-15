@@ -23,6 +23,8 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuBuffer,
+    GpuClient,
     HostPool,
     HostStreamItem,
     Mask as GpuMask,
@@ -34,8 +36,6 @@ use av_toolbox_gpu::{
     Subsampling,
     test_device,
 };
-use cubecl::prelude::{Client, CubeElement};
-use cubecl::server::Handle;
 use serde_json::Value;
 
 pub fn backend() -> Backend {
@@ -168,7 +168,7 @@ pub fn float_bytes(codes: &[u16], range: SampleRange) -> Vec<u8> {
         .map(|code| (f32::from(*code) - mapping.offset) / mapping.scale)
         .collect();
 
-    f32::as_bytes(&samples).to_vec()
+    bytemuck::cast_slice(&samples).to_vec()
 }
 
 pub fn yuv420(width: u32, height: u32) -> FrameFormat {
@@ -181,13 +181,13 @@ pub fn yuv420(width: u32, height: u32) -> FrameFormat {
 }
 
 pub fn read_mask(build: &BuildContext, mask: &GpuMask) -> Vec<u8> {
-    let handle = mask.plane().buffer().handle().clone();
+    let plane = mask.plane();
     let bytes = build
         .client()
-        .read_one(handle)
+        .read::<u8>(plane.gpu_buffer())
         .expect("the device should hand back the mask");
 
-    bytes.to_vec()
+    bytes[..plane.samples()].to_vec()
 }
 
 /// What a mask selected, and what its inputs held once it was done with them.
@@ -301,28 +301,29 @@ pub fn wide_bytes(samples: &[u16]) -> Vec<u8> {
     samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()
 }
 
-pub fn upload_f32(client: &Client, values: &[f32]) -> Handle {
-    let bytes = f32::as_bytes(values);
-
-    client.create_from_slice(bytes)
+pub fn upload_f32(client: &GpuClient, values: &[f32]) -> GpuBuffer {
+    client
+        .upload(values)
+        .expect("the device should upload f32 values")
 }
 
-pub fn empty(client: &Client, bytes: usize) -> Handle {
-    client.empty(bytes)
+pub fn empty(client: &GpuClient, bytes: usize) -> GpuBuffer {
+    let alloc_bytes = bytes.max(1).div_ceil(4) as u64 * 4;
+
+    client
+        .alloc(alloc_bytes)
+        .expect("the device should allocate a buffer")
 }
 
-pub fn read_u8(client: &Client, handle: &Handle) -> Vec<u8> {
-    let owned = handle.clone();
+pub fn read_u8(client: &GpuClient, buffer: &GpuBuffer, exact_bytes: usize) -> Vec<u8> {
     let bytes = client
-        .read_one(owned)
+        .read::<u8>(buffer)
         .expect("the device should hand back the buffer");
 
-    bytes.to_vec()
+    bytes[..exact_bytes].to_vec()
 }
 
-/// A plane over `handle`, which the caller made large enough.
-pub fn plane(handle: &Handle, width: u32, height: u32) -> DevicePlane<'_> {
-    // Safety: every caller in these tests sizes `handle` for `width * height` elements of the type
-    // the kernel reads it as.
-    unsafe { DevicePlane::new(handle, width, height) }
+/// A plane over `buffer`, which the caller made large enough.
+pub fn plane(buffer: &GpuBuffer, width: u32, height: u32) -> DevicePlane<'_> {
+    DevicePlane::whole(buffer, width, height)
 }

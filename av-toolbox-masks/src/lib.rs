@@ -22,11 +22,13 @@
 //! - `mask/vote` selects the pixels enough of its inputs agree on.
 
 mod detail;
+mod dispatch;
 mod edges;
 mod gauss;
 mod lines;
 mod luma;
 mod mask;
+mod shaders;
 mod sizing;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
