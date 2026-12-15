@@ -161,3 +161,34 @@ dpir-golden:
 # Publishes every crate not yet on crates.io, waiting out rate limits. Pass `--dry-run` to check without uploading.
 publish *ARGS:
     uv run --script tools/publish.py {{ARGS}}
+
+# Compiles and packs shader groups (all existing groups when none are named).
+shaders *GROUPS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    (cd shaders && cargo run --release -p av-toolbox-shader-builder -- {{GROUPS}})
+
+# Rebuilds all existing shader groups and fails if any committed shader artifact or index differs or is untracked.
+shaders-check: shaders
+    #!/usr/bin/env bash
+    set -euo pipefail
+    paths=(
+        av-toolbox-cubek/shaders av-toolbox-cubek/src/shaders
+        av-toolbox-masks/shaders av-toolbox-masks/src/shaders
+        av-toolbox-filters/shaders av-toolbox-filters/src/shaders
+    )
+    git diff --exit-code -- "${paths[@]}"
+    uncommitted="$(git status --porcelain -- "${paths[@]}")"
+    if [ -n "$uncommitted" ]; then
+        echo "shader outputs differ from the committed files:"
+        echo "$uncommitted"
+        exit 1
+    fi
+
+# Lints the standalone shaders workspace.
+shaders-clippy:
+    (cd shaders && cargo clippy --workspace --all-targets -- -D warnings)
+
+# Runs unit tests for the shader builder.
+shaders-test:
+    (cd shaders && cargo test -p av-toolbox-shader-builder)
