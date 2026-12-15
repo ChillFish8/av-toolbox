@@ -30,7 +30,7 @@ debug-assertions = true
 overflow-checks = true
 
 [workspace.dependencies]
-av-gpu-client = { git = "https://github.com/ChillFish8/av-denoise", tag = "v0.7.0-alpha3", default-features = false }
+av-gpu-client = { version = "0.7.0-alpha3", default-features = false }
 bindgen = "0.73"
 bytemuck = { version = "1", features = ["derive"] }
 bytesize = "2.7"
@@ -82,4 +82,4 @@ avtbx-bestsource = { path = "thirdparty/bestsource", version = "0.2.1" }
 avtbx-vship = { path = "thirdparty/vship", version = "0.2.1" }
 
 av-scenechange = { version = "0.24", default-features = false, features = ["asm", "threading"] }
-av-denoise-core = { git = "https://github.com/ChillFish8/av-denoise", tag = "v0.7.0-alpha3", default-features = false }
+av-denoise-core = { version = "0.7.0-alpha3", default-features = false }
