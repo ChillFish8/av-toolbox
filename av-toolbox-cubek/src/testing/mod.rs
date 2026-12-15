@@ -10,11 +10,8 @@ mod padding;
 
 // Slice 1C: blur + neighbourhood
 
-#[cfg(any())]
 mod bilateral;
-#[cfg(any())]
 mod neighbourhood;
-#[cfg(any())]
 mod rgvs;
 
 // Slice 1E: deband + deblock
@@ -124,7 +121,6 @@ pub use self::based::{
     reference_supersample,
 };
 // Re-exports for Slice 1C: blur + neighbourhood
-#[cfg(any())]
 pub use self::bilateral::{reference_bilateral, reference_range_weight};
 // Re-exports for Slice 1G: deinterlace + ivtc
 #[cfg(any())]
@@ -288,7 +284,6 @@ pub use self::motion::{
     write_motion_inputs,
     write_y4m,
 };
-#[cfg(any())]
 pub use self::neighbourhood::{
     reference_chain,
     reference_chain_with_edge,
@@ -393,7 +388,6 @@ pub use self::retinex::{
     reference_recursive_gaussian_cascade,
     reference_retinex,
 };
-#[cfg(any())]
 pub use self::rgvs::{reference_remove_grain, reference_repair};
 #[cfg(any())]
 pub use self::sangnom::{

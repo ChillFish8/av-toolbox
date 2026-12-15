@@ -89,6 +89,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-toolbox-shaders-blur"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
 name = "av-toolbox-shaders-core-ops"
 version = "0.1.0"
 dependencies = [
@@ -106,6 +114,14 @@ dependencies = [
 
 [[package]]
 name = "av-toolbox-shaders-deblock"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
+name = "av-toolbox-shaders-neighbourhood"
 version = "0.1.0"
 dependencies = [
  "av-toolbox-shader-common",

@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::dispatch::launch_2d;
+use crate::shaders::blur as blur_shaders;
 
 /// The number of sample offsets `sigma_s` calls for, and the gap between them, following vszip's
 /// truncated bilateral.
@@ -47,33 +48,9 @@ fn range_cutoff(sigma_r: f32, peak: f32) -> f32 {
     truncated.min(peak)
 }
 
-#[cube]
-fn clamped_index(width: u32, height: u32, column: i32, row: i32) -> u32 {
-    let last_column = width as i32 - 1;
-    let last_row = height as i32 - 1;
-    let x = i32::clamp(column, 0, last_column);
-    let y = i32::clamp(row, 0, last_row);
-    let row_start = y as u32 * width;
-
-    row_start + x as u32
-}
-
-/// `exp(-((min(diff, cutoff) / peak) / sigma_r)^2 / 2)`, vszip's range weight past a cutoff.
-#[cube]
-fn range_weight(diff: f32, cutoff: f32, sigma_r: f32, peak: f32) -> f32 {
-    let limited = f32::min(diff, cutoff);
-    let normalised = limited / peak;
-    let scaled = normalised / sigma_r;
-    let exponent = -(scaled * scaled) / 2.0;
-
-    f32::exp(exponent)
-}
-
-#[cube(launch_unchecked)]
-fn bilateral_kernel(
-    input: &[f32],
-    reference: &[f32],
-    output: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BilateralPush {
     width: u32,
     height: u32,
     count: u32,
@@ -82,54 +59,6 @@ fn bilateral_kernel(
     sigma_r: f32,
     cutoff: f32,
     peak: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let x = (position % width) as i32;
-    let y = (position / width) as i32;
-
-    let centre_reference = reference[ABSOLUTE_POS];
-    let centre_input = input[ABSOLUTE_POS];
-
-    let mut weight_sum = 1.0f32;
-    let mut value_sum = centre_input;
-    let spatial_denominator = 2.0 * sigma_s * sigma_s;
-
-    for row_index in 0..count {
-        let offset_y = 1i32 + (row_index * step) as i32;
-
-        for column_index in 0..count {
-            let offset_x = 1i32 + (column_index * step) as i32;
-
-            let squared_offset = offset_x * offset_x + offset_y * offset_y;
-            let squared_offset_f32 = squared_offset as f32;
-            let spatial_exponent = -squared_offset_f32 / spatial_denominator;
-            let spatial = f32::exp(spatial_exponent);
-
-            for quadrant in 0..4u32 {
-                let sign_x = (quadrant % 2u32) as i32 * 2 - 1;
-                let sign_y = (quadrant / 2u32) as i32 * 2 - 1;
-                let sample_x = x + sign_x * offset_x;
-                let sample_y = y + sign_y * offset_y;
-
-                let sample_index = clamped_index(width, height, sample_x, sample_y);
-                let sample_input = input[sample_index as usize];
-                let sample_reference = reference[sample_index as usize];
-                let difference = sample_reference - centre_reference;
-                let distance = f32::abs(difference);
-                let range = range_weight(distance, cutoff, sigma_r, peak);
-                let weight = spatial * range;
-
-                weight_sum += weight;
-                value_sum += weight * sample_input;
-            }
-        }
-    }
-
-    output[ABSOLUTE_POS] = value_sum / weight_sum;
 }
 
 /// The planes one bilateral pass reads and writes, all f32 and one size.
@@ -151,41 +80,39 @@ pub struct BilateralSettings {
 /// Averages `planes.input`, weighing each sample by its distance and by how far `planes.reference`
 /// differs from the centre's, following vszip's truncated bilateral.
 pub fn bilateral(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: BilateralPlanes<'_>,
     settings: BilateralSettings,
-) {
+) -> Result<(), GpuError> {
     let (count, step) = sampling(settings.sigma_s);
     let cutoff = range_cutoff(settings.sigma_r, settings.peak);
     let width = planes.output.width();
     let height = planes.output.height();
-    let samples = planes.output.samples();
-    let input = planes.input.array();
-    let reference = planes.reference.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let push = BilateralPush {
+        width,
+        height,
+        count,
+        step,
+        sigma_s: settings.sigma_s,
+        sigma_r: settings.sigma_r,
+        cutoff,
+        peak: settings.peak,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.reference.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values, and every read clamps into the plane.
-    unsafe {
-        bilateral_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            reference,
-            output,
-            width,
-            height,
-            count,
-            step,
-            settings.sigma_s,
-            settings.sigma_r,
-            cutoff,
-            settings.peak,
-        );
-    }
+    launch_2d(
+        client,
+        &blur_shaders::BILATERAL,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
 }
 
 #[cfg(test)]
@@ -241,12 +168,6 @@ mod tests {
         assert_eq!(output[centre_index as usize], 0.0);
     }
 
-    /// At `(7, 7)`, only the offset `(+1, +1)` reaches the 100 at `(8, 8)`. With `sigma_s = 1`,
-    /// that offset's spatial weight is `exp(-(1^2 + 1^2) / (2 * 1^2)) = exp(-1)`. The weight sum
-    /// adds the centre's 1 to the four quadrant reads at each of positions 1 and 2 in both axes,
-    /// `1 + 4 * (exp(-1) + 2 * exp(-2.5) + exp(-4))`, from `(1, 1)`, `(1, 2)` and `(2, 1)` (equal
-    /// to each other), and `(2, 2)`. The reference is flat, so every range weight is 1, and the
-    /// expected value is `100 * exp(-1)` over that sum.
     #[test]
     fn the_spatial_weight_reaches_a_diagonal_neighbour() {
         let width = 15;
@@ -274,8 +195,6 @@ mod tests {
         assert!((actual - expected).abs() < 1e-4, "{actual} was not {expected}");
     }
 
-    /// `cutoff` is `trunc(0.02 * 8 * 255 + 0.5) = 41`, so a difference of `peak` and one of
-    /// `0.5 * peak` both clip to it and weigh the same.
     #[test]
     fn the_range_weight_holds_past_its_cutoff() {
         let peak = 255.0;

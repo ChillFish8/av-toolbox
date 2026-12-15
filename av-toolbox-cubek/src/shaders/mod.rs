@@ -7,9 +7,17 @@
 pub(crate) mod core_ops;
 
 // Slice 1C: blur + neighbourhood
-//
-// pub(crate) mod blur;
-// pub(crate) mod neighbourhood;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod blur;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod neighbourhood;
 
 // Slice 1E: deband + deblock
 
@@ -81,10 +89,8 @@ mod tests {
             // Slice 1A: core-ops
             super::core_ops::ALL,
             // Slice 1C: blur + neighbourhood
-            //
-            // super::blur::ALL,
-            // super::neighbourhood::ALL,
-
+            super::blur::ALL,
+            super::neighbourhood::ALL,
             // Slice 1E: deband + deblock
             super::deband::ALL,
             super::deblock::ALL,

@@ -1,7 +1,8 @@
-use cubecl::prelude::Client;
+use av_toolbox_gpu::{GpuClient, GpuError};
 
 use super::{Edge, Extreme, NeighbourPlanes, Shape, Spread, extreme, spread_with_edge};
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::plane::are_distinct;
 
 /// One 3x3 pass of a [chain](crate::neighbourhood::chain).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -25,13 +26,11 @@ pub struct ChainPlanes<'a> {
 }
 
 impl ChainPlanes<'_> {
-    /// Whether the three planes are held by three separate handles.
+    /// Whether the three planes occupy three distinct buffer ranges.
     fn are_distinct(&self) -> bool {
-        let input = self.input.handle();
-        let scratch = self.scratch.handle();
-        let output = self.output.handle();
+        let ranges = [self.input.range(), self.scratch.range(), self.output.range()];
 
-        !std::ptr::eq(input, scratch) && !std::ptr::eq(input, output) && !std::ptr::eq(scratch, output)
+        are_distinct(&ranges)
     }
 }
 
@@ -40,18 +39,17 @@ impl ChainPlanes<'_> {
 /// The steps alternate between `scratch` and `output` so no step reads the plane it writes, and the
 /// last step always lands in `output`. `input` is left untouched. `scratch` is overwritten when
 /// there are two or more steps. The three planes must differ, and `steps` must not be empty.
-pub fn chain(client: &Client, dispatch: &impl Dispatch, planes: ChainPlanes<'_>, steps: &[Step]) {
-    chain_with_edge(client, dispatch, planes, steps, Edge::Reflect);
+pub fn chain(client: &GpuClient, planes: ChainPlanes<'_>, steps: &[Step]) -> Result<(), GpuError> {
+    chain_with_edge(client, planes, steps, Edge::Reflect)
 }
 
 /// The same as [chain], reading past the plane's edge as `edge` says in each spread step.
 pub fn chain_with_edge(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: ChainPlanes<'_>,
     steps: &[Step],
     edge: Edge,
-) {
+) -> Result<(), GpuError> {
     debug_assert!(!steps.is_empty(), "a chain needs at least one step");
     debug_assert!(planes.are_distinct(), "a chain needs three distinct planes");
 
@@ -70,10 +68,12 @@ pub fn chain_with_edge(
             output: destination,
         };
         match *step {
-            Step::Extreme(which, shape) => extreme(client, dispatch, pass_planes, which, shape),
-            Step::Spread(which) => spread_with_edge(client, dispatch, pass_planes, which, edge),
+            Step::Extreme(which, shape) => extreme(client, pass_planes, which, shape)?,
+            Step::Spread(which) => spread_with_edge(client, pass_planes, which, edge)?,
         }
 
         source = destination;
     }
+
+    Ok(())
 }

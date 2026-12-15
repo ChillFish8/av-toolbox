@@ -14,13 +14,9 @@ mod words;
 
 // Slice 1C: blur + neighbourhood
 
-#[cfg(any())]
 mod bilateral;
-#[cfg(any())]
 mod blur;
-#[cfg(any())]
 mod neighbourhood;
-#[cfg(any())]
 mod rgvs;
 
 // Slice 1E: deband + deblock
