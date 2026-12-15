@@ -26,9 +26,7 @@ use av_toolbox_gpu::{
     MetaValue,
     SampleFormat,
     StreamItem,
-    StreamPolicy,
     Subsampling,
-    flush_counting_context,
     testing_context,
 };
 use av_toolbox_graph::{NodeId, StageBox};
@@ -452,19 +450,10 @@ impl Sink for Releasing {
     }
 }
 
-/// What [Probing] saw while its region was still running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Sighting {
-    held_elsewhere: bool,
-    flushes: usize,
-}
-
-/// Records whether anyone besides the test holds `watched`, and how many flushes there have
-/// been so far.
+/// Records whether anyone besides the test holds `watched`.
 struct Probing {
     watched: Arc<Mutex<Option<Frame>>>,
-    flushes: Arc<AtomicUsize>,
-    sightings: Arc<Mutex<Vec<Sighting>>>,
+    sightings: Arc<Mutex<Vec<bool>>>,
 }
 
 impl StageInstance for Probing {}
@@ -472,13 +461,7 @@ impl StageInstance for Probing {}
 impl Sink for Probing {
     fn consume(&mut self, _context: &mut FrameContext, _inputs: Inputs) -> Result<(), StageError> {
         let held_elsewhere = is_held_elsewhere(&self.watched);
-        let flushes = self.flushes.load(Ordering::SeqCst);
-        let sighting = Sighting {
-            held_elsewhere,
-            flushes,
-        };
-
-        self.sightings.lock().expect("not poisoned").push(sighting);
+        self.sightings.lock().expect("not poisoned").push(held_elsewhere);
         Ok(())
     }
 }
@@ -501,16 +484,11 @@ fn is_held_elsewhere(watched: &Mutex<Option<Frame>>) -> bool {
 }
 
 /// A region whose head lets go of its inputs at once, followed by a [Probing] node.
-fn probed_region(
-    watched: &Arc<Mutex<Option<Frame>>>,
-    flushes: &Arc<AtomicUsize>,
-    sightings: &Arc<Mutex<Vec<Sighting>>>,
-) -> RegionRunner {
+fn probed_region(watched: &Arc<Mutex<Option<Frame>>>, sightings: &Arc<Mutex<Vec<bool>>>) -> RegionRunner {
     let head = NodeId::new(0);
     let probe = NodeId::new(1);
     let probing = Probing {
         watched: watched.clone(),
-        flushes: flushes.clone(),
         sightings: sightings.clone(),
     };
 

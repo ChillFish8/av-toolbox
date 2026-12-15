@@ -1,11 +1,13 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use av_toolbox_gpu::{
     BufferPool,
-    Bytes,
     ColourInfo,
     DeviceAllocator,
+    DeviceBuffer,
     DeviceRead,
+    FakeReadback,
     Frame,
     FrameFormat,
     FrameLayout,
@@ -17,15 +19,11 @@ use av_toolbox_gpu::{
     LayerId,
     Mask,
     MaskFormat,
+    RuntimeError,
     SampleFormat,
     StreamItem,
-    StreamPolicy,
     Subsampling,
 };
-use cubecl::device::DeviceId;
-use cubecl::server::Handle;
-use cubecl_common::device::ServiceId;
-use cubecl_environment::stream::StreamId;
 
 use crate::testing::FixtureCuts;
 use crate::{
@@ -40,46 +38,61 @@ use crate::{
     bind_inputs,
 };
 
+static NEXT_FAKE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ImmediateReadback {
+    buffers: Vec<Vec<u8>>,
+}
+
+impl FakeReadback for ImmediateReadback {
+    fn is_ready(&self) -> Result<bool, RuntimeError> {
+        Ok(true)
+    }
+
+    fn finish(self: Box<Self>) -> Result<Vec<Vec<u8>>, RuntimeError> {
+        Ok(self.buffers)
+    }
+}
+
 /// A [DeviceAllocator] that reserves nothing real, so `Inputs` can be tested without a device.
 #[derive(Debug)]
 struct FakeAllocator;
 
 impl DeviceAllocator for FakeAllocator {
-    fn empty(&self, bytes: usize) -> Handle {
-        let service = ServiceId::of::<FakeAllocator>(DeviceId::new(0, 0));
-
-        Handle::new(service, StreamId::current(), bytes as u64)
+    fn empty(&self, bytes: usize) -> DeviceBuffer {
+        let id = NEXT_FAKE_ID.fetch_add(1, Ordering::Relaxed);
+        DeviceBuffer::fake(id, bytes)
     }
 
-    fn upload(&self, bytes: &[u8]) -> Handle {
-        self.empty(bytes.len())
+    fn upload(&self, bytes: &[u8]) -> Result<DeviceBuffer, RuntimeError> {
+        Ok(self.empty(bytes.len()))
+    }
+
+    fn upload_writable(&self, bytes: &[u8]) -> Result<DeviceBuffer, RuntimeError> {
+        self.upload(bytes)
     }
 
     fn alignment(&self) -> usize {
         1
     }
 
-    fn flush(&self) {}
-
-    /// Fills buffer `position` with the byte `position` repeated, so two same-sized handles
+    /// Fills buffer `position` with the byte `position` repeated, so two same-sized buffers
     /// still come back as distinguishable buffers.
-    fn read(&self, handles: Vec<Handle>) -> DeviceRead {
-        let buffers = handles
-            .into_iter()
+    fn read(&self, ranges: &[(DeviceBuffer, u64, usize)]) -> Result<DeviceRead, RuntimeError> {
+        let buffers = ranges
+            .iter()
             .enumerate()
-            .map(|(position, handle)| {
-                Bytes::from_bytes_vec(vec![position as u8; handle.size_in_used() as usize])
-            })
+            .map(|(position, (_, _, bytes))| vec![position as u8; *bytes])
             .collect();
 
-        Box::pin(async move { Ok(buffers) })
+        Ok(DeviceRead::Fake(Box::new(ImmediateReadback { buffers })))
     }
 }
 
 fn pool() -> BufferPool {
     let allocator = Arc::new(FakeAllocator);
 
-    BufferPool::new(allocator, StreamPolicy::SharedStream)
+    BufferPool::new(allocator)
 }
 
 fn frame() -> Frame {

@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "av-toolbox",
-    "av-toolbox-build",
     "av-toolbox-core",
     "av-toolbox-cubek",
     "av-toolbox-filters",
@@ -73,7 +72,6 @@ toml = { version = "1.1", default-features = false, features = ["std", "parse", 
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zip = { version = "9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-av-toolbox-build = { path = "av-toolbox-build", version = "0.2.1" }
 av-toolbox-core = { path = "av-toolbox-core", version = "0.2.1" }
 av-toolbox-cubek = { path = "av-toolbox-cubek", version = "0.2.1" }
 av-toolbox-filters = { path = "av-toolbox-filters", version = "0.2.1" }

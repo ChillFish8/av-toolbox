@@ -1,8 +1,7 @@
 # Backend the tests build against. Set AVTB_TEST_BACKEND=metal on macOS.
 test_backend := env("AVTB_TEST_BACKEND", "vulkan")
 
-# ROCm crashes under more test processes than this.
-test_threads := if test_backend == "rocm" { "8" } else { "num-cpus" }
+test_threads := "num-cpus"
 
 # Crates that forward the backend and gpu-tests features.
 backend_crates := (
@@ -73,14 +72,11 @@ check-backends:
     #!/usr/bin/env bash
     set -eu
     cargo clippy -p av-toolbox-gpu --features vulkan,gpu-tests --all-targets -- -D warnings
-    cargo clippy -p av-toolbox-gpu --features cuda,gpu-tests --all-targets -- -D warnings
-    cargo clippy -p av-toolbox-gpu --features rocm,gpu-tests --all-targets -- -D warnings
-    cargo clippy -p av-toolbox-gpu --features cuda,rocm,vulkan,gpu-tests --all-targets -- -D warnings
     cargo check -p av-toolbox-gpu 2>&1 | grep -q "at least one accelerator backend"
     if [ "{{os()}}" = "macos" ]; then
         cargo clippy -p av-toolbox-gpu --features metal,gpu-tests --all-targets -- -D warnings
     else
-        cargo check -p av-toolbox-gpu --features metal 2>&1 | grep -q "needs an Apple target"
+        cargo check -p av-toolbox-gpu --features metal 2>&1 | grep -Eq "needs an Apple target|only works on Apple platforms"
     fi
 
 # Fetches the vendored BestSource and libp2p sources at their pinned commits.

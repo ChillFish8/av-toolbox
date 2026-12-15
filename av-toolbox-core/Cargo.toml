@@ -7,25 +7,20 @@ repository.workspace = true
 description = "Core interfaces for building av-toolbox video processing pipelines."
 
 [dependencies]
-cubecl = { workspace = true }
 jsonschema = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-av-toolbox-cubek = { workspace = true }
 av-toolbox-gpu = { workspace = true }
 
 [dev-dependencies]
-cubecl-common = { workspace = true }
-cubecl-environment = { workspace = true }
-av-toolbox-cubek = { workspace = true, features = ["test-support"] }
 av-toolbox-gpu = { workspace = true, features = ["test-support"] }
 
 [features]
-vulkan = ["av-toolbox-cubek/vulkan", "av-toolbox-gpu/vulkan"]
-metal = ["av-toolbox-cubek/metal", "av-toolbox-gpu/metal"]
+vulkan = ["av-toolbox-gpu/vulkan"]
+metal = ["av-toolbox-gpu/metal"]
 gpu-tests = ["av-toolbox-gpu/gpu-tests"]
 # Exposes the demand kinds other crates' test fixtures use.
 test-support = []

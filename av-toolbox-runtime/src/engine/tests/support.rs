@@ -34,9 +34,9 @@ pub(crate) fn format() -> FrameFormat {
 /// touch a real backend either.
 pub(crate) fn testing_capabilities() -> Capabilities {
     Capabilities::builder(default_accelerators()[0])
-        .plane_size(16, 16)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
+        .subgroup_size(16)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
         .build()
 }
 

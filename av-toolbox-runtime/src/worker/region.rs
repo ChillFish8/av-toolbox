@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use av_toolbox_core::StageError;
-use av_toolbox_gpu::{AnyItem, ChunkRoute, FrameContext, MetaRecord, StreamItem, StreamPolicy};
+use av_toolbox_gpu::{AnyItem, ChunkRoute, FrameContext, MetaRecord};
 use av_toolbox_graph::{NodeId, StageBox};
 
 use super::node::{deliver_record, end_node, run_node, start_node};
@@ -191,9 +191,6 @@ impl RegionRunner {
 
     /// Runs the region once over `bundle`, the head's inputs, returning what its exits produced.
     ///
-    /// The step ends by flushing this thread's queued work, before anything it read is let go or
-    /// anything it produced is returned. Under [StreamPolicy::FlushAtHandOff] the device items in
-    /// `bundle` are held until then, so a head dropping its inputs early cannot release them first.
     /// Records offered to the region leave ahead of the head's output, behind anything the head flushed
     /// for a chunk it restarted on.
     pub fn run(
@@ -202,7 +199,6 @@ impl RegionRunner {
         bundle: Vec<Option<AnyItem>>,
     ) -> Result<Vec<Flow>, RunError> {
         let mut outputs: Vec<Vec<Flow>> = Vec::with_capacity(self.nodes.len());
-        let held_inputs = hold_until_flushed(context, &bundle);
 
         let offered = self.offered.take();
         let mut head_watch = NodeWatch {
@@ -240,10 +236,6 @@ impl RegionRunner {
 
         let exits = collect_exits(&self.edges.exits, &self.positions, &outputs);
 
-        // This thread queued the step's GPU work, so it submits it before the step's items move on.
-        context.flush();
-        drop(held_inputs);
-
         Ok(exits)
     }
 
@@ -251,8 +243,7 @@ impl RegionRunner {
     ///
     /// A node downstream of the flushing one is run on whatever the upstream flush produced,
     /// exactly like a normal step, before its own flush is taken. That way anything the
-    /// downstream node ends up holding because of the upstream flush is captured too. It ends by
-    /// submitting this thread's queued work, before anything it produced is returned. Every record
+    /// downstream node ends up holding because of the upstream flush is captured too. Every record
     /// still waiting in the region leaves after the end flush of the node it is waiting at. A meta sink
     /// reads the records waiting at it before it ends.
     ///
@@ -302,8 +293,6 @@ impl RegionRunner {
         }
 
         let exits = collect_exits(&self.edges.exits, &self.positions, &outputs);
-
-        context.flush();
 
         Ok(exits)
     }
@@ -469,25 +458,6 @@ fn malformed_kind(node: NodeId, reason: String) -> RunError {
     let source = StageError::msg(reason);
 
     RunError::Stage { node, source }
-}
-
-/// Copies of the device items in `bundle`, to keep alive until the step's work is flushed.
-///
-/// Only [StreamPolicy::FlushAtHandOff] needs them. Under [StreamPolicy::SharedStream] nothing is
-/// held, so a head that owns its inputs outright can still write into them.
-fn hold_until_flushed(context: &FrameContext, bundle: &[Option<AnyItem>]) -> Vec<StreamItem> {
-    if context.stream_policy() == StreamPolicy::SharedStream {
-        return Vec::new();
-    }
-
-    bundle.iter().flatten().filter_map(device_item).collect()
-}
-
-fn device_item(item: &AnyItem) -> Option<StreamItem> {
-    match item {
-        AnyItem::Device(device) => Some(device.clone()),
-        AnyItem::Host(_) => None,
-    }
 }
 
 /// What a node's runs are checked against.

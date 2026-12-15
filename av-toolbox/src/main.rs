@@ -24,9 +24,6 @@ use self::cli::{Args, Command};
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> ExitCode {
-    // SAFETY: no other thread exists yet, so nothing can race the environment change.
-    unsafe { av_toolbox_gpu::raise_codegen_stack_limit() };
-
     let args = Args::parse();
     let bars = MultiProgress::new();
     start_logging(&args, &bars);

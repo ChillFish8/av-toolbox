@@ -185,7 +185,6 @@ impl Profiler {
         let result = call(context);
         let host = started.elapsed();
 
-        context.flush();
         let synced = (self.profiling.sync)();
         let busy = started.elapsed();
 

@@ -602,9 +602,9 @@ mod tests {
         let offered = StreamFormat::Frames(format);
         let accelerator = default_accelerators()[0];
         let capabilities = Capabilities::builder(accelerator)
-            .plane_size(16, 16)
-            .max_units_per_cube(1024)
-            .max_cube_count(65535, 65535, 65535)
+            .subgroup_size(16)
+            .max_workgroup_invocations(1024)
+            .max_workgroups([65535, 65535, 65535])
             .build();
 
         let accepted = Ndjson::accepts_input(&capabilities, &args, 0, offered, &[]);
