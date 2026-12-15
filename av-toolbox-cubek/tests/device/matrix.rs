@@ -17,56 +17,31 @@ use av_toolbox_cubek::testing::{
     encode_samples,
     reference_matrix,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_u8, upload_u8};
-
-/// Converts three planes, given and returned as little-endian sample bytes, on the device.
-struct Convert {
-    conversion: MatrixConversion,
-    planes: [Vec<u8>; 3],
-    width: u32,
-    height: u32,
-}
-
-impl BuildTask for Convert {
-    type Output = [Vec<u8>; 3];
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
-        let affine = self.conversion.affine();
-        let values = upload_affine(client, &affine);
-        let plane_samples = (self.width * self.height) as usize;
-        let plane_bytes = plane_samples * sample_bytes(self.conversion.output_samples);
-
-        let inputs = self.planes.each_ref().map(|bytes| upload_u8(client, bytes));
-        let outputs = [(); 3].map(|_| empty(client, plane_bytes));
-        let input_planes = inputs
-            .each_ref()
-            .map(|handle| plane(handle, self.width, self.height));
-        let output_planes = outputs
-            .each_ref()
-            .map(|handle| plane(handle, self.width, self.height));
-        let planes = MatrixPlanes {
-            inputs: input_planes,
-            outputs: output_planes,
-        };
-
-        convert(client, &sizing, planes, &self.conversion, &values);
-
-        outputs.each_ref().map(|handle| read_u8(client, handle))
-    }
-}
+use crate::support::{backend, empty, plane, read_u8, upload_u8};
 
 fn converted(conversion: MatrixConversion, planes: [Vec<u8>; 3], width: u32, height: u32) -> Vec<f64> {
-    let task = Convert {
-        conversion,
-        planes,
-        width,
-        height,
+    let backend = backend();
+    let client = backend.client();
+    let affine = conversion.affine();
+    let values = upload_affine(client, &affine).expect("upload_affine should succeed");
+    let plane_samples = (width * height) as usize;
+    let plane_bytes = plane_samples * sample_bytes(conversion.output_samples);
+
+    let inputs = planes.each_ref().map(|bytes| upload_u8(client, bytes));
+    let outputs = [(); 3].map(|_| empty(client, plane_bytes));
+    let input_planes = inputs.each_ref().map(|buffer| plane(buffer, width, height));
+    let output_planes = outputs.each_ref().map(|buffer| plane(buffer, width, height));
+    let matrix_planes = MatrixPlanes {
+        inputs: input_planes,
+        outputs: output_planes,
     };
-    let written = backend().build(task);
+
+    convert(client, matrix_planes, &conversion, &values).expect("matrix convert should succeed");
+
+    let written = outputs
+        .each_ref()
+        .map(|buffer| read_u8(client, buffer, plane_bytes));
     let bytes = written.concat();
 
     decode_samples(&bytes, conversion.output_samples)

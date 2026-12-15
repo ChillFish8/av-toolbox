@@ -12,48 +12,39 @@ use av_toolbox_cubek::depth::{
 };
 use av_toolbox_cubek::matrix::SampleRange;
 use av_toolbox_cubek::testing::{reference_depth, reference_float_depth};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_u8, upload_u8};
+use crate::support::{backend, empty, plane, read_u8, upload_u8};
 
-struct Depth {
-    /// The input plane's bytes, little endian for U16.
-    input: Vec<u8>,
+fn run_depth(
+    input: &[u8],
     width: u32,
     height: u32,
-    conversion: Conversion,
-    thresholds: Thresholds,
+    conversion: &Conversion,
+    thresholds: &Thresholds,
     shift: Shift,
-}
+) -> Vec<u8> {
+    let backend = backend();
+    let client = backend.client();
+    let output_sample_bytes = match conversion.output {
+        Destination::U8 => 1,
+        Destination::U16 => 2,
+        Destination::F32 => 4,
+    };
+    let samples = (width * height) as usize;
+    let output_bytes = samples * output_sample_bytes;
 
-impl BuildTask for Depth {
-    type Output = Vec<u8>;
+    let input_buffer = upload_u8(client, input);
+    let output_buffer = empty(client, output_bytes);
+    let pattern = upload_pattern(client, thresholds).expect("upload_pattern should succeed");
+    let input_plane = plane(&input_buffer, width, height);
+    let output_plane = plane(&output_buffer, width, height);
+    let planes = DepthPlanes {
+        input: input_plane,
+        output: output_plane,
+    };
+    convert(client, planes, conversion, &pattern, shift).expect("depth convert should succeed");
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let output_sample_bytes = match self.conversion.output {
-            Destination::U8 => 1,
-            Destination::U16 => 2,
-            Destination::F32 => 4,
-        };
-        let samples = (self.width * self.height) as usize;
-        let output_bytes = samples * output_sample_bytes;
-
-        let input = upload_u8(client, &self.input);
-        let output = empty(client, output_bytes);
-        let pattern = upload_pattern(client, &self.thresholds);
-        let input_plane = plane(&input, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-        let planes = DepthPlanes {
-            input: input_plane,
-            output: output_plane,
-        };
-        convert(client, &sizing, planes, &self.conversion, &pattern, self.shift);
-
-        read_u8(client, &output)
-    }
+    read_u8(client, &output_buffer, output_bytes)
 }
 
 fn unwiden(bytes: &[u8]) -> Vec<u16> {
@@ -110,7 +101,7 @@ fn convert_float_on_device(
     thresholds: &Thresholds,
     shift: Shift,
 ) -> Vec<u16> {
-    let bytes = match conversion.input {
+    let bytes: Vec<u8> = match conversion.input {
         Source::U8 => input.iter().map(|value| *value as u8).collect(),
         Source::U16 => input
             .iter()
@@ -119,14 +110,7 @@ fn convert_float_on_device(
         Source::F32 => float_bytes(input),
     };
 
-    let output = backend().build(Depth {
-        input: bytes,
-        width,
-        height,
-        conversion: *conversion,
-        thresholds: thresholds.clone(),
-        shift,
-    });
+    let output = run_depth(&bytes, width, height, conversion, thresholds, shift);
 
     match conversion.output {
         Destination::U8 => output.iter().map(|value| u16::from(*value)).collect(),
@@ -256,14 +240,7 @@ fn u8_planes_convert_to_floats_like_the_reference() {
     let input: Vec<u8> = (0..=255).collect();
     let thresholds = Thresholds::rounding();
 
-    let output = backend().build(Depth {
-        input: input.clone(),
-        width: 256,
-        height: 1,
-        conversion,
-        thresholds,
-        shift: plane_shift(0),
-    });
+    let output = run_depth(&input, 256, 1, &conversion, &thresholds, plane_shift(0));
 
     let (chunks, _) = output.as_chunks::<4>();
     let converted: Vec<f32> = chunks.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
@@ -284,17 +261,10 @@ fn ten_bit_chroma_converts_to_centred_floats_like_the_reference() {
     for range in ranges {
         let conversion = Conversion::to_float(10, range, true);
         let input: Vec<u16> = (0..1024).collect();
-        let bytes = input.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bytes: Vec<u8> = input.iter().flat_map(|value| value.to_le_bytes()).collect();
         let thresholds = Thresholds::rounding();
 
-        let output = backend().build(Depth {
-            input: bytes,
-            width: 1024,
-            height: 1,
-            conversion,
-            thresholds,
-            shift: plane_shift(1),
-        });
+        let output = run_depth(&bytes, 1024, 1, &conversion, &thresholds, plane_shift(1));
 
         let (chunks, _) = output.as_chunks::<4>();
         let converted: Vec<f32> = chunks.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();

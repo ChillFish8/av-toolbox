@@ -1,55 +1,44 @@
 use av_toolbox_cubek::reduce::{ReducePlanes, extremes, scratch_len, sums};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
-/// Reduces `input` on the device, handing back its extremes and its sums.
-struct Reduce {
-    input: Vec<f32>,
-}
+fn run_reduce(input: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let backend = backend();
+    let client = backend.client();
+    let samples = input.len();
+    let scratch_bytes = scratch_len(samples) * size_of::<f32>();
 
-impl BuildTask for Reduce {
-    type Output = (Vec<f32>, Vec<f32>);
+    let input_buffer = upload_f32(client, input);
+    let first = empty(client, scratch_bytes);
+    let second = empty(client, scratch_bytes);
+    let low_high = empty(client, 2 * size_of::<f32>());
+    let totals = empty(client, 2 * size_of::<f32>());
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let samples = self.input.len();
-        let scratch_bytes = scratch_len(samples) * size_of::<f32>();
+    let width = samples as u32;
+    let scratch_width = scratch_len(samples) as u32;
+    let input_plane = plane(&input_buffer, width, 1);
+    let first_plane = plane(&first, scratch_width, 1);
+    let second_plane = plane(&second, scratch_width, 1);
+    let low_high_plane = plane(&low_high, 2, 1);
+    let extremes_planes = ReducePlanes {
+        input: input_plane,
+        first: first_plane,
+        second: second_plane,
+        result: low_high_plane,
+    };
+    let totals_plane = plane(&totals, 2, 1);
+    let sums_planes = ReducePlanes {
+        result: totals_plane,
+        ..extremes_planes
+    };
 
-        let input = upload_f32(client, &self.input);
-        let first = empty(client, scratch_bytes);
-        let second = empty(client, scratch_bytes);
-        let low_high = empty(client, 2 * size_of::<f32>());
-        let totals = empty(client, 2 * size_of::<f32>());
+    extremes(client, extremes_planes).expect("extremes should succeed");
+    sums(client, sums_planes).expect("sums should succeed");
 
-        let width = samples as u32;
-        let scratch_width = scratch_len(samples) as u32;
-        let input_plane = plane(&input, width, 1);
-        let first_plane = plane(&first, scratch_width, 1);
-        let second_plane = plane(&second, scratch_width, 1);
-        let low_high_plane = plane(&low_high, 2, 1);
-        let extremes_planes = ReducePlanes {
-            input: input_plane,
-            first: first_plane,
-            second: second_plane,
-            result: low_high_plane,
-        };
-        let totals_plane = plane(&totals, 2, 1);
-        let sums_planes = ReducePlanes {
-            result: totals_plane,
-            ..extremes_planes
-        };
+    let found_extremes = read_f32(client, &low_high);
+    let found_sums = read_f32(client, &totals);
 
-        extremes(client, &sizing, extremes_planes);
-        sums(client, &sizing, sums_planes);
-
-        let found_extremes = read_f32(client, &low_high);
-        let found_sums = read_f32(client, &totals);
-
-        (found_extremes, found_sums)
-    }
+    (found_extremes, found_sums)
 }
 
 fn values(samples: usize) -> Vec<f32> {
@@ -68,7 +57,7 @@ fn check(samples: usize) {
         .map(|value| f64::from(*value) * f64::from(*value))
         .sum();
 
-    let (found_extremes, found_sums) = backend().build(Reduce { input });
+    let (found_extremes, found_sums) = run_reduce(&input);
 
     assert_eq!(found_extremes, vec![low, high]);
     let total_error = (f64::from(found_sums[0]) - total).abs();

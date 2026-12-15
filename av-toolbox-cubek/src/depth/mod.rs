@@ -2,14 +2,14 @@ mod pattern;
 #[cfg(test)]
 mod tests;
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 pub use self::pattern::{Shift, Thresholds, bayer_ranks, blue_noise_ranks, plane_shift};
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::matrix::{MatrixSamples, SampleRange, scaling};
-use crate::{DevicePlane, Dispatch};
+use crate::shaders::core_ops;
 
 /// How a plane's samples are stored.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -22,6 +22,13 @@ impl Element {
     fn for_bits(bits: u32) -> Self {
         if bits == 8 { Self::U8 } else { Self::U16 }
     }
+
+    pub(crate) const fn as_spec(self) -> u32 {
+        match self {
+            Self::U8 => 0,
+            Self::U16 => 1,
+        }
+    }
 }
 
 /// How the samples a conversion reads are stored.
@@ -30,6 +37,16 @@ pub enum Source {
     U8,
     U16,
     F32,
+}
+
+impl Source {
+    pub(crate) const fn as_spec(self) -> u32 {
+        match self {
+            Self::U8 => 0,
+            Self::U16 => 1,
+            Self::F32 => 2,
+        }
+    }
 }
 
 impl From<Element> for Source {
@@ -167,28 +184,17 @@ pub fn convert_to_float_sample(value: f32, conversion: &Conversion) -> f32 {
 /// A threshold grid on the device.
 #[derive(Debug)]
 pub struct Pattern {
-    values: Handle,
+    values: GpuBuffer,
     size: u32,
 }
 
-impl Pattern {
-    fn values(&self) -> BufferArg {
-        let handle = self.values.clone();
-        let len = (self.size * self.size) as usize;
+pub fn upload_pattern(client: &GpuClient, thresholds: &Thresholds) -> Result<Pattern, GpuError> {
+    let values = client.upload_read_only(&thresholds.values)?;
 
-        // Safety: the buffer was made from exactly `size * size` f32 values.
-        unsafe { BufferArg::from_raw_parts(handle, len) }
-    }
-}
-
-pub fn upload_pattern(client: &Client, thresholds: &Thresholds) -> Pattern {
-    let bytes = f32::as_bytes(&thresholds.values);
-    let values = client.create_from_slice(bytes);
-
-    Pattern {
+    Ok(Pattern {
         values,
         size: thresholds.size,
-    }
+    })
 }
 
 /// The plane one conversion reads and the plane it writes, both the same size.
@@ -198,11 +204,11 @@ pub struct DepthPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn convert_depth<I: Numeric, O: Int>(
-    input: &[I],
-    pattern: &[f32],
-    output: &mut [O],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ConvertDepthPush {
+    samples: u32,
+    row_stride: u32,
     width: u32,
     size: u32,
     across: u32,
@@ -210,129 +216,94 @@ fn convert_depth<I: Numeric, O: Int>(
     multiplier: f32,
     offset: f32,
     largest: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % width;
-    let row = position / width;
-    let pattern_column = (column + across) % size;
-    let pattern_row = (row + down) % size;
-    let threshold = pattern[(pattern_row * size + pattern_column) as usize];
-
-    let value = f32::cast_from(input[ABSOLUTE_POS]);
-    let defined = select(f32::is_nan(value), 0.0, value);
-    let scaled = defined * multiplier + offset;
-    let rounded = f32::floor(scaled + threshold);
-    output[ABSOLUTE_POS] = O::cast_from(f32::clamp(rounded, 0.0, largest));
 }
 
-#[cube(launch_unchecked)]
-fn convert_to_float<I: Numeric>(input: &[I], output: &mut [f32], multiplier: f32, offset: f32, divisor: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let value = f32::cast_from(input[ABSOLUTE_POS]);
-    output[ABSOLUTE_POS] = (value * multiplier + offset) / divisor;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ConvertToFloatPush {
+    samples: u32,
+    row_stride: u32,
+    multiplier: f32,
+    offset: f32,
+    divisor: f32,
 }
 
 /// Converts `planes.input` into `planes.output`, rounding through `pattern` moved by `shift`.
 pub fn convert(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: DepthPlanes<'_>,
     conversion: &Conversion,
     pattern: &Pattern,
     shift: Shift,
-) {
-    match (conversion.input, conversion.output) {
-        (Source::U8, Destination::U8) => {
-            launch::<u8, u8>(client, dispatch, planes, conversion, pattern, shift)
-        },
-        (Source::U8, Destination::U16) => {
-            launch::<u8, u16>(client, dispatch, planes, conversion, pattern, shift)
-        },
-        (Source::U16, Destination::U8) => {
-            launch::<u16, u8>(client, dispatch, planes, conversion, pattern, shift)
-        },
-        (Source::U16, Destination::U16) => {
-            launch::<u16, u16>(client, dispatch, planes, conversion, pattern, shift)
-        },
-        (Source::F32, Destination::U8) => {
-            launch::<f32, u8>(client, dispatch, planes, conversion, pattern, shift)
-        },
-        (Source::F32, Destination::U16) => {
-            launch::<f32, u16>(client, dispatch, planes, conversion, pattern, shift)
-        },
-        (Source::U8, Destination::F32) => launch_to_float::<u8>(client, dispatch, planes, conversion),
-        (Source::U16, Destination::F32) => launch_to_float::<u16>(client, dispatch, planes, conversion),
-        (Source::F32, Destination::F32) => launch_to_float::<f32>(client, dispatch, planes, conversion),
+) -> Result<(), GpuError> {
+    match conversion.output {
+        Destination::U8 => launch_integer(client, planes, conversion, pattern, shift, Element::U8),
+        Destination::U16 => launch_integer(client, planes, conversion, pattern, shift, Element::U16),
+        Destination::F32 => launch_to_float(client, planes, conversion),
     }
 }
 
-fn launch_to_float<I: Numeric>(
-    client: &Client,
-    dispatch: &impl Dispatch,
+fn launch_to_float(
+    client: &GpuClient,
     planes: DepthPlanes<'_>,
     conversion: &Conversion,
-) {
-    let input = planes.input.array();
-    let output = planes.output.array();
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) =
+        row_stride_1d(samples, core_ops::CONVERT_TO_FLOAT.workgroup[0], max_workgroups);
+    let push = ConvertToFloatPush {
+        samples: samples as u32,
+        row_stride,
+        multiplier: conversion.multiplier,
+        offset: conversion.offset,
+        divisor: conversion.divisor,
+    };
+    let spec = [conversion.input.as_spec()];
+    let bindings = [planes.input.range(), planes.output.range()];
 
-    // Safety: the input and output hold the same number of samples of `I` and `f32`.
-    unsafe {
-        convert_to_float::launch_unchecked::<I>(
-            client,
-            cubes,
-            unit,
-            input,
-            output,
-            conversion.multiplier,
-            conversion.offset,
-            conversion.divisor,
-        );
-    }
+    launch_groups(
+        client,
+        &core_ops::CONVERT_TO_FLOAT,
+        &spec,
+        &push,
+        &bindings,
+        groups,
+    )
 }
 
-fn launch<I: Numeric, O: Int>(
-    client: &Client,
-    dispatch: &impl Dispatch,
+fn launch_integer(
+    client: &GpuClient,
     planes: DepthPlanes<'_>,
     conversion: &Conversion,
     pattern: &Pattern,
     shift: Shift,
-) {
-    let width = planes.input.width();
-    let input = planes.input.array();
-    let values = pattern.values();
-    let output = planes.output.array();
+    output: Element,
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let words = match output {
+        Element::U8 => samples.div_ceil(4),
+        Element::U16 => samples.div_ceil(2),
+    };
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(words, core_ops::CONVERT_DEPTH.workgroup[0], max_workgroups);
+    let push = ConvertDepthPush {
+        samples: samples as u32,
+        row_stride,
+        width: planes.input.width(),
+        size: pattern.size,
+        across: shift.across,
+        down: shift.down,
+        multiplier: conversion.multiplier,
+        offset: conversion.offset,
+        largest: conversion.largest,
+    };
+    let spec = [conversion.input.as_spec(), output.as_spec()];
+    let bindings = [
+        planes.input.range(),
+        pattern.values.whole(),
+        planes.output.range(),
+    ];
 
-    // Safety: the input and output hold `width * height` samples of `I` and `O`, and every pattern
-    // index is wrapped inside its `size * size` values.
-    unsafe {
-        convert_depth::launch_unchecked::<I, O>(
-            client,
-            cubes,
-            unit,
-            input,
-            values,
-            output,
-            width,
-            pattern.size,
-            shift.across,
-            shift.down,
-            conversion.multiplier,
-            conversion.offset,
-            conversion.largest,
-        );
-    }
+    launch_groups(client, &core_ops::CONVERT_DEPTH, &spec, &push, &bindings, groups)
 }

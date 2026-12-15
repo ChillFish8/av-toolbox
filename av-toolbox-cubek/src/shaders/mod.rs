@@ -1,6 +1,10 @@
 // Slice 1A: core-ops
-//
-// pub(crate) mod core_ops;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod core_ops;
 
 // Slice 1C: blur + neighbourhood
 //
@@ -67,9 +71,7 @@ mod tests {
     fn all_packed_shaders_decode() {
         let groups: &[&[&KernelEntry]] = &[
             // Slice 1A: core-ops
-            //
-            // super::core_ops::ALL,
-
+            super::core_ops::ALL,
             // Slice 1C: blur + neighbourhood
             //
             // super::blur::ALL,

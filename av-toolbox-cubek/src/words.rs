@@ -1,22 +1,17 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
+use crate::DevicePlane;
 use crate::depth::Element;
-use crate::{DevicePlane, Dispatch};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::core_ops;
 
-#[cube(launch_unchecked)]
-fn copy_kernel<E: Int>(input: &[E], output: &mut [E], available: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    if position < available {
-        output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-    } else {
-        output[ABSOLUTE_POS] = E::cast_from(0u32);
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CopyPush {
+    output_samples: u32,
+    available: u32,
+    row_stride: u32,
 }
 
 /// Copies `input` into `output` sample by sample, zeroing every sample of `output` past the end of `input`.
@@ -24,33 +19,25 @@ fn copy_kernel<E: Int>(input: &[E], output: &mut [E], available: u32) {
 /// `output` may be larger than `input`, to pad a plane out to whole words, or smaller, to take a padded
 /// plane back to its own size.
 pub fn copy_plane(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     element: Element,
-) {
-    match element {
-        Element::U8 => launch_copy::<u8>(client, dispatch, input, output),
-        Element::U16 => launch_copy::<u16>(client, dispatch, input, output),
-    }
-}
+) -> Result<(), GpuError> {
+    let output_samples = output.samples();
+    let words = match element {
+        Element::U8 => output_samples.div_ceil(4),
+        Element::U16 => output_samples.div_ceil(2),
+    };
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(words, core_ops::COPY_PLANE.workgroup[0], max_workgroups);
+    let push = CopyPush {
+        output_samples: output_samples as u32,
+        available: input.samples() as u32,
+        row_stride,
+    };
+    let spec = [element.as_spec()];
+    let bindings = [input.range(), output.range()];
 
-fn launch_copy<E: Int>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    input: DevicePlane<'_>,
-    output: DevicePlane<'_>,
-) {
-    let samples = output.samples();
-    let available = input.samples() as u32;
-    let input_array = input.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-
-    // Safety: the kernel reads `input` only below its own sample count, and writes `output` only below its own.
-    unsafe {
-        copy_kernel::launch_unchecked::<E>(client, cubes, unit, input_array, output_array, available);
-    }
+    launch_groups(client, &core_ops::COPY_PLANE, &spec, &push, &bindings, groups)
 }

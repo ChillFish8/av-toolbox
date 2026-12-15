@@ -1,6 +1,5 @@
 // Slice 1A: core-ops
 
-#[cfg(any())]
 mod matrix;
 
 // Slice 1E: deband + deblock

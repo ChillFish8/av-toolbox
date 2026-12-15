@@ -1,5 +1,4 @@
 use av_toolbox_cubek::DevicePlane;
-#[cfg(any())]
 use av_toolbox_cubek::depth::Element;
 use av_toolbox_gpu::{Backend, GpuBuffer, GpuClient, test_device};
 
@@ -107,7 +106,6 @@ pub fn plane(buffer: &GpuBuffer, width: u32, height: u32) -> DevicePlane<'_> {
 
 // Slice 1A: core-ops
 
-#[cfg(any())]
 pub fn to_bytes(values: &[u16], element: Element) -> Vec<u8> {
     match element {
         Element::U8 => values.iter().map(|value| *value as u8).collect(),
@@ -115,7 +113,6 @@ pub fn to_bytes(values: &[u16], element: Element) -> Vec<u8> {
     }
 }
 
-#[cfg(any())]
 pub fn from_bytes(bytes: &[u8], element: Element) -> Vec<u16> {
     match element {
         Element::U8 => bytes.iter().map(|value| u16::from(*value)).collect(),

@@ -4,19 +4,12 @@ mod support;
 
 // Slice 1A: core-ops
 
-#[cfg(any())]
 mod depth;
-#[cfg(any())]
 mod histogram;
-#[cfg(any())]
 mod matrix;
-#[cfg(any())]
 mod padding;
-#[cfg(any())]
 mod reduce;
-#[cfg(any())]
 mod values;
-#[cfg(any())]
 mod words;
 
 // Slice 1C: blur + neighbourhood

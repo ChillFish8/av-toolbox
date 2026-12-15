@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::core_ops;
 
 /// How many values one unit folds together in each pass.
 const CHUNK: u32 = 256;
@@ -21,86 +22,12 @@ pub struct ReducePlanes<'a> {
     pub result: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn extremes_of_plane(input: &[f32], output: &mut [f32], length: u32, chunk: u32) {
-    let group = ABSOLUTE_POS as u32;
-    let start = group * chunk;
-    if start >= length {
-        terminate!();
-    }
-
-    let end = u32::min(start + chunk, length);
-    let mut low = input[start as usize];
-    let mut high = low;
-    for index in start + 1..end {
-        let value = input[index as usize];
-        low = f32::min(low, value);
-        high = f32::max(high, value);
-    }
-
-    output[(2 * group) as usize] = low;
-    output[(2 * group + 1) as usize] = high;
-}
-
-#[cube(launch_unchecked)]
-fn extremes_of_pairs(input: &[f32], output: &mut [f32], pairs: u32, chunk: u32) {
-    let group = ABSOLUTE_POS as u32;
-    let start = group * chunk;
-    if start >= pairs {
-        terminate!();
-    }
-
-    let end = u32::min(start + chunk, pairs);
-    let mut low = input[(2 * start) as usize];
-    let mut high = input[(2 * start + 1) as usize];
-    for index in start + 1..end {
-        low = f32::min(low, input[(2 * index) as usize]);
-        high = f32::max(high, input[(2 * index + 1) as usize]);
-    }
-
-    output[(2 * group) as usize] = low;
-    output[(2 * group + 1) as usize] = high;
-}
-
-#[cube(launch_unchecked)]
-fn sums_of_plane(input: &[f32], output: &mut [f32], length: u32, chunk: u32) {
-    let group = ABSOLUTE_POS as u32;
-    let start = group * chunk;
-    if start >= length {
-        terminate!();
-    }
-
-    let end = u32::min(start + chunk, length);
-    let mut total = 0.0f32;
-    let mut squares = 0.0f32;
-    for index in start..end {
-        let value = input[index as usize];
-        total += value;
-        squares += value * value;
-    }
-
-    output[(2 * group) as usize] = total;
-    output[(2 * group + 1) as usize] = squares;
-}
-
-#[cube(launch_unchecked)]
-fn sums_of_pairs(input: &[f32], output: &mut [f32], pairs: u32, chunk: u32) {
-    let group = ABSOLUTE_POS as u32;
-    let start = group * chunk;
-    if start >= pairs {
-        terminate!();
-    }
-
-    let end = u32::min(start + chunk, pairs);
-    let mut total = 0.0f32;
-    let mut squares = 0.0f32;
-    for index in start..end {
-        total += input[(2 * index) as usize];
-        squares += input[(2 * index + 1) as usize];
-    }
-
-    output[(2 * group) as usize] = total;
-    output[(2 * group + 1) as usize] = squares;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ReducePush {
+    count: u32,
+    chunk: u32,
+    row_stride: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,64 +37,58 @@ enum Statistic {
 }
 
 /// Folds a plane into pairs, then pairs into fewer pairs, until one pair is left in the result.
-fn reduce(client: &Client, dispatch: &impl Dispatch, planes: ReducePlanes<'_>, statistic: Statistic) {
+fn reduce(client: &GpuClient, planes: ReducePlanes<'_>, statistic: Statistic) -> Result<(), GpuError> {
     let length = planes.input.samples() as u32;
     let mut groups = length.div_ceil(CHUNK);
 
     let first_target = if groups == 1 { planes.result } else { planes.first };
-    let input = planes.input.array();
-    let output = first_target.array();
-    let cubes = dispatch.cube_count(groups as usize);
-    let shape = dispatch.cube_dim();
-
-    // Safety: the input holds `length` f32 values and the target at least `2 * groups`, the most
-    // the kernel writes.
-    unsafe {
-        match statistic {
-            Statistic::Extremes => {
-                extremes_of_plane::launch_unchecked(client, cubes, shape, input, output, length, CHUNK);
-            },
-            Statistic::Sums => {
-                sums_of_plane::launch_unchecked(client, cubes, shape, input, output, length, CHUNK);
-            },
-        }
-    }
+    let first_kernel = match statistic {
+        Statistic::Extremes => &core_ops::EXTREMES_OF_PLANE,
+        Statistic::Sums => &core_ops::SUMS_OF_PLANE,
+    };
+    let max_workgroups = client.properties().max_workgroups;
+    let (workgroups, row_stride) = row_stride_1d(groups as usize, first_kernel.workgroup[0], max_workgroups);
+    let push = ReducePush {
+        count: length,
+        chunk: CHUNK,
+        row_stride,
+    };
+    let bindings = [planes.input.range(), first_target.range()];
+    launch_groups(client, first_kernel, &[], &push, &bindings, workgroups)?;
 
     let mut current = planes.first;
     let mut spare = planes.second;
+    let pair_kernel = match statistic {
+        Statistic::Extremes => &core_ops::EXTREMES_OF_PAIRS,
+        Statistic::Sums => &core_ops::SUMS_OF_PAIRS,
+    };
 
     while groups > 1 {
         let next = groups.div_ceil(CHUNK);
         let target = if next == 1 { planes.result } else { spare };
 
-        let input = current.array();
-        let output = target.array();
-        let cubes = dispatch.cube_count(next as usize);
-        let shape = dispatch.cube_dim();
-
-        // Safety: `current` holds `2 * groups` f32 values and the target at least `2 * next`.
-        unsafe {
-            match statistic {
-                Statistic::Extremes => {
-                    extremes_of_pairs::launch_unchecked(client, cubes, shape, input, output, groups, CHUNK);
-                },
-                Statistic::Sums => {
-                    sums_of_pairs::launch_unchecked(client, cubes, shape, input, output, groups, CHUNK);
-                },
-            }
-        }
+        let (workgroups, row_stride) = row_stride_1d(next as usize, pair_kernel.workgroup[0], max_workgroups);
+        let push = ReducePush {
+            count: groups,
+            chunk: CHUNK,
+            row_stride,
+        };
+        let bindings = [current.range(), target.range()];
+        launch_groups(client, pair_kernel, &[], &push, &bindings, workgroups)?;
 
         std::mem::swap(&mut current, &mut spare);
         groups = next;
     }
+
+    Ok(())
 }
 
 /// Writes the smallest and largest value of `input` to the result, in that order.
-pub fn extremes(client: &Client, dispatch: &impl Dispatch, planes: ReducePlanes<'_>) {
-    reduce(client, dispatch, planes, Statistic::Extremes);
+pub fn extremes(client: &GpuClient, planes: ReducePlanes<'_>) -> Result<(), GpuError> {
+    reduce(client, planes, Statistic::Extremes)
 }
 
 /// Writes the sum and the sum of squares of `input` to the result, in that order.
-pub fn sums(client: &Client, dispatch: &impl Dispatch, planes: ReducePlanes<'_>) {
-    reduce(client, dispatch, planes, Statistic::Sums);
+pub fn sums(client: &GpuClient, planes: ReducePlanes<'_>) -> Result<(), GpuError> {
+    reduce(client, planes, Statistic::Sums)
 }

@@ -15,19 +15,12 @@ pub mod testing;
 
 // Slice 1A: core-ops
 
-#[cfg(any())]
 pub mod depth;
-#[cfg(any())]
 pub mod histogram;
-#[cfg(any())]
 pub mod matrix;
-#[cfg(any())]
 pub mod padding;
-#[cfg(any())]
 pub mod reduce;
-#[cfg(any())]
 pub mod values;
-#[cfg(any())]
 pub mod words;
 
 // Slice 1C: blur + neighbourhood

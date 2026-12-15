@@ -4,11 +4,8 @@ mod tests;
 
 // Slice 1A: core-ops
 
-#[cfg(any())]
 mod depth;
-#[cfg(any())]
 mod matrix;
-#[cfg(any())]
 mod padding;
 
 // Slice 1C: blur + neighbourhood
@@ -154,7 +151,6 @@ pub use self::dehalo::{
     reference_yahr,
 };
 // Re-exports for Slice 1A: core-ops
-#[cfg(any())]
 pub use self::depth::{reference_depth, reference_float_depth};
 #[cfg(any())]
 pub use self::dering::{reference_hq_dering, reference_ring_mask};
@@ -257,7 +253,6 @@ pub use self::lineart::{
     reference_toon,
     reference_vinverse,
 };
-#[cfg(any())]
 pub use self::matrix::{
     MATRIX_FIXTURES,
     MATRIX_HEIGHT,
@@ -314,7 +309,6 @@ pub use self::neighbourhood::{
 };
 #[cfg(any())]
 pub use self::normalise::reference_normalise;
-#[cfg(any())]
 pub use self::padding::{reference_crop, reference_pad};
 #[cfg(any())]
 pub use self::pp7::{

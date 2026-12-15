@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["shader-common", "builder"]
+members = ["shader-common", "builder", "groups/*"]
 
 [workspace.package]
 edition = "2024"

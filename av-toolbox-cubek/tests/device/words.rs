@@ -1,53 +1,30 @@
 use av_toolbox_cubek::depth::Element;
 use av_toolbox_cubek::words::copy_plane;
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, from_bytes, plane, read_u8, to_bytes, upload_u8};
-
-struct Copy {
-    input: Vec<u16>,
-    output_samples: usize,
-    element: Element,
-}
-
-impl BuildTask for Copy {
-    type Output = Vec<u16>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let sample_bytes = match self.element {
-            Element::U8 => 1,
-            Element::U16 => 2,
-        };
-
-        let bytes = to_bytes(&self.input, self.element);
-        let input = upload_u8(client, &bytes);
-
-        // Filled with a marker first, so a sample the kernel skipped shows up.
-        let marker = vec![0xAB; self.output_samples * sample_bytes];
-        let output = upload_u8(client, &marker);
-
-        let input_samples = self.input.len() as u32;
-        let output_samples = self.output_samples as u32;
-        let input_plane = plane(&input, input_samples, 1);
-        let output_plane = plane(&output, output_samples, 1);
-        copy_plane(client, &sizing, input_plane, output_plane, self.element);
-
-        let read = read_u8(client, &output);
-        from_bytes(&read, self.element)
-    }
-}
+use crate::support::{backend, from_bytes, plane, read_u8, to_bytes, upload_u8};
 
 fn copied(input: Vec<u16>, output_samples: usize, element: Element) -> Vec<u16> {
-    let task = Copy {
-        input,
-        output_samples,
-        element,
+    let backend = backend();
+    let client = backend.client();
+    let sample_bytes = match element {
+        Element::U8 => 1,
+        Element::U16 => 2,
     };
 
-    backend().build(task)
+    let bytes = to_bytes(&input, element);
+    let input_buffer = upload_u8(client, &bytes);
+
+    // Filled with a marker first, so a sample the kernel skipped shows up.
+    let output_bytes = output_samples * sample_bytes;
+    let marker = vec![0xAB; output_bytes];
+    let output_buffer = upload_u8(client, &marker);
+
+    let input_plane = plane(&input_buffer, input.len() as u32, 1);
+    let output_plane = plane(&output_buffer, output_samples as u32, 1);
+    copy_plane(client, input_plane, output_plane, element).expect("copy_plane should succeed");
+
+    let read = read_u8(client, &output_buffer, output_bytes);
+    from_bytes(&read, element)
 }
 
 #[test]
