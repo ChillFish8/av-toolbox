@@ -12,7 +12,9 @@ use av_toolbox_gpu::{GpuBuffer, GpuClient, KernelEntry};
 pub use self::add::add_in_place;
 #[cfg(feature = "vulkan")]
 pub(crate) use self::direct::coop_igemm_entry;
-pub(crate) use self::direct::{dispatch_body_conv, epilogue_flags};
+pub(crate) use self::direct::dispatch_body_conv;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use self::direct::epilogue_flags;
 pub use self::direct::{run_gemm, supports_coop_mat_16};
 pub use self::strided::{Stride, StridedLayer, run_strided};
 #[cfg(any(test, feature = "test-support"))]

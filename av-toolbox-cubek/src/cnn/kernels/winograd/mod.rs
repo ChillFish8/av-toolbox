@@ -1,11 +1,15 @@
-use av_toolbox_gpu::{GpuBuffer, GpuClient};
+#[cfg(any(test, feature = "test-support"))]
+use av_toolbox_gpu::GpuBuffer;
+use av_toolbox_gpu::GpuClient;
 use bytemuck::{Pod, Zeroable};
 use half::f16;
 
 use super::BodyConvolution;
 use super::direct::epilogue_flags;
 use crate::cnn::CnnError;
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::launch_groups;
+#[cfg(any(test, feature = "test-support"))]
+use crate::dispatch::row_stride_1d;
 use crate::shaders::cnn as shaders;
 
 /// Lavin and Gray's F(2x2, 3x3) kernel transform, `G`.

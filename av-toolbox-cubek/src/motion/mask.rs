@@ -16,6 +16,7 @@ pub(crate) const WEIGHT_SHIFT: u32 = 14;
 pub(crate) const WEIGHT_MAX: u32 = 1 << WEIGHT_SHIFT;
 
 /// The rounding added before the shift, `simple_resize_weight_half`.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const WEIGHT_HALF: u32 = WEIGHT_MAX / 2;
 
 /// How many mask bytes lie above 0.

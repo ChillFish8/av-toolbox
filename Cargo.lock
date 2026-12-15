@@ -2874,23 +2874,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "cubecl"
-version = "0.12.0-pre.2"
-source = "git+https://github.com/ChillFish8/cubecl?rev=e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5#e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5"
-
-[[patch.unused]]
-name = "cubecl-common"
-version = "0.12.0-pre.2"
-source = "git+https://github.com/ChillFish8/cubecl?rev=e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5#e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5"
-
-[[patch.unused]]
-name = "cubecl-environment"
-version = "0.12.0-pre.2"
-source = "git+https://github.com/ChillFish8/cubecl?rev=e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5#e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5"
-
-[[patch.unused]]
-name = "cubecl-ir"
-version = "0.12.0-pre.2"
-source = "git+https://github.com/ChillFish8/cubecl?rev=e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5#e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5"

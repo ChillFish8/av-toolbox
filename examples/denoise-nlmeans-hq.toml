@@ -1,7 +1,7 @@
 # Reads a video, denoises it with av-denoise's noise-measuring non-local means, and writes it back.
 #
 # The noise is measured in every frame and the strength follows it, so sigma_scale nudges the result rather than
-# setting it. Motion compensation lines neighbouring frames up before they are averaged.
+# setting it.
 
 [variable.input]
 type = "path"
@@ -33,7 +33,6 @@ type = "av-denoise/nlmeans-hq"
 inputs = ["input"]
 args.preset = "{{ preset }}"
 args.sigma_scale = "{{ sigma_scale }}"
-args.motion_compensation = true
 
 [sink.output]
 type = "y4m/pipe"

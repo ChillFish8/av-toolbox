@@ -1,7 +1,9 @@
 use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use super::kernels::{BodyConvolution, Candidate, epilogue_flags, run_candidate};
+#[cfg(any(test, feature = "test-support"))]
+use super::kernels::epilogue_flags;
+use super::kernels::{BodyConvolution, Candidate, run_candidate};
 use super::tune::{CnnPlan, Epilogue};
 use crate::cnn::{ConvLayer, PADDED_CHANNELS, PaddedLastLayer, Precision, Region};
 use crate::dispatch::{launch_groups, row_stride_1d};
@@ -34,6 +36,7 @@ pub enum Activation {
     Relu,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct EpiloguePush {
@@ -69,6 +72,7 @@ pub fn epilogue(
     run_epilogue(client, layer, values, samples, activation, residual, None, true)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct input of the epilogue dispatch"

@@ -42,20 +42,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One binary per platform carrying every backend that platform can reach. cudarc and ash load their driver
-        # libraries at runtime, so a vulkan and cuda binary runs on a host with only one of them.
         # Linux builds on 22.04 for the older glibc floor. macOS pins its deployment target to 15.0, because Apple's
         # toolchain otherwise targets the runner's own release.
         include:
           - os: ubuntu-22.04
             platform: linux-x86
-            features: vulkan,cuda,static-ffms2,static-bestsource
+            features: vulkan,static-ffms2,static-bestsource
             triplet: x64-linux-release
             archive: av-toolbox-linux-x86.tar.gz
             binary: av-toolbox
           - os: windows-latest
             platform: win64-x86
-            features: vulkan,cuda,static-ffms2,static-bestsource
+            features: vulkan,static-ffms2,static-bestsource
             triplet: x64-windows-static-md-release
             archive: av-toolbox-win64-x86.zip
             binary: av-toolbox.exe

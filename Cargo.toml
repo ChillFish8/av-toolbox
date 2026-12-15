@@ -38,9 +38,6 @@ cc = "1.2"
 codespan-reporting = "0.13"
 console = "0.16"
 ctrlc = "3.5"
-cubek-convolution = { git = "https://github.com/tracel-ai/cubek", rev = "a60992c47e51970602efdaa473ec83d76233ea47" }
-cubek-matmul = { git = "https://github.com/tracel-ai/cubek", rev = "a60992c47e51970602efdaa473ec83d76233ea47" }
-cubek-std = { git = "https://github.com/tracel-ai/cubek", rev = "a60992c47e51970602efdaa473ec83d76233ea47" }
 etcetera = "0.11"
 ffms2-sys = "0.3"
 half = "2.7"
@@ -61,9 +58,6 @@ v_frame = "0.7"
 y4m = "0.8"
 
 clap = { version = "4.6", features = ["derive", "env"] }
-cubecl = { git = "https://github.com/ChillFish8/cubecl", rev = "e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5", features = ["std", "rusqlite"] }
-cubecl-common = { git = "https://github.com/ChillFish8/cubecl", rev = "e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5", default-features = false }
-cubecl-environment = { git = "https://github.com/ChillFish8/cubecl", rev = "e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5", default-features = false, features = ["rusqlite"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jsonschema = { version = "0.58", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
@@ -89,10 +83,3 @@ avtbx-vship = { path = "thirdparty/vship", version = "0.2.1" }
 
 av-scenechange = { version = "0.24", default-features = false, features = ["asm", "threading"] }
 av-denoise-core = { git = "https://github.com/ChillFish8/av-denoise", tag = "v0.7.0-alpha3", default-features = false }
-
-# cubek builds on upstream CubeCL, so this keeps it on the same CubeCL build as everything else.
-[patch."https://github.com/tracel-ai/cubecl"]
-cubecl = { git = "https://github.com/ChillFish8/cubecl", rev = "e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5" }
-cubecl-common = { git = "https://github.com/ChillFish8/cubecl", rev = "e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5" }
-cubecl-environment = { git = "https://github.com/ChillFish8/cubecl", rev = "e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5" }
-cubecl-ir = { git = "https://github.com/ChillFish8/cubecl", rev = "e3c9246de93b97e0f3355e18c86e3afbb7cbd2f5" }

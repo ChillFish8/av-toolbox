@@ -8,8 +8,8 @@ use half::f16;
 use crate::artcnn::Layer;
 use crate::artcnn::Network;
 #[cfg(any(test, feature = "test-support"))]
-use crate::cnn::CnnError;
-use crate::cnn::{self, Activation, BodyConvolution, Epilogue, Finish, Region};
+use crate::cnn::{self, CnnError};
+use crate::cnn::{Activation, BodyConvolution, Epilogue, Finish, Region};
 
 impl<'a> BodyConvolution<'a> {
     /// Body layer `layer` of `network` over the maps of `region`, applying `finish`.

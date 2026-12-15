@@ -47,7 +47,7 @@ clippy *ARGS:
 test:
     cargo nextest run --cargo-profile test-release --test-threads {{test_threads}} --workspace --features {{device_features}}
     cargo test --doc --profile test-release --workspace --features {{device_features}}
-    cargo check --workspace --features av-toolbox-gpu/{{test_backend}}
+    cargo check --workspace --features {{replace(backend_list, " ", ",")}}
 
 # Helper run alias which enabled the platform default features
 run *ARGS:

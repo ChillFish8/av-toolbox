@@ -104,8 +104,6 @@ pub fn plane(buffer: &GpuBuffer, width: u32, height: u32) -> DevicePlane<'_> {
     DevicePlane::whole(buffer, width, height)
 }
 
-// Slice 1A: core-ops
-
 pub fn to_bytes(values: &[u16], element: Element) -> Vec<u8> {
     match element {
         Element::U8 => values.iter().map(|value| *value as u8).collect(),

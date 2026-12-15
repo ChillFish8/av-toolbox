@@ -8,12 +8,19 @@ use crate::{DevicePlane, assert_plane};
 /// The fewest rows a plane needs for a bwdif field pass.
 pub const BWDIF_MIN_ROWS: u32 = 4;
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const LOW_CENTRE: f32 = 4309.0 / 8192.0;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const LOW_OUTER: f32 = 213.0 / 8192.0;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const HIGH_CENTRE: f32 = 5570.0 / 8192.0;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const HIGH_NEAR: f32 = 3801.0 / 8192.0;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const HIGH_FAR: f32 = 1016.0 / 8192.0;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const CUBIC_CENTRE: f32 = 5077.0 / 8192.0;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) const CUBIC_OUTER: f32 = 981.0 / 8192.0;
 
 /// The planes one bwdif field pass reads and writes, all f32 code values of one size.
