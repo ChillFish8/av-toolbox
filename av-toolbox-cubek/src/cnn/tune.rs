@@ -1,0 +1,364 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use av_toolbox_gpu::tune::{
+    DecideLimits,
+    DeviceIdentity,
+    DeviceLimits,
+    KernelPlan,
+    LaunchShape,
+    Legality,
+    PriorityTable,
+    SearchMode,
+    SiteCandidate,
+    SiteKey,
+    TuneLock,
+    TuneResult,
+    TuneStore,
+    VariantSite,
+    bucket_dim,
+    choose,
+    entries_hash,
+    legal_candidates,
+    tune_site,
+};
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError, KernelEntry, Retune, Tuning, cnn_tune_dir};
+
+use super::kernels::{BodyConvolution, Candidate, run_candidate};
+use crate::cnn::{CnnError, Precision};
+
+/// The epilogue shape a body convolution site tunes under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Epilogue {
+    None,
+    Silu,
+    Relu,
+    Residual,
+    ResidualSkip,
+    Join,
+}
+
+impl Epilogue {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Silu => "silu",
+            Self::Relu => "relu",
+            Self::Residual => "residual",
+            Self::ResidualSkip => "residual_skip",
+            Self::Join => "join",
+        }
+    }
+}
+
+/// Configuration for CNN kernel autotuning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CnnTuneConfig {
+    pub mode: Tuning,
+    pub retune: Retune,
+    pub store: Option<PathBuf>,
+}
+
+impl Default for CnnTuneConfig {
+    fn default() -> Self {
+        Self {
+            mode: Tuning::Auto,
+            retune: Retune::No,
+            store: cnn_tune_dir(),
+        }
+    }
+}
+
+impl CnnTuneConfig {
+    /// Disables autotuning and always runs the baseline tiled GEMM kernel.
+    pub fn off() -> Self {
+        Self {
+            mode: Tuning::Off,
+            retune: Retune::No,
+            store: None,
+        }
+    }
+}
+
+/// Resolved per-site CNN kernel plan backed by `av_toolbox_gpu::tune`.
+pub struct CnnPlan {
+    config: CnnTuneConfig,
+    fixed: Option<Candidate>,
+    plan: Mutex<KernelPlan>,
+}
+
+impl Default for CnnPlan {
+    fn default() -> Self {
+        Self::baseline()
+    }
+}
+
+impl CnnPlan {
+    /// A plan that runs every body convolution with the baseline tiled GEMM kernel.
+    pub fn baseline() -> Self {
+        Self {
+            config: CnnTuneConfig::off(),
+            fixed: Some(Candidate::TiledGemm32x32),
+            plan: Mutex::new(KernelPlan::baseline()),
+        }
+    }
+
+    /// A plan that runs every body convolution with `candidate`.
+    pub fn fixed(candidate: Candidate) -> Self {
+        Self {
+            config: CnnTuneConfig::off(),
+            fixed: Some(candidate),
+            plan: Mutex::new(KernelPlan::baseline()),
+        }
+    }
+
+    /// Builds a plan for `client` under `config`, loading any stored winners when appropriate.
+    pub fn from_config(client: &GpuClient, config: CnnTuneConfig) -> Self {
+        let initial_plan = if config.mode != Tuning::Off && config.retune == Retune::No {
+            if let Some(dir) = config.store.as_ref() {
+                let store = TuneStore::at(dir);
+                let identity = DeviceIdentity::from_gpu_client(client);
+                let stored = store.load(&identity);
+                stored.kernel_plan(false)
+            } else {
+                KernelPlan::baseline()
+            }
+        } else {
+            KernelPlan::baseline()
+        };
+
+        Self {
+            config,
+            fixed: None,
+            plan: Mutex::new(initial_plan),
+        }
+    }
+
+    /// Resolves the candidate to run for `convolution` under `epilogue`, tuning on first encounter if enabled.
+    pub(crate) fn choose(
+        &self,
+        client: &GpuClient,
+        convolution: &BodyConvolution<'_>,
+        epilogue: Epilogue,
+    ) -> Result<Candidate, CnnError> {
+        if let Some(candidate) = self.fixed {
+            return Ok(candidate);
+        }
+
+        if self.config.mode == Tuning::Off {
+            return Ok(Candidate::TiledGemm32x32);
+        }
+
+        let key = site_key(convolution, epilogue);
+        {
+            let guard = self.plan.lock().expect("the CNN tune plan lock is not poisoned");
+            if let Some(name) = guard.get(&key)
+                && let Some(candidate) = Candidate::from_name(name)
+                && is_legal_for_site(client, convolution, candidate)
+            {
+                return Ok(candidate);
+            }
+        }
+
+        if self.config.mode == Tuning::Cached {
+            return Ok(Candidate::TiledGemm32x32);
+        }
+
+        let winner = tune_and_store(client, &self.config, convolution, epilogue, &key)?;
+        {
+            let mut guard = self.plan.lock().expect("the CNN tune plan lock is not poisoned");
+            guard.insert(key, winner.name());
+        }
+
+        Ok(winner)
+    }
+}
+
+/// Builds the [SiteKey] identifying a body convolution's geometry and epilogue.
+pub(crate) fn site_key(convolution: &BodyConvolution<'_>, epilogue: Epilogue) -> SiteKey {
+    let width_bucket = bucket_dim(convolution.width);
+    let height_bucket = bucket_dim(convolution.height);
+
+    SiteKey::builder(Candidate::SITE, width_bucket, height_bucket)
+        .param("precision", convolution.precision.as_str())
+        .param("in", convolution.features)
+        .param("out", convolution.features)
+        .param("k", 3)
+        .param("stride", 1)
+        .param("epilogue", epilogue.as_str())
+        .param("winograd", u8::from(convolution.winograd))
+        .build()
+}
+
+fn is_legal_for_site(client: &GpuClient, convolution: &BodyConvolution<'_>, candidate: Candidate) -> bool {
+    if candidate == Candidate::Winograd
+        && (convolution.precision != Precision::F16
+            || !convolution.winograd
+            || !convolution.features.is_multiple_of(16))
+    {
+        return false;
+    }
+
+    candidate.entry(client, convolution.precision).is_some()
+}
+
+struct CnnBodySite<'a> {
+    client: &'a GpuClient,
+    convolution: &'a BodyConvolution<'a>,
+    key: SiteKey,
+    output_bytes: u64,
+}
+
+impl<'a> VariantSite for CnnBodySite<'a> {
+    type Candidate = Candidate;
+    type Outputs = GpuBuffer;
+
+    fn client(&self) -> &GpuClient {
+        self.client
+    }
+
+    fn key(&self) -> SiteKey {
+        self.key.clone()
+    }
+
+    fn shape(&self, candidate: Self::Candidate) -> LaunchShape {
+        match candidate.entry(self.client, self.convolution.precision) {
+            Some(entry) => LaunchShape {
+                x: entry.workgroup[0],
+                y: entry.workgroup[1],
+            },
+            None => LaunchShape { x: 16, y: 16 },
+        }
+    }
+
+    fn shared_bytes(&self, candidate: Self::Candidate) -> usize {
+        candidate.shared_bytes()
+    }
+
+    fn entry(&self, candidate: Self::Candidate) -> &'static KernelEntry {
+        candidate
+            .entry(self.client, self.convolution.precision)
+            .unwrap_or_else(|| {
+                Candidate::TiledGemm32x32
+                    .entry(self.client, self.convolution.precision)
+                    .expect("baseline tiled GEMM entry exists")
+            })
+    }
+
+    fn spec(&self, _candidate: Self::Candidate) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn legal(&self, candidate: Self::Candidate, _limits: &DeviceLimits, _legality: &Legality) -> bool {
+        is_legal_for_site(self.client, self.convolution, candidate)
+    }
+
+    fn launch(&self, candidate: Self::Candidate, outputs: &Self::Outputs) -> Result<(), GpuError> {
+        let scratch_conv = BodyConvolution {
+            output: outputs,
+            ..*self.convolution
+        };
+        run_candidate(self.client, candidate, &scratch_conv)
+            .map_err(|error| GpuError::Backend(error.to_string()))
+    }
+
+    fn real_outputs(&self) -> Self::Outputs {
+        self.scratch_outputs()
+            .expect("CNN site allocates scratch output buffer")
+    }
+
+    fn scratch_outputs(&self) -> Result<Self::Outputs, GpuError> {
+        let alloc_bytes = self.output_bytes.max(4).div_ceil(4) * 4;
+        let buffer = self.client.alloc(alloc_bytes)?;
+        self.clear_outputs(&buffer)?;
+        Ok(buffer)
+    }
+
+    fn clear_outputs(&self, outputs: &Self::Outputs) -> Result<(), GpuError> {
+        let zeros = vec![0u8; outputs.bytes() as usize];
+        self.client.upload_into(outputs, &zeros)
+    }
+
+    fn read_planes(&self, outputs: &Self::Outputs) -> Result<Vec<Vec<f32>>, GpuError> {
+        let samples = (self.convolution.width as usize)
+            * (self.convolution.height as usize)
+            * (self.convolution.features as usize);
+        let values = match self.convolution.precision {
+            Precision::F32 => {
+                let raw = self.client.read::<f32>(outputs)?;
+                raw[..samples].to_vec()
+            },
+            Precision::F16 => {
+                let bytes = self.client.read::<u8>(outputs)?;
+                let exact = &bytes[..samples * 2];
+                let (pairs, _) = exact.as_chunks::<2>();
+                pairs
+                    .iter()
+                    .map(|pair| half::f16::from_le_bytes(*pair).to_f32())
+                    .collect()
+            },
+        };
+
+        Ok(vec![values])
+    }
+}
+
+fn tune_and_store(
+    client: &GpuClient,
+    config: &CnnTuneConfig,
+    convolution: &BodyConvolution<'_>,
+    epilogue: Epilogue,
+    key: &SiteKey,
+) -> Result<Candidate, CnnError> {
+    let output_bytes = u64::from(convolution.width)
+        * u64::from(convolution.height)
+        * u64::from(convolution.features)
+        * convolution.precision.bytes() as u64;
+    let site = CnnBodySite {
+        client,
+        convolution,
+        key: key.clone(),
+        output_bytes,
+    };
+
+    let _lock = TuneLock::acquire(config.store.as_deref());
+
+    let mode = match config.retune {
+        Retune::Exhaustive => SearchMode::Exhaustive,
+        Retune::No | Retune::Families => SearchMode::Families,
+    };
+    let limits = DecideLimits::default();
+    let priority = PriorityTable::neutral();
+
+    let ranking = tune_site(&site, priority, mode, &limits).map_err(|error| {
+        CnnError::Tune(format!(
+            "tuning failed for {} ({}): {error}",
+            key.as_str(),
+            epilogue.as_str()
+        ))
+    })?;
+
+    let winner = choose(&ranking.candidates, false)
+        .and_then(|record| Candidate::from_name(&record.name))
+        .unwrap_or(Candidate::TiledGemm32x32);
+
+    if let Some(dir) = config.store.as_ref() {
+        let store = TuneStore::at(dir);
+        let identity = DeviceIdentity::from_gpu_client(client);
+        let device_limits = DeviceLimits::from_gpu_client(client);
+        let legality = Legality::default();
+        let allowed = legal_candidates(&site, &device_limits, &legality)
+            .unwrap_or_else(|_| vec![Candidate::TiledGemm32x32]);
+        let hash = entries_hash(&site, &allowed);
+
+        let mut merged = store.load(&identity);
+        let mut newer = TuneResult::default();
+        newer.sites.insert(key.clone(), ranking);
+        newer.entries_hashes.insert(key.clone(), hash);
+        merged.merge(newer);
+
+        let _ = store.save(&identity, &merged);
+    }
+
+    Ok(winner)
+}

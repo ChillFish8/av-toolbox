@@ -8,7 +8,7 @@ mod touched;
 
 use self::check::{PassPlanes, interpolate_row, reliability_check};
 pub use self::fixtures::{EEDI3_FIXTURES, Eedi3Fixture, worked_edge_plane};
-#[cfg(any())]
+#[cfg(test)]
 pub(super) use self::fixtures::{decode_plane, metadata_text};
 use self::path::{Grid, Mask, Weights, search_row};
 pub use self::random::{Eedi3PlaneKind, random_eedi3_mask, random_eedi3_parameters, random_eedi3_plane};

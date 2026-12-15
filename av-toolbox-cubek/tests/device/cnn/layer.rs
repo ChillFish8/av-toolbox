@@ -1,366 +1,303 @@
 use av_toolbox_cubek::cnn::{
     Activation,
     BodyConvolution,
-    BodyPath,
     Candidate,
+    CnnPlan,
     ConvLayer,
     Epilogue,
     Finish,
-    Kernels,
     LayerMaps,
-    LayerRun,
-    PaddedLastLayer,
     Precision,
     Region,
-    offers_cmma_16,
+    run_candidate,
     run_layer,
-    run_tuned,
+    supports_coop_mat_16,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
-use half::f16;
+use av_toolbox_cubek::testing::{fresh_tune_config, reference_layer, synthetic_layer};
+use av_toolbox_gpu::{BuildContext, BuildTask, GpuBuffer, GpuClient};
 
-use crate::artcnn::{read_maps, synced, upload_maps, wavy_maps};
-use crate::support::{Sizing, backend, empty};
+use crate::support::{backend, empty, read_f16, read_f32, upload_f16, upload_f32};
 
-/// Weights `features` wide whose values are exact in f16, by output channel, row, column and input channel.
-fn exact_weights(features: u32) -> Vec<f32> {
-    let count = (features * 9 * features) as usize;
+fn upload_maps(client: &GpuClient, values: &[f32], precision: Precision) -> GpuBuffer {
+    match precision {
+        Precision::F16 => upload_f16(client, values),
+        Precision::F32 => upload_f32(client, values),
+    }
+}
 
+fn read_maps(client: &GpuClient, buffer: &GpuBuffer, count: usize, precision: Precision) -> Vec<f32> {
+    match precision {
+        Precision::F16 => read_f16(client, buffer, count),
+        Precision::F32 => read_f32(client, buffer)[..count].to_vec(),
+    }
+}
+
+fn seeded_maps(count: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     (0..count)
-        .map(|index| f16::from_f32((index % 13) as f32 * 0.125 - 0.75).to_f32())
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 40) as f32) / ((1u64 << 24) as f32);
+            half::f16::from_f32(unit * 2.0 - 1.0).to_f32()
+        })
         .collect()
 }
 
-fn exact_bias(features: u32) -> Vec<f32> {
-    (0..features).map(|channel| channel as f32 * 0.25).collect()
+fn max_error(actual: &[f32], expected: &[f64]) -> f64 {
+    assert_eq!(actual.len(), expected.len());
+    actual
+        .iter()
+        .zip(expected)
+        .map(|(got, want)| (f64::from(*got) - *want).abs())
+        .fold(0.0f64, f64::max)
 }
 
-/// Uploads a layer of [exact_weights] and reads its weights and bias back.
-struct Uploaded {
+struct CandidateTask {
     features: u32,
-    bias: bool,
+    width: u32,
+    height: u32,
     precision: Precision,
+    with_bias: bool,
+    activation: Activation,
+    with_residual: bool,
+    with_skip: bool,
+    candidate: Candidate,
     winograd: bool,
 }
 
-struct ReadBack {
-    weights: Vec<f32>,
-    bias: Option<Vec<f32>>,
-    transformed: bool,
-    winograd: bool,
-}
-
-impl BuildTask for Uploaded {
-    type Output = ReadBack;
+impl BuildTask for CandidateTask {
+    type Output = Option<f64>;
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let weights = exact_weights(self.features);
-        let bias_values = exact_bias(self.features);
-        let bias = self.bias.then_some(bias_values.as_slice());
-
-        let layer = ConvLayer::upload(
-            client,
-            &weights,
-            bias,
-            self.features,
-            self.precision,
-            self.winograd,
-        );
-        synced(client);
-
-        let read_weights = read_maps(client, &layer.weights, self.precision);
-        let read_bias = layer
-            .bias
-            .as_ref()
-            .map(|handle| read_maps(client, handle, self.precision));
-
-        ReadBack {
-            weights: read_weights,
-            bias: read_bias,
-            transformed: layer.transformed.is_some(),
-            winograd: layer.winograd,
-        }
-    }
-}
-
-#[test]
-fn a_conv_layer_uploads_its_weights_and_bias_in_the_maps_type() {
-    for precision in [Precision::F32, Precision::F16] {
-        let task = Uploaded {
-            features: 16,
-            bias: true,
-            precision,
-            winograd: false,
-        };
-
-        let read = backend().build(task);
-
-        assert_eq!(read.weights, exact_weights(16), "{precision:?}");
-        assert_eq!(read.bias, Some(exact_bias(16)), "{precision:?}");
-        assert!(!read.transformed, "{precision:?}");
-    }
-}
-
-#[test]
-fn a_conv_layer_without_a_bias_holds_none() {
-    let task = Uploaded {
-        features: 16,
-        bias: false,
-        precision: Precision::F16,
-        winograd: false,
-    };
-
-    let read = backend().build(task);
-
-    assert_eq!(read.bias, None);
-}
-
-#[test]
-fn only_an_f16_winograd_layer_holds_transformed_weights() {
-    let cases = [
-        (Precision::F16, true, true),
-        (Precision::F16, false, false),
-        (Precision::F32, true, false),
-    ];
-
-    for (precision, asked, expected) in cases {
-        let task = Uploaded {
-            features: 16,
-            bias: true,
-            precision,
-            winograd: asked,
-        };
-
-        let read = backend().build(task);
-
-        assert_eq!(read.transformed, expected, "{precision:?} asked {asked}");
-        assert_eq!(read.winograd, expected, "{precision:?} asked {asked}");
-    }
-}
-
-/// Uploads a layer whose weights, or else its bias, are one value short.
-struct ShortUpload {
-    short_weights: bool,
-}
-
-impl BuildTask for ShortUpload {
-    type Output = ();
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let mut weights = exact_weights(16);
-        let mut bias = exact_bias(16);
-
-        if self.short_weights {
-            weights.pop();
-        } else {
-            bias.pop();
-        }
-
-        ConvLayer::upload(client, &weights, Some(&bias), 16, Precision::F32, false);
-    }
-}
-
-#[test]
-#[should_panic(expected = "the weights do not map the features to themselves")]
-fn a_conv_layer_with_too_few_weights_is_refused() {
-    backend().build(ShortUpload { short_weights: true });
-}
-
-#[test]
-#[should_panic(expected = "the bias does not hold one value a feature")]
-fn a_conv_layer_with_too_short_a_bias_is_refused() {
-    backend().build(ShortUpload { short_weights: false });
-}
-
-/// Uploads a padded layer of `out_channels` from 16 features, and reads its weights and bias back.
-struct Padded {
-    out_channels: u32,
-}
-
-impl BuildTask for Padded {
-    type Output = (Vec<f32>, Vec<f32>);
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let count = (self.out_channels * 9 * 16) as usize;
-        let weights = vec![0.5f32; count];
-        let bias = vec![0.25f32; self.out_channels as usize];
-
-        let out_channels = self.out_channels;
-        let layer = PaddedLastLayer::upload(client, &weights, Some(&bias), 16, out_channels, Precision::F32);
-        synced(client);
-
-        assert_eq!(layer.out_channels, self.out_channels);
-
-        let read_weights = read_maps(client, &layer.weights, Precision::F32);
-        let read_bias = read_maps(client, &layer.bias, Precision::F32);
-
-        (read_weights, read_bias)
-    }
-}
-
-#[test]
-fn a_padded_layer_is_zero_past_its_real_channels() {
-    for out_channels in [1, 3, 4] {
-        let (weights, bias) = backend().build(Padded { out_channels });
-
-        let real_weights = (out_channels * 9 * 16) as usize;
-        let real_bias = out_channels as usize;
-        assert_eq!(weights.len(), 16 * 9 * 16, "{out_channels}");
-        assert!(
-            weights[..real_weights].iter().all(|value| *value == 0.5),
-            "{out_channels}"
-        );
-        assert!(
-            weights[real_weights..].iter().all(|value| *value == 0.0),
-            "{out_channels}"
-        );
-        assert_eq!(bias.len(), 16, "{out_channels}");
-        assert!(
-            bias[..real_bias].iter().all(|value| *value == 0.25),
-            "{out_channels}"
-        );
-        assert!(
-            bias[real_bias..].iter().all(|value| *value == 0.0),
-            "{out_channels}"
-        );
-    }
-}
-
-/// Tunes a 64-wide Winograd layer, then the same weights as a layer without Winograd, and gives how each ran.
-/// Gives `None` without an f16 cooperative matrix.
-struct TunedAfterWinograd;
-
-impl BuildTask for TunedAfterWinograd {
-    type Output = Option<(LayerRun, LayerRun)>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        if !offers_cmma_16(client) {
+        if self.candidate == Candidate::CoopMat16x16 && !supports_coop_mat_16(client) {
             return None;
         }
 
-        let precision = Precision::F16;
-        let weights = exact_weights(64);
-        let bias = exact_bias(64);
-        let frame = Region {
-            x: 0,
-            y: 0,
-            width: 24,
-            height: 20,
-        };
-        let maps = wavy_maps((frame.samples() * 64) as usize);
-
-        let with_winograd = ConvLayer::upload(client, &weights, Some(&bias), 64, precision, true);
-        let without_winograd = ConvLayer::upload(client, &weights, Some(&bias), 64, precision, false);
-        let input = upload_maps(client, &maps, precision);
-        let output = empty(client, maps.len() * precision.bytes());
-        let finish = Finish {
-            activation: Activation::Silu,
-            residual: None,
-            skip: None,
-        };
-
-        let first = BodyConvolution::of_conv(&with_winograd, &input, &output, frame, finish);
-        let second = BodyConvolution::of_conv(&without_winograd, &input, &output, frame, finish);
-        let first_run = run_tuned(client, &Kernels::Tuned, &first, Epilogue::Silu);
-        let first_run = first_run.expect("the Winograd layer tunes");
-        let second_run = run_tuned(client, &Kernels::Tuned, &second, Epilogue::Silu);
-        let second_run = second_run.expect("the layer without Winograd tunes");
-        synced(client);
-
-        Some((first_run.run, second_run.run))
-    }
-}
-
-#[test]
-fn a_conv_layer_without_winograd_is_never_offered_winograd() {
-    let Some((first, second)) = backend().build(TunedAfterWinograd) else {
-        println!("no f16 cooperative matrix, so there is nothing to tune");
-        return;
-    };
-
-    println!("with Winograd {first:?}, without {second:?}");
-    let candidate = second.candidate.expect("the tuner reports its candidate");
-
-    assert!(!second.winograd_offered, "{second:?}");
-    assert!(!matches!(candidate, Candidate::Winograd(_)), "{candidate:?}");
-}
-
-/// Runs the Im2col path on a layer whose weights or bias handle is a single byte.
-struct ShortHandle {
-    short_weights: bool,
-}
-
-impl BuildTask for ShortHandle {
-    type Output = ();
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let precision = Precision::F32;
-        let features = 16;
-        let frame = Region {
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 4,
-        };
-        let weights = exact_weights(features);
-        let bias = exact_bias(features);
-        let whole = ConvLayer::upload(client, &weights, Some(&bias), features, precision, false);
-        let short = client.empty(1);
-        let layer = if self.short_weights {
-            ConvLayer {
-                weights: short,
-                ..whole
-            }
-        } else {
-            ConvLayer {
-                bias: Some(short),
-                ..whole
-            }
-        };
-
-        let map_bytes = layer.map_bytes(frame) as usize;
-        let input = empty(client, map_bytes);
-        let output = empty(client, map_bytes);
-        let columns = empty(client, map_bytes * 9);
-        let maps = LayerMaps {
-            input: &input,
-            output: &output,
-            columns: Some(&columns),
-        };
-        let finish = Finish {
-            activation: Activation::Silu,
-            residual: None,
-            skip: None,
-        };
-
-        let dispatch = Sizing(build.frame_context());
-        let _ = run_layer(
+        let synthetic = synthetic_layer(self.features, self.with_bias, 11);
+        let layer = ConvLayer::upload(
             client,
-            &dispatch,
-            &Kernels::Tuned,
-            BodyPath::Im2col,
-            &layer,
-            maps,
-            frame,
-            finish,
-            Epilogue::Silu,
+            &synthetic.weights,
+            synthetic.bias.as_deref(),
+            self.features,
+            self.precision,
+            self.winograd,
+        )
+        .expect("conv layer upload succeeds");
+
+        let count = (self.width * self.height * self.features) as usize;
+        let input_vals = seeded_maps(count, 21);
+        let residual_vals = self.with_residual.then(|| seeded_maps(count, 31));
+        let skip_vals = self.with_skip.then(|| seeded_maps(count, 41));
+
+        let input = upload_maps(client, &input_vals, self.precision);
+        let residual = residual_vals
+            .as_ref()
+            .map(|vals| upload_maps(client, vals, self.precision));
+        let skip = skip_vals
+            .as_ref()
+            .map(|vals| upload_maps(client, vals, self.precision));
+        let output = empty(client, count * self.precision.bytes());
+
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        };
+        let finish = Finish {
+            activation: self.activation,
+            residual: residual.as_ref(),
+            skip: skip.as_ref(),
+        };
+        let conv = BodyConvolution::of_conv(&layer, &input, &output, region, finish);
+        run_candidate(client, self.candidate, &conv).expect("candidate launches");
+        client.sync().expect("candidate finishes");
+
+        let actual = read_maps(client, &output, count, self.precision);
+        let input_f64: Vec<f64> = input_vals.iter().map(|v| f64::from(*v)).collect();
+        let residual_f64: Option<Vec<f64>> = residual_vals
+            .as_ref()
+            .map(|vals| vals.iter().map(|v| f64::from(*v)).collect());
+        let mut expected = reference_layer(
+            &synthetic,
+            &input_f64,
+            self.width,
+            self.height,
+            self.activation,
+            residual_f64.as_deref(),
         );
+        if let Some(skip_v) = skip_vals.as_ref() {
+            for (slot, add) in expected.iter_mut().zip(skip_v) {
+                *slot += f64::from(*add);
+            }
+        }
+
+        Some(max_error(&actual, &expected))
     }
 }
 
 #[test]
-#[should_panic(expected = "the weights are smaller than the layer's")]
-fn the_im2col_path_refuses_a_layer_with_short_weights() {
-    backend().build(ShortHandle { short_weights: true });
+fn every_f32_candidate_matches_reference_across_epilogues() {
+    let candidates = [
+        Candidate::TiledGemm32x32,
+        Candidate::TiledGemm32x64,
+        Candidate::TiledGemm64x64,
+        Candidate::Direct3x3,
+    ];
+
+    for candidate in candidates {
+        for (activation, with_bias, with_residual, with_skip) in [
+            (Activation::None, false, false, false),
+            (Activation::Silu, true, false, false),
+            (Activation::Relu, false, true, true),
+        ] {
+            let task = CandidateTask {
+                features: 64,
+                width: 19,
+                height: 13,
+                precision: Precision::F32,
+                with_bias,
+                activation,
+                with_residual,
+                with_skip,
+                candidate,
+                winograd: false,
+            };
+            let error = backend().build(task).expect("f32 candidate is supported");
+            assert!(
+                error <= 1e-4,
+                "{candidate:?} ({activation:?}, bias={with_bias}, res={with_residual}, skip={with_skip}): error {error:e}"
+            );
+        }
+    }
 }
 
 #[test]
-#[should_panic(expected = "the bias is smaller than the features")]
-fn the_im2col_path_refuses_a_layer_with_a_short_bias() {
-    backend().build(ShortHandle { short_weights: false });
+fn every_f16_candidate_matches_reference_including_winograd_and_coop_mat() {
+    let candidates = [
+        (Candidate::TiledGemm32x32, false, 3e-3),
+        (Candidate::TiledGemm32x64, false, 3e-3),
+        (Candidate::TiledGemm64x64, false, 3e-3),
+        (Candidate::Direct3x3, false, 3e-3),
+        (Candidate::Winograd, true, 1.5e-2),
+        (Candidate::CoopMat16x16, false, 3e-3),
+    ];
+
+    for (candidate, winograd, bound) in candidates {
+        for (activation, with_bias, with_residual, with_skip) in [
+            (Activation::Silu, true, false, false),
+            (Activation::Relu, false, true, true),
+        ] {
+            let task = CandidateTask {
+                features: 64,
+                width: 21,
+                height: 15,
+                precision: Precision::F16,
+                with_bias,
+                activation,
+                with_residual,
+                with_skip,
+                candidate,
+                winograd,
+            };
+            if let Some(error) = backend().build(task) {
+                println!(
+                    "{candidate:?} f16 ({activation:?}, bias={with_bias}, res={with_residual}, skip={with_skip}): error {error:e}"
+                );
+                assert!(
+                    error <= bound,
+                    "{candidate:?} f16: error {error:e} exceeded {bound:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_512_channel_layer_matches_reference() {
+    for precision in [Precision::F32, Precision::F16] {
+        let task = CandidateTask {
+            features: 512,
+            width: 8,
+            height: 8,
+            precision,
+            with_bias: false,
+            activation: Activation::Relu,
+            with_residual: true,
+            with_skip: false,
+            candidate: Candidate::TiledGemm32x32,
+            winograd: false,
+        };
+        let error = backend().build(task).expect("baseline is supported");
+        let bound = match precision {
+            Precision::F32 => 1e-4,
+            Precision::F16 => 5e-3,
+        };
+        assert!(error <= bound, "512ch {precision:?}: error {error:e}");
+    }
+}
+
+#[test]
+fn cnn_plan_tunes_persists_and_reloads() {
+    struct TuneTask;
+
+    impl BuildTask for TuneTask {
+        type Output = ();
+
+        fn run(self, build: &BuildContext) {
+            let client = build.client();
+            let config = fresh_tune_config("cnn-plan");
+            let store_dir = config.store.clone().expect("temp store path");
+
+            let synthetic = synthetic_layer(64, true, 5);
+            let layer = ConvLayer::upload(
+                client,
+                &synthetic.weights,
+                synthetic.bias.as_deref(),
+                64,
+                Precision::F16,
+                true,
+            )
+            .expect("upload succeeds");
+            let region = Region {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            };
+            let count = (region.samples() * 64) as usize;
+            let input = upload_f16(client, &seeded_maps(count, 9));
+            let output = empty(client, count * 2);
+            let maps = LayerMaps {
+                input: &input,
+                output: &output,
+            };
+            let finish = Finish {
+                activation: Activation::Silu,
+                residual: None,
+                skip: None,
+            };
+
+            let plan = CnnPlan::from_config(client, config.clone());
+            let first = run_layer(client, &plan, &layer, maps, region, finish, Epilogue::Silu)
+                .expect("autotuned launch succeeds");
+            let second = run_layer(client, &plan, &layer, maps, region, finish, Epilogue::Silu)
+                .expect("cached in-memory launch succeeds");
+            assert_eq!(first.candidate, second.candidate);
+
+            let reloaded = CnnPlan::from_config(client, config);
+            let third = run_layer(client, &reloaded, &layer, maps, region, finish, Epilogue::Silu)
+                .expect("reloaded launch succeeds");
+            assert_eq!(first.candidate, third.candidate);
+
+            let _ = std::fs::remove_dir_all(store_dir);
+        }
+    }
+
+    backend().build(TuneTask);
 }

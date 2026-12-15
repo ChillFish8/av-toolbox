@@ -1,9 +1,7 @@
 use half::f16;
 
-use super::R9700;
-use crate::artcnn::{Layer, Model, offered_candidates, transform_weights, winograd_allowed};
-use crate::cnn::kernels::winograd::{check_variant, transform_kernel};
-use crate::cnn::{Activation, Candidate, WinogradVariant, winograd_variants};
+use crate::artcnn::{Layer, Model, transform_weights, winograd_allowed};
+use crate::cnn::kernels::winograd::transform_kernel;
 
 /// A 3x3 kernel whose transform is exact in f16.
 const KERNEL: [[f64; 3]; 3] = [[0.25, -1.5, 2.0], [0.75, 3.0, -0.5], [-2.25, 1.25, 0.125]];
@@ -15,16 +13,6 @@ const TRANSFORMED: [[f64; 4]; 4] = [
     [-1.375, -0.84375, 0.78125, 1.3125],
     [-2.25, -0.4375, -1.6875, 0.125],
 ];
-
-fn variant_of(tile_rows: u32, tile_columns: u32, planes_n: u32) -> WinogradVariant {
-    WinogradVariant {
-        tile_rows,
-        tile_columns,
-        planes_m: 1,
-        planes_n,
-        plane_width: 64,
-    }
-}
 
 #[test]
 fn the_kernel_transform_is_g_g_g_transposed_before_rounding() {
@@ -84,7 +72,6 @@ fn the_transformed_weights_round_to_f16_once() {
 
     let transformed = transform_weights(&layer);
 
-    // The middle positions sum all nine taps at a quarter each, which f16 cannot hold exactly.
     let exact = 2.25 * tenth.to_f64();
     assert_eq!(transformed[5], f16::from_f64(exact));
     assert_ne!(f16::from_f64(exact).to_f64(), exact);
@@ -94,99 +81,5 @@ fn the_transformed_weights_round_to_f16_once() {
 fn winograd_is_allowed_for_r8f64_and_r16f96() {
     for model in [Model::R8F64, Model::R16F96] {
         assert!(winograd_allowed(model), "{model:?}");
-    }
-}
-
-fn holds_winograd(candidates: &[Candidate]) -> bool {
-    candidates
-        .iter()
-        .any(|candidate| matches!(candidate, Candidate::Winograd(_)))
-}
-
-#[test]
-fn a_network_of_no_allow_listed_model_is_offered_no_winograd_variant() {
-    let properties = R9700.properties();
-
-    for features in [64, 96] {
-        let candidates = offered_candidates(&properties, features, None);
-
-        assert!(!holds_winograd(&candidates), "{candidates:?}");
-    }
-}
-
-#[test]
-fn allow_listed_models_are_offered_winograd_before_the_fused_cubek_convolution() {
-    let properties = R9700.properties();
-
-    for model in [Model::R8F64, Model::R16F96] {
-        let candidates = offered_candidates(&properties, model.features(), Some(model));
-
-        assert!(holds_winograd(&candidates), "{model:?}: {candidates:?}");
-        assert_eq!(candidates.last(), Some(&Candidate::FusedCubek));
-    }
-}
-
-#[test]
-fn winograd_variants_offer_only_layouts_that_split_the_width() {
-    let properties = R9700.properties();
-
-    let at_64 = winograd_variants(&properties, 64);
-    let at_96 = winograd_variants(&properties, 96);
-
-    let four_planes = variant_of(1, 16, 4);
-    let six_planes = variant_of(1, 16, 6);
-    assert!(at_64.contains(&four_planes), "{at_64:?}");
-    assert!(!at_64.contains(&six_planes), "{at_64:?}");
-    assert!(at_96.contains(&six_planes), "{at_96:?}");
-    assert!(!at_96.contains(&four_planes), "{at_96:?}");
-}
-
-#[test]
-fn a_winograd_variant_beyond_the_devices_shared_memory_is_refused() {
-    let properties = R9700.properties();
-    let large_block = variant_of(8, 32, 6);
-
-    let shape = large_block.shape(96, Activation::Silu, false);
-    let bytes = shape.expect("the variant is valid").shared_bytes();
-    let refused = check_variant(&properties, &large_block, 96);
-
-    // 256 tiles of 104 halves, and six planes' scratch tiles for 16 groups of tiles each.
-    assert_eq!(bytes, 256 * 104 * 2 + 6 * 16 * 256 * 4);
-    assert_eq!(
-        refused,
-        Err(format!(
-            "{bytes} bytes of shared memory exceed the device's 65536"
-        ))
-    );
-}
-
-#[test]
-fn a_layout_stages_one_position_in_little_shared_memory() {
-    let variant = variant_of(1, 16, 4);
-
-    let shape = variant.shape(64, Activation::Silu, false);
-    let bytes = shape.expect("the variant is valid").shared_bytes();
-
-    // One position of 16 tiles of 72 halves, and four planes' scratch tiles.
-    assert_eq!(bytes, 16 * 72 * 2 + 4 * 256 * 4);
-}
-
-#[test]
-fn winograd_shapes_that_do_not_split_their_work_are_refused() {
-    let off_the_tile = variant_of(1, 8, 2);
-    let uneven_planes = variant_of(1, 16, 3);
-
-    let cases = [
-        (
-            off_the_tile,
-            "a block of 1 by 8 tiles is not a positive multiple of 16 tiles",
-        ),
-        (uneven_planes, "3 planes do not split the 4 channel tiles"),
-    ];
-
-    for (variant, message) in cases {
-        let shape = variant.shape(64, Activation::Silu, false);
-
-        assert_eq!(shape.err().as_deref(), Some(message), "{variant:?}");
     }
 }

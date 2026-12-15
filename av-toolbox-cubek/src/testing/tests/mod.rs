@@ -1,19 +1,9 @@
-// Slice 1A: core-ops
-
-mod matrix;
-
-// Slice 1E: deband + deblock
-
+mod based;
 mod h264;
+mod heatmap;
+mod matrix;
 mod pp7;
 mod qed;
-
-mod heatmap;
-
-// Wave 2: artcnn
-
-#[cfg(any())]
-mod based;
 
 use super::{reference_narrow, within_ulps};
 

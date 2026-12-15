@@ -13,59 +13,37 @@ pub(crate) mod shaders;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
-// Slice 1A: core-ops
-
-pub mod depth;
-pub mod histogram;
-pub mod matrix;
-pub mod padding;
-pub mod reduce;
-pub mod values;
-pub mod words;
-
-// Slice 1C: blur + neighbourhood
-
+pub mod aa;
+pub mod artcnn;
 pub mod bilateral;
 pub mod blur;
-pub mod neighbourhood;
-pub mod rgvs;
-
-// Slice 1E: deband + deblock
-
+pub mod cnn;
 pub mod deband;
 pub mod deblock;
-
-// Slice 1H: motion + degrain
-
 pub mod degrain;
-pub mod motion;
-
-pub mod resize;
-pub mod retinex;
-pub mod warp;
-
+pub mod dehalo;
+pub mod deinterlace;
+pub mod depth;
+pub mod dpir;
 pub mod edges;
 pub mod heatmap;
+pub mod histogram;
 pub mod hysteresis;
+pub mod ivtc;
 pub mod labels;
 pub mod lineart;
+pub mod matrix;
+pub mod motion;
+pub mod neighbourhood;
+pub mod padding;
+pub mod reduce;
+pub mod resize;
+pub mod retinex;
+pub mod rgvs;
 pub mod sobel;
-
-pub mod dehalo;
-
-pub mod deinterlace;
-pub mod ivtc;
-
-pub mod aa;
-
-// Wave 2: CNN networks
-
-#[cfg(any())]
-pub mod artcnn;
-#[cfg(any())]
-pub mod cnn;
-#[cfg(any())]
-pub mod dpir;
+pub mod values;
+pub mod warp;
+pub mod words;
 
 pub use self::border::{Edge, mirror, reflect};
 #[doc(hidden)]

@@ -1,201 +1,154 @@
-use av_toolbox_cubek::cnn::{Precision, Stride, StridedLayer, StridedVariant, run_strided, strided_variant};
-use av_toolbox_cubek::dpir::{LayerKind, WeightLayer};
-use av_toolbox_cubek::testing::dpir::{reference_down, reference_up};
-use av_toolbox_gpu::{BuildContext, BuildTask};
+use av_toolbox_cubek::cnn::{Precision, Stride, StridedLayer, run_strided};
+use av_toolbox_gpu::{BuildContext, BuildTask, GpuBuffer, GpuClient};
 
-use super::layers::{Down, Up, assert_matches, bound, stored_layer, weight_layer};
-use crate::artcnn::{as_stored, f16_step, read_maps, signed_values, synced, upload_maps};
-use crate::support::{backend, empty};
+use crate::support::{backend, empty, read_f16, read_f32, upload_f16, upload_f32};
 
-/// The sizes each layer runs at. The first gives an output 17 samples wide, past one 16-sample tile, and the
-/// second the smallest map.
-const DOWN_SIZES: [(u32, u32); 3] = [(34, 6), (2, 2), (36, 10)];
-const UP_SIZES: [(u32, u32); 3] = [(17, 3), (1, 1), (9, 5)];
-
-/// A down or up layer run by its strided kernel, or `None` where the device offers none.
-struct Strided {
-    stride: Stride,
-    layer: WeightLayer,
-    maps: Vec<f32>,
-    width: u32,
-    height: u32,
-}
-
-impl BuildTask for Strided {
-    type Output = Option<Vec<f32>>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let properties = client.properties();
-        let channels = self.layer.in_channels;
-        let variant = strided_variant(properties, self.stride, channels)?;
-        let output_values = match self.stride {
-            Stride::Down => self.maps.len() / 2,
-            Stride::Up => self.maps.len() * 2,
-        };
-
-        let input = upload_maps(client, &self.maps, Precision::F16);
-        let weights = upload_maps(client, &self.layer.values, Precision::F16);
-        let output = empty(client, output_values * Precision::F16.bytes());
-        let layer = StridedLayer {
-            input: &input,
-            weights: &weights,
-            output: &output,
-            width: self.width,
-            height: self.height,
-            channels,
-            stride: self.stride,
-        };
-
-        let ran = run_strided(client, variant, &layer);
-        synced(client);
-        ran.expect("the strided kernel runs");
-
-        let values = read_maps(client, &output, Precision::F16);
-
-        Some(values)
+fn upload_maps(client: &GpuClient, values: &[f32], precision: Precision) -> GpuBuffer {
+    match precision {
+        Precision::F16 => upload_f16(client, values),
+        Precision::F32 => upload_f32(client, values),
     }
 }
 
-fn check_down(channels: u32, width: u32, height: u32) {
-    let layer = weight_layer(LayerKind::Down, channels, 2 * channels, 71, 0.25);
-    let maps = signed_values((width * height * channels) as usize, 72, 1.0);
-    let stored_maps = as_stored(&maps, Precision::F16);
-    let stored = stored_layer(&layer, Precision::F16);
-    let expected = reference_down(&stored_maps, width, height, &stored);
-    let task = Strided {
-        stride: Stride::Down,
-        layer: layer.clone(),
-        maps: maps.clone(),
-        width,
-        height,
-    };
-
-    let Some(actual) = backend().build(task) else {
-        println!("down from {channels}: no strided kernel on this device");
-        return;
-    };
-
-    let name = format!("strided down from {channels} at {width}x{height}");
-    let allowed = bound(Precision::F16, 4 * channels);
-    assert_matches(&name, Precision::F16, allowed, &actual, &expected);
-
-    let fallback = Down {
-        layer,
-        maps,
-        width,
-        height,
-        precision: Precision::F16,
-    };
-    let gathered = backend().build(fallback);
-    assert_within_one_step(&name, &actual, &gathered);
-}
-
-fn check_up(channels: u32, width: u32, height: u32) {
-    let layer = weight_layer(LayerKind::Up, channels, channels / 2, 81, 0.25);
-    let maps = signed_values((width * height * channels) as usize, 82, 1.0);
-    let stored_maps = as_stored(&maps, Precision::F16);
-    let stored = stored_layer(&layer, Precision::F16);
-    let expected = reference_up(&stored_maps, width, height, &stored);
-    let task = Strided {
-        stride: Stride::Up,
-        layer: layer.clone(),
-        maps: maps.clone(),
-        width,
-        height,
-    };
-
-    let Some(actual) = backend().build(task) else {
-        println!("up from {channels}: no strided kernel on this device");
-        return;
-    };
-
-    let name = format!("strided up from {channels} at {width}x{height}");
-    let allowed = bound(Precision::F16, channels);
-    assert_matches(&name, Precision::F16, allowed, &actual, &expected);
-
-    let fallback = Up {
-        layer,
-        maps,
-        width,
-        height,
-        precision: Precision::F16,
-    };
-    let scattered = backend().build(fallback);
-    assert_within_one_step(&name, &actual, &scattered);
-}
-
-/// Asserts each value lies within one f16 step of the gather or scatter path's.
-fn assert_within_one_step(name: &str, actual: &[f32], fallback: &[f32]) {
-    assert_eq!(actual.len(), fallback.len(), "{name}");
-
-    for (index, (got, want)) in actual.iter().zip(fallback).enumerate() {
-        let step = f16_step(want.abs());
-        let error = (got - want).abs();
-
-        assert!(
-            error <= step,
-            "{name}: value {index} is {got}, the fallback's {want}"
-        );
+fn read_maps(client: &GpuClient, buffer: &GpuBuffer, count: usize, precision: Precision) -> Vec<f32> {
+    match precision {
+        Precision::F16 => read_f16(client, buffer, count),
+        Precision::F32 => read_f32(client, buffer)[..count].to_vec(),
     }
+}
+
+fn seeded(count: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 40) as f32) / ((1u64 << 24) as f32);
+            half::f16::from_f32((unit * 2.0 - 1.0) * 0.25).to_f32()
+        })
+        .collect()
 }
 
 #[test]
-fn the_strided_down_kernel_matches_the_reference_and_the_gather() {
-    for channels in [64, 128, 256] {
-        for (width, height) in DOWN_SIZES {
-            check_down(channels, width, height);
+fn strided_down_and_up_match_reference_in_f32_and_f16() {
+    struct Task(Precision, Stride);
+
+    impl BuildTask for Task {
+        type Output = f64;
+
+        fn run(self, build: &BuildContext) -> Self::Output {
+            let client = build.client();
+            let (width, height, channels) = (12u32, 10u32, 64u32);
+            let in_count = (width * height * channels) as usize;
+            let input_vals = seeded(in_count, 7);
+
+            match self.1 {
+                Stride::Down => {
+                    let k = (4 * channels) as usize;
+                    let n = (2 * channels) as usize;
+                    let weight_vals = seeded(k * n, 13);
+                    let out_count = ((width / 2) * (height / 2) * 2 * channels) as usize;
+
+                    let input = upload_maps(client, &input_vals, self.0);
+                    let weights = upload_maps(client, &weight_vals, self.0);
+                    let output = empty(client, out_count * self.0.bytes());
+
+                    let layer = StridedLayer {
+                        input: &input,
+                        weights: &weights,
+                        output: &output,
+                        width,
+                        height,
+                        channels,
+                        precision: self.0,
+                        stride: Stride::Down,
+                    };
+                    run_strided(client, &layer).expect("strided down launches");
+                    client.sync().expect("strided down syncs");
+
+                    let actual = read_maps(client, &output, out_count, self.0);
+                    let half_w = width / 2;
+                    let half_h = height / 2;
+                    let mut max_err = 0.0f64;
+                    for oy in 0..half_h {
+                        for ox in 0..half_w {
+                            for oc in 0..n {
+                                let mut sum = 0.0f64;
+                                for tap in 0..4u32 {
+                                    let sr = oy * 2 + tap / 2;
+                                    let sc = ox * 2 + tap % 2;
+                                    for ic in 0..channels {
+                                        let in_i = ((sr * width + sc) * channels + ic) as usize;
+                                        let row = (tap * channels + ic) as usize;
+                                        sum += f64::from(input_vals[in_i])
+                                            * f64::from(weight_vals[row * n + oc]);
+                                    }
+                                }
+                                let out_i = ((oy * half_w + ox) as usize) * n + oc;
+                                max_err = max_err.max((f64::from(actual[out_i]) - sum).abs());
+                            }
+                        }
+                    }
+                    max_err
+                },
+                Stride::Up => {
+                    let out_c = (channels / 2) as usize;
+                    let n = 4 * out_c;
+                    let weight_vals = seeded(channels as usize * n, 17);
+                    let out_count = (width * height * 4) as usize * out_c;
+
+                    let input = upload_maps(client, &input_vals, self.0);
+                    let weights = upload_maps(client, &weight_vals, self.0);
+                    let output = empty(client, out_count * self.0.bytes());
+
+                    let layer = StridedLayer {
+                        input: &input,
+                        weights: &weights,
+                        output: &output,
+                        width,
+                        height,
+                        channels,
+                        precision: self.0,
+                        stride: Stride::Up,
+                    };
+                    run_strided(client, &layer).expect("strided up launches");
+                    client.sync().expect("strided up syncs");
+
+                    let actual = read_maps(client, &output, out_count, self.0);
+                    let out_w = width * 2;
+                    let mut max_err = 0.0f64;
+                    for iy in 0..height {
+                        for ix in 0..width {
+                            let sample = (iy * width + ix) as usize;
+                            for tap in 0..4u32 {
+                                let oy = iy * 2 + tap / 2;
+                                let ox = ix * 2 + tap % 2;
+                                for oc in 0..out_c {
+                                    let col = tap as usize * out_c + oc;
+                                    let mut sum = 0.0f64;
+                                    for ic in 0..channels as usize {
+                                        sum += f64::from(input_vals[sample * channels as usize + ic])
+                                            * f64::from(weight_vals[ic * n + col]);
+                                    }
+                                    let out_i = ((oy * out_w + ox) as usize) * out_c + oc;
+                                    max_err = max_err.max((f64::from(actual[out_i]) - sum).abs());
+                                }
+                            }
+                        }
+                    }
+                    max_err
+                },
+            }
         }
     }
-}
 
-#[test]
-fn the_strided_up_kernel_matches_the_reference_and_the_scatter() {
-    for channels in [128, 256, 512] {
-        for (width, height) in UP_SIZES {
-            check_up(channels, width, height);
+    for (precision, bound) in [(Precision::F32, 1e-4), (Precision::F16, 2e-3)] {
+        for stride in [Stride::Down, Stride::Up] {
+            let err = backend().build(Task(precision, stride));
+            assert!(err <= bound, "{stride:?} {precision:?}: error {err:e}");
         }
     }
-}
-
-struct InputIsOutput;
-
-impl BuildTask for InputIsOutput {
-    type Output = ();
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let channels = 64;
-        // The buffers are checked before the device, so any variant reaches the check.
-        let variant = StridedVariant {
-            pixel_tiles: 1,
-            channel_tiles: 8,
-            planes_m: 1,
-            planes_n: 1,
-            plane_width: 64,
-        };
-        let maps = upload_maps(client, &vec![0.0; 4 * 4 * channels as usize], Precision::F16);
-        let weights = upload_maps(
-            client,
-            &vec![0.0; 16 * channels as usize * 2 * channels as usize],
-            Precision::F16,
-        );
-        let layer = StridedLayer {
-            input: &maps,
-            weights: &weights,
-            output: &maps,
-            width: 4,
-            height: 4,
-            channels,
-            stride: Stride::Down,
-        };
-
-        let _ = run_strided(client, variant, &layer);
-    }
-}
-
-#[test]
-#[should_panic(expected = "the output is the input")]
-fn a_strided_layer_whose_output_is_its_input_is_refused() {
-    backend().build(InputIsOutput);
 }

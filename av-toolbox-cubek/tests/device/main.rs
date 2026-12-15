@@ -2,59 +2,37 @@
 
 mod support;
 
-// Slice 1A: core-ops
-
-mod depth;
-mod histogram;
-mod matrix;
-mod padding;
-mod reduce;
-mod values;
-mod words;
-
-// Slice 1C: blur + neighbourhood
-
+mod aa;
+mod artcnn;
 mod bilateral;
 mod blur;
-mod neighbourhood;
-mod rgvs;
-
-// Slice 1E: deband + deblock
-
+mod cnn;
 mod deband;
 mod deblock;
-
-// Slice 1H: motion + degrain
-
 mod degrain;
-mod motion;
-
-mod resize;
-mod retinex;
-mod warp;
-
+mod dehalo;
+mod deinterlace;
+mod depth;
+mod dpir;
 mod edges;
 mod heatmap;
+mod histogram;
 mod hysteresis;
+mod ivtc;
 mod labels;
 mod lineart;
+mod matrix;
+mod motion;
+mod neighbourhood;
+mod padding;
+mod reduce;
+mod resize;
+mod retinex;
+mod rgvs;
 mod sobel;
-
-mod dehalo;
-
-mod deinterlace;
-mod ivtc;
-
-mod aa;
-
-// Wave 2: CNN networks
-
-#[cfg(any())]
-mod artcnn;
-#[cfg(any())]
-mod cnn;
-#[cfg(any())]
-mod dpir;
+mod values;
+mod warp;
+mod words;
 
 #[test]
 fn scaffold_device_buffers_round_trip_and_align_to_words() {

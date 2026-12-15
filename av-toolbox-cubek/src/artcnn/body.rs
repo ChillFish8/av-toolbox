@@ -1,28 +1,23 @@
-use cubecl::ir::DeviceProperties;
+use av_toolbox_gpu::GpuBuffer;
 #[cfg(any(test, feature = "test-support"))]
-use cubecl::prelude::Client;
-use cubecl::server::Handle;
+use av_toolbox_gpu::GpuClient;
 #[cfg(test)]
 use half::f16;
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::Dispatch;
 #[cfg(test)]
 use crate::artcnn::Layer;
-use crate::artcnn::{Model, Network, winograd_allowed};
-use crate::cnn::{self, Activation, BodyConvolution, Candidate, Epilogue, Finish, Region};
+use crate::artcnn::Network;
 #[cfg(any(test, feature = "test-support"))]
-use crate::cnn::{BodyPath, CnnError, LayerRun};
+use crate::cnn::CnnError;
+use crate::cnn::{self, Activation, BodyConvolution, Epilogue, Finish, Region};
 
 impl<'a> BodyConvolution<'a> {
     /// Body layer `layer` of `network` over the maps of `region`, applying `finish`.
-    ///
-    /// Panics if the network's maps are not f16 or the layer does not map the features to themselves.
     pub fn of_layer(
         network: &'a Network,
         layer: usize,
-        input: &'a Handle,
-        output: &'a Handle,
+        input: &'a GpuBuffer,
+        output: &'a GpuBuffer,
         region: Region,
         finish: Finish<'a>,
     ) -> Self {
@@ -49,19 +44,6 @@ impl Epilogue {
     }
 }
 
-/// The candidates a device with `properties` offers `model` for maps of `features` channels: the direct
-/// variants first, then the Winograd variants for an allow-listed model, and the fused cubek convolution
-/// last.
-pub fn offered_candidates(
-    properties: &DeviceProperties,
-    features: u32,
-    model: Option<Model>,
-) -> Vec<Candidate> {
-    let winograd = model.is_some_and(winograd_allowed);
-
-    cnn::offered_candidates(properties, features, winograd)
-}
-
 /// The transformed weights of `layer`, by position, output channel and input channel, each computed in f64
 /// and rounded to f16 once.
 #[cfg(test)]
@@ -73,110 +55,17 @@ pub(crate) fn transform_weights(layer: &Layer) -> Vec<f16> {
 
 /// Adds body layer `layer`'s bias to the NHWC maps in `values`, then applies `activation`, then adds
 /// `residual` if given.
-///
-/// The maps hold `samples` samples of the network's features, and are updated in place. The layer must map
-/// the features to themselves.
 #[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
 pub fn epilogue(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
-    values: &Handle,
+    values: &GpuBuffer,
     layer: usize,
     samples: u32,
     activation: Activation,
-    residual: Option<&Handle>,
-) {
+    residual: Option<&GpuBuffer>,
+) -> Result<(), CnnError> {
     let conv = network.body_layer(layer);
 
-    cnn::epilogue(client, dispatch, conv, values, samples, activation, residual);
-}
-
-/// Convolves the NHWC maps of `region` in `input` with body layer `layer`'s `F -> F` weights and bias on
-/// cooperative-matrix tiles, into `output`. Gives whether the forced blueprint ran.
-///
-/// With `allow_forced` the convolution picks its blueprint as a forward pass does, and otherwise it keeps
-/// the inferred blueprint.
-#[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
-pub fn convolve_with_blueprint(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    network: &Network,
-    layer: usize,
-    input: &Handle,
-    output: &Handle,
-    region: Region,
-    allow_forced: bool,
-) -> Result<bool, CnnError> {
-    let conv = network.body_layer(layer);
-
-    cnn::convolve_with_blueprint(client, dispatch, conv, input, output, region, allow_forced)
-}
-
-/// Convolves the NHWC maps of `region` in `input` with body layer `layer`'s `F -> F` weights on
-/// cooperative-matrix tiles, into `output` without the bias. Gives whether the forced blueprint ran.
-#[cfg(any(test, feature = "test-support"))]
-pub fn convolve_without_bias(
-    client: &Client,
-    network: &Network,
-    layer: usize,
-    input: &Handle,
-    output: &Handle,
-    region: Region,
-) -> Result<bool, CnnError> {
-    let conv = network.body_layer(layer);
-
-    cnn::convolve_without_bias(client, conv, input, output, region)
-}
-
-/// Runs body layer `layer` on `path` as a forward pass does, keeping the inferred blueprint unless
-/// `allow_forced` is set.
-#[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the layer"
-)]
-pub fn body_layer_with_blueprint(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    network: &Network,
-    path: BodyPath,
-    layer: usize,
-    input: &Handle,
-    output: &Handle,
-    region: Region,
-    finish: Finish<'_>,
-    allow_forced: bool,
-) -> Result<LayerRun, CnnError> {
-    let conv = network.body_layer(layer);
-
-    cnn::body_layer_with_blueprint(
-        client,
-        dispatch,
-        conv,
-        path,
-        input,
-        output,
-        region,
-        finish,
-        allow_forced,
-    )
-}
-
-/// Whether a body convolution of `region` on the network's maps takes the forced blueprint on the client's
-/// device.
-#[cfg(any(test, feature = "test-support"))]
-pub fn takes_forced_blueprint(client: &Client, network: &Network, region: Region) -> bool {
-    let features = network.features();
-    let precision = network.precision();
-
-    cnn::takes_forced_blueprint(client, features, precision, region)
+    cnn::epilogue(client, conv, values, samples, activation, residual)
 }

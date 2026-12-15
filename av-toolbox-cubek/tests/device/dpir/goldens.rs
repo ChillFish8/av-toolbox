@@ -1,20 +1,18 @@
-use av_toolbox_cubek::cnn::{BodyPath, Precision};
+use av_toolbox_cubek::cnn::Precision;
 use av_toolbox_cubek::dpir::{PACK, Variant, Weights};
 use av_toolbox_cubek::testing::dpir::{GOLDEN_RUNS, GoldenRun, planes_of};
 use av_toolbox_models::Store;
 
-use super::network::{body_path, widened};
+use super::network::widened;
 use super::tiling::{Deblocked, largest_plane_error};
 use crate::support::backend;
 
-/// The largest absolute error allowed against ONNX Runtime in f32, rounded up from the 1.43e-6 measured.
+/// The largest absolute error allowed against ONNX Runtime in f32.
 const F32_BOUND: f64 = 1e-5;
 
-/// The largest absolute error allowed against ONNX Runtime in f16, rounded up from twice the 6.64e-4 measured
-/// on Im2col. The convolution path measured 4.47e-4.
+/// The largest absolute error allowed against ONNX Runtime in f16.
 const F16_BOUND: f64 = 2e-3;
 
-/// The installed weights of both variants, or `None` with the reason printed when either is not installed.
 fn installed() -> Option<(Weights, Weights)> {
     let gray = installed_variant(Variant::Gray)?;
     let colour = installed_variant(Variant::Colour)?;
@@ -41,8 +39,7 @@ fn installed_variant(variant: Variant) -> Option<Weights> {
     Some(parsed.expect("the installed weights parse"))
 }
 
-/// Runs one golden in `precision` on `path`, giving its largest absolute error against ONNX Runtime.
-fn golden_error(run: &GoldenRun, weights: &Weights, path: BodyPath, precision: Precision) -> f64 {
+fn golden_error(run: &GoldenRun, weights: &Weights, precision: Precision) -> f64 {
     let channels = run.variant.image_channels() as usize;
     let planes = planes_of(run.input, run.width, run.height, channels);
     let expected_planes = planes_of(run.expected, run.width, run.height, channels);
@@ -56,7 +53,6 @@ fn golden_error(run: &GoldenRun, weights: &Weights, path: BodyPath, precision: P
         output_width: run.width,
         strength: run.strength,
         peak: 1.0,
-        path,
         precision,
         tile: None,
     };
@@ -65,8 +61,7 @@ fn golden_error(run: &GoldenRun, weights: &Weights, path: BodyPath, precision: P
     largest_plane_error(&actual, &expected)
 }
 
-/// Checks every golden in `precision` on `path` within `allowed`, printing each run's error.
-fn check_goldens(path: BodyPath, precision: Precision, allowed: f64) {
+fn check_goldens(precision: Precision, allowed: f64) {
     let Some((gray, colour)) = installed() else {
         return;
     };
@@ -78,35 +73,24 @@ fn check_goldens(path: BodyPath, precision: Precision, allowed: f64) {
             Variant::Colour => &colour,
         };
 
-        let error = golden_error(run, weights, path, precision);
-        println!("{} {path:?} {precision:?}: largest error {error:e}", run.name);
+        let error = golden_error(run, weights, precision);
+        println!("{} {precision:?}: largest error {error:e}", run.name);
         largest = largest.max(error);
     }
 
-    println!("every golden {path:?} {precision:?}: largest error {largest:e}, bound {allowed:e}");
+    println!("every golden {precision:?}: largest error {largest:e}, bound {allowed:e}");
     assert!(
         largest <= allowed,
-        "{path:?} {precision:?}: error {largest:e} passes {allowed:e}"
+        "{precision:?}: error {largest:e} passes {allowed:e}"
     );
 }
 
 #[test]
 fn every_golden_matches_in_f32() {
-    let precision = Precision::F32;
-    let path = body_path(precision);
-
-    check_goldens(path, precision, F32_BOUND);
+    check_goldens(Precision::F32, F32_BOUND);
 }
 
 #[test]
 fn every_golden_matches_in_f16() {
-    let precision = Precision::F16;
-    let path = body_path(precision);
-
-    check_goldens(path, precision, F16_BOUND);
-}
-
-#[test]
-fn every_golden_matches_on_im2col_in_f16() {
-    check_goldens(BodyPath::Im2col, Precision::F16, F16_BOUND);
+    check_goldens(Precision::F16, F16_BOUND);
 }

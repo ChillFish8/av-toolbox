@@ -1,10 +1,8 @@
-use cubecl::server::ServerError;
-use cubecl_environment::backtrace::BackTrace;
+use av_toolbox_gpu::GpuError;
 use half::f16;
 
 use super::tiling::haloed_scratch;
 use crate::artcnn::{
-    BodyPath,
     CnnError,
     Layer,
     Model,
@@ -377,86 +375,52 @@ fn a_plane_smaller_than_a_tile_is_one_tile_with_no_halo() {
 
 #[test]
 fn the_tile_side_fits_the_budget() {
-    // R8F64 at f16 on the convolution path holds 4 maps of 64 f16 values per sample, 512 bytes.
+    // R8F64 at f16 holds 4 maps of 64 f16 values per sample, 512 bytes.
     // sqrt(2^30 / 512) = 1448 samples a side haloed, so the centre is 1448 - 2 * 27 = 1394.
-    let convolution = tile_side(
-        64,
-        27,
-        Precision::F16,
-        BodyPath::Convolution,
-        TILE_BUDGET,
-        usize::MAX,
-    );
+    let f16_side = tile_side(64, 27, Precision::F16, TILE_BUDGET, usize::MAX);
+    // At f32, 4 maps of 64 f32 values are 1024 bytes a sample -> sqrt(2^30 / 1024) = 1024 -> 1024 - 54 = 970.
+    let f32_side = tile_side(64, 27, Precision::F32, TILE_BUDGET, usize::MAX);
 
-    // At f32 on the im2col path, a sample holds 4 * 64 * 4 + 9 * 64 * 4 = 3328 bytes.
-    // sqrt(2^30 / 3328) = 568, so the centre is 568 - 54 = 514.
-    let columns = tile_side(64, 27, Precision::F32, BodyPath::Im2col, TILE_BUDGET, usize::MAX);
-
-    assert_eq!(convolution, 1394);
-    assert_eq!(columns, 514);
+    assert_eq!(f16_side, 1394);
+    assert_eq!(f32_side, 970);
 }
 
 #[test]
 fn a_tiny_budget_still_gives_a_tile() {
-    let side = tile_side(96, 51, Precision::F32, BodyPath::Im2col, 1024, usize::MAX);
+    let side = tile_side(96, 51, Precision::F32, 1024, usize::MAX);
 
     assert_eq!(side, 1);
 }
 
 #[test]
-fn a_small_allocation_limit_shrinks_the_tile() {
-    // At f32 on the im2col path, the columns are the largest buffer, 9 * 64 * 4 = 2304 bytes a sample.
-    // 2^28 / 2304 = 116508 samples, and sqrt(116508) = 341 a side haloed, so the centre is 341 - 54 = 287.
-    let side = tile_side(64, 27, Precision::F32, BodyPath::Im2col, TILE_BUDGET, 1 << 28);
-
-    assert_eq!(side, 287);
-}
-
-#[test]
-fn a_large_allocation_limit_leaves_the_tile_to_the_budget() {
-    // 2^30 / 2304 = 466033 samples, and sqrt(466033) = 682 a side haloed, more than the budget's 568.
-    let side = tile_side(64, 27, Precision::F32, BodyPath::Im2col, TILE_BUDGET, 1 << 30);
-
-    assert_eq!(side, 514);
-}
-
-#[test]
-fn the_allocation_limit_bounds_one_map_on_the_convolution_path() {
-    // At f16 on the convolution path, the largest buffer is one map, 64 * 2 = 128 bytes a sample.
+fn the_allocation_limit_bounds_one_map() {
+    // At f16, the largest buffer is one map, 64 * 2 = 128 bytes a sample.
     // 2^20 / 128 = 8192 samples, and sqrt(8192) = 90 a side haloed, so the centre is 90 - 54 = 36.
-    let side = tile_side(
-        64,
-        27,
-        Precision::F16,
-        BodyPath::Convolution,
-        TILE_BUDGET,
-        1 << 20,
-    );
+    let side = tile_side(64, 27, Precision::F16, TILE_BUDGET, 1 << 20);
 
     assert_eq!(side, 36);
 }
 
 #[test]
 fn a_frame_smaller_than_a_tile_needs_only_its_own_scratch() {
-    let sizes = haloed_scratch(64, 27, Precision::F32, BodyPath::Im2col, 514, 100, 40);
+    let sizes = haloed_scratch(64, 27, Precision::F32, 514, 100, 40);
 
-    // A 100x40 frame of 64 f32 maps is 100 * 40 * 64 * 4 = 1,024,000 bytes, and the columns nine times that.
+    // A 100x40 frame of 64 f32 maps is 100 * 40 * 64 * 4 = 1,024,000 bytes.
     assert_eq!(sizes.map_bytes, 1_024_000);
-    assert_eq!(sizes.column_bytes, 9_216_000);
+    assert_eq!(sizes.conv0_bytes, 1_024_000);
 }
 
 #[test]
 fn a_frame_larger_than_a_tile_needs_the_haloed_tile() {
-    let sizes = haloed_scratch(64, 27, Precision::F16, BodyPath::Convolution, 10, 200, 150);
+    let sizes = haloed_scratch(64, 27, Precision::F16, 10, 200, 150);
 
     // A tile of 10 with a halo of 27 is 64 a side, so 64 * 64 * 64 * 2 = 524,288 bytes a map.
     assert_eq!(sizes.map_bytes, 524_288);
-    assert_eq!(sizes.column_bytes, 0);
 }
 
 #[test]
 fn a_frame_clips_only_the_side_it_is_short_on() {
-    let sizes = haloed_scratch(8, 3, Precision::F32, BodyPath::Convolution, 10, 12, 100);
+    let sizes = haloed_scratch(8, 3, Precision::F32, 10, 12, 100);
 
     // The haloed tile is 16 a side, clipped to the 12 wide frame, so 12 * 16 * 8 * 4 = 6,144 bytes.
     assert_eq!(sizes.map_bytes, 6_144);
@@ -464,7 +428,7 @@ fn a_frame_clips_only_the_side_it_is_short_on() {
 
 #[test]
 fn a_narrow_network_widens_conv0_to_the_padded_last_layer() {
-    let sizes = haloed_scratch(8, 3, Precision::F16, BodyPath::Convolution, 10, 12, 100);
+    let sizes = haloed_scratch(8, 3, Precision::F16, 10, 12, 100);
 
     // The 12x16 region of 8 f16 features is 16 bytes a sample, so 12 * 16 * 16 = 3,072 bytes a map. The
     // padded last layer writes 64 bytes a sample into conv0, so 12 * 16 * 64 = 12,288 bytes.
@@ -473,15 +437,8 @@ fn a_narrow_network_widens_conv0_to_the_padded_last_layer() {
 }
 
 #[test]
-fn conv0_is_one_map_on_the_im2col_path() {
-    let sizes = haloed_scratch(8, 3, Precision::F16, BodyPath::Im2col, 10, 12, 100);
-
-    assert_eq!(sizes.conv0_bytes, sizes.map_bytes);
-}
-
-#[test]
 fn a_network_32_wide_needs_no_wider_conv0() {
-    let sizes = haloed_scratch(32, 3, Precision::F16, BodyPath::Convolution, 10, 12, 100);
+    let sizes = haloed_scratch(32, 3, Precision::F16, 10, 12, 100);
 
     // 32 f16 features are already the padded last layer's 64 bytes a sample.
     assert_eq!(sizes.conv0_bytes, sizes.map_bytes);
@@ -489,9 +446,9 @@ fn a_network_32_wide_needs_no_wider_conv0() {
 
 #[test]
 fn the_tile_side_counts_the_widened_conv0() {
-    // 8 f16 features on the convolution path hold three maps of 16 bytes and a conv0 of 64, so 112 bytes a
-    // sample. 2^20 / 112 = 9362 samples, and sqrt(9362) = 96 a side haloed, so the centre is 96 - 2 * 3 = 90.
-    let side = tile_side(8, 3, Precision::F16, BodyPath::Convolution, 1 << 20, usize::MAX);
+    // 8 f16 features hold three maps of 16 bytes and a conv0 of 64, so 112 bytes a sample.
+    // 2^20 / 112 = 9362 samples, and sqrt(9362) = 96 a side haloed, so the centre is 96 - 2 * 3 = 90.
+    let side = tile_side(8, 3, Precision::F16, 1 << 20, usize::MAX);
 
     assert_eq!(side, 90);
 }
@@ -500,33 +457,15 @@ fn the_tile_side_counts_the_widened_conv0() {
 fn the_allocation_limit_bounds_the_widened_conv0() {
     // conv0's 64 bytes a sample is the largest buffer. 2^16 / 64 = 1024 samples, and sqrt(1024) = 32 a side
     // haloed, so the centre is 32 - 2 * 3 = 26.
-    let side = tile_side(8, 3, Precision::F16, BodyPath::Convolution, TILE_BUDGET, 1 << 16);
+    let side = tile_side(8, 3, Precision::F16, TILE_BUDGET, 1 << 16);
 
     assert_eq!(side, 26);
 }
 
 #[test]
 fn an_f16_frame_of_1920x1092_runs_whole_and_one_row_more_does_not() {
-    // 4 maps of 64 f16 values are 512 bytes a sample, so the 1 GiB budget holds 2,097,152 samples.
-    // 1920x1092 is 2,096,640 samples and 1920x1093 is 2,098,560.
-    let fits = fits_whole(
-        64,
-        Precision::F16,
-        BodyPath::Convolution,
-        1920,
-        1092,
-        TILE_BUDGET,
-        usize::MAX,
-    );
-    let taller = fits_whole(
-        64,
-        Precision::F16,
-        BodyPath::Convolution,
-        1920,
-        1093,
-        TILE_BUDGET,
-        usize::MAX,
-    );
+    let fits = fits_whole(64, Precision::F16, 1920, 1092, TILE_BUDGET, usize::MAX);
+    let taller = fits_whole(64, Precision::F16, 1920, 1093, TILE_BUDGET, usize::MAX);
 
     assert!(fits);
     assert!(!taller);
@@ -534,59 +473,16 @@ fn an_f16_frame_of_1920x1092_runs_whole_and_one_row_more_does_not() {
 
 #[test]
 fn a_frame_using_exactly_the_budget_runs_whole() {
-    // 2048x1024 is 2,097,152 samples of 512 bytes, exactly 1 GiB.
-    let fits = fits_whole(
-        64,
-        Precision::F16,
-        BodyPath::Convolution,
-        2048,
-        1024,
-        TILE_BUDGET,
-        usize::MAX,
-    );
+    let fits = fits_whole(64, Precision::F16, 2048, 1024, TILE_BUDGET, usize::MAX);
 
     assert!(fits);
 }
 
 #[test]
-fn an_f32_1080p_frame_never_runs_whole_on_the_im2col_path() {
-    // 3328 bytes a sample over 1920x1080 samples is 6.9 GB.
-    let fits = fits_whole(
-        64,
-        Precision::F32,
-        BodyPath::Im2col,
-        1920,
-        1080,
-        TILE_BUDGET,
-        usize::MAX,
-    );
-
-    assert!(!fits);
-}
-
-#[test]
 fn the_largest_buffer_must_fit_the_allocation_limit_to_run_whole() {
-    // At f16 on the convolution path, conv0 is the largest buffer, 128 bytes a sample, so a 1920x1080
-    // frame needs 1920 * 1080 * 128 = 265,420,800 bytes in one buffer.
     let limit = 265_420_800;
-    let fits = fits_whole(
-        64,
-        Precision::F16,
-        BodyPath::Convolution,
-        1920,
-        1080,
-        TILE_BUDGET,
-        limit,
-    );
-    let short = fits_whole(
-        64,
-        Precision::F16,
-        BodyPath::Convolution,
-        1920,
-        1080,
-        TILE_BUDGET,
-        limit - 1,
-    );
+    let fits = fits_whole(64, Precision::F16, 1920, 1080, TILE_BUDGET, limit);
+    let short = fits_whole(64, Precision::F16, 1920, 1080, TILE_BUDGET, limit - 1);
 
     assert!(fits);
     assert!(!short);
@@ -594,11 +490,9 @@ fn the_largest_buffer_must_fit_the_allocation_limit_to_run_whole() {
 
 #[test]
 fn running_whole_counts_the_widened_conv0() {
-    // 8 f16 features on the convolution path hold three maps of 16 bytes and a conv0 of 64, so a 10x10
-    // frame needs 100 * 112 = 11,200 bytes, and conv0 alone 100 * 64 = 6,400.
-    let fits = fits_whole(8, Precision::F16, BodyPath::Convolution, 10, 10, 11_200, 6_400);
-    let over_budget = fits_whole(8, Precision::F16, BodyPath::Convolution, 10, 10, 11_199, 6_400);
-    let over_allocation = fits_whole(8, Precision::F16, BodyPath::Convolution, 10, 10, 11_200, 6_399);
+    let fits = fits_whole(8, Precision::F16, 10, 10, 11_200, 6_400);
+    let over_budget = fits_whole(8, Precision::F16, 10, 10, 11_199, 6_400);
+    let over_allocation = fits_whole(8, Precision::F16, 10, 10, 11_200, 6_399);
 
     assert!(fits);
     assert!(!over_budget);
@@ -607,15 +501,7 @@ fn running_whole_counts_the_widened_conv0() {
 
 #[test]
 fn a_frame_whose_bytes_overflow_does_not_run_whole() {
-    let fits = fits_whole(
-        64,
-        Precision::F16,
-        BodyPath::Convolution,
-        u32::MAX,
-        u32::MAX,
-        usize::MAX,
-        usize::MAX,
-    );
+    let fits = fits_whole(64, Precision::F16, u32::MAX, u32::MAX, usize::MAX, usize::MAX);
 
     assert!(!fits);
 }
@@ -628,11 +514,7 @@ fn tiles_refuse_a_tile_of_zero() {
 
 #[test]
 fn a_device_failure_becomes_a_device_error() {
-    let failure = ServerError::Generic {
-        reason: "lost".to_string(),
-        backtrace: BackTrace::capture(),
-    };
-
+    let failure = GpuError::Backend("lost".to_string());
     let error = CnnError::from(failure);
 
     assert!(matches!(error, CnnError::Device(_)), "{error}");

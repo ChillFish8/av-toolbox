@@ -1,69 +1,43 @@
-mod hysteresis;
-#[cfg(test)]
-mod tests;
-
-// Slice 1A: core-ops
-
-mod depth;
-mod matrix;
-mod padding;
-
-// Slice 1C: blur + neighbourhood
-
-mod bilateral;
-mod neighbourhood;
-mod rgvs;
-
-// Slice 1E: deband + deblock
-
-mod deband;
-mod h264;
-mod pp7;
-mod qed;
-
-// Slice 1H: motion + degrain
-
-mod degrain;
-mod motion;
-mod normalise;
-mod qtgmc_fixtures;
-
-mod resize;
-mod retinex;
-mod warp;
-
-mod edges;
-mod heatmap;
-mod labels;
-mod lineart;
-
-mod dehalo;
-mod dering;
-
-mod bwdif;
-mod ivtc;
-mod qtgmc;
-
+mod artcnn;
 mod based;
+mod bilateral;
+mod bwdif;
+mod cnn;
+mod deband;
+mod degrain;
+mod dehalo;
+mod depth;
+mod dering;
+pub mod dpir;
+mod edges;
 mod eedi2;
 mod eedi3;
+mod h264;
+mod heatmap;
+mod hysteresis;
+mod ivtc;
+mod labels;
+mod lineart;
+mod matrix;
+mod motion;
+mod neighbourhood;
+mod normalise;
+mod padding;
+mod pp7;
+mod qed;
+mod qtgmc;
+mod qtgmc_fixtures;
+mod resize;
+mod retinex;
+mod rgvs;
 mod sangnom;
-
-// Wave 2: CNN networks
-
-#[cfg(any())]
-mod artcnn;
-#[cfg(any())]
-mod cnn;
-#[cfg(any())]
-pub mod dpir;
-#[cfg(any())]
+#[cfg(test)]
+mod tests;
 mod tuning;
+mod warp;
 
 use std::fmt::{Debug, Display};
 
-// Re-exports for Wave 2: CNN networks
-#[cfg(any())]
 pub use self::artcnn::{
     GOLDEN_R8F64,
     golden_input,
@@ -73,8 +47,6 @@ pub use self::artcnn::{
     reference_silu,
     synthetic_weights,
 };
-#[cfg(any())]
-pub use self::based::reference_supersample;
 pub use self::based::{
     BOUND_MASK_PEAK,
     BasedFinish,
@@ -90,15 +62,12 @@ pub use self::based::{
     reference_double_mclip,
     reference_median_of_three,
     reference_pscale_blend,
+    reference_supersample,
 };
-// Re-exports for Slice 1C: blur + neighbourhood
 pub use self::bilateral::{reference_bilateral, reference_range_weight};
 pub use self::bwdif::{BWDIF_FIXTURES, BwdifFixture, BwdifReferencePlanes, reference_bwdif};
-#[cfg(any())]
 pub use self::cnn::{SyntheticLayer, reference_layer, reference_relu, synthetic_layer};
-// Re-exports for Slice 1E: deband + deblock
 pub use self::deband::{reference_deband, reference_deband_codes};
-// Re-exports for Slice 1H: motion + degrain
 pub use self::degrain::{ReferenceNeighbour, reference_degrain, reference_scene_changed};
 pub use self::dehalo::{
     reference_dehalo_alpha,
@@ -107,7 +76,6 @@ pub use self::dehalo::{
     reference_merge_masked,
     reference_yahr,
 };
-// Re-exports for Slice 1A: core-ops
 pub use self::depth::{reference_depth, reference_float_depth};
 pub use self::dering::{reference_hq_dering, reference_ring_mask};
 pub use self::edges::{reference_add_capped, reference_binarize, reference_edges};
@@ -343,8 +311,7 @@ pub use self::sangnom::{
     reference_sangnom_antialias,
     reference_sangnom_field,
 };
-#[cfg(any())]
-pub use self::tuning::{failing_kernels, fresh_tune_label};
+pub use self::tuning::{baseline_plan, fresh_tune_config, fresh_tune_dir};
 pub use self::warp::{
     reference_blur_mask,
     reference_edge_mask,

@@ -17,7 +17,7 @@ pub use self::layers::{
     tail,
     write_out,
 };
-pub use self::network::{Dpir, DpirMaps, DpirPlanes, column_bytes, level_bytes, run_region};
+pub use self::network::{Dpir, DpirMaps, DpirPlanes, level_bytes, run_region};
 pub use self::tiling::{
     DPIR_BUDGET,
     OVERLAP,

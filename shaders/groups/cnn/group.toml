@@ -1,0 +1,7 @@
+slices = ["ops", "direct", "winograd", "gemm", "coop-mat"]
+
+[subgroup_sizes]
+cnn_coop_igemm_w32_f16 = 32
+cnn_coop_igemm_w64_f16 = 64
+cnn_coop_gemm_w32_f16 = 32
+cnn_coop_gemm_w64_f16 = 64
