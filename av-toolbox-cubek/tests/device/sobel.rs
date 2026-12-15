@@ -1,8 +1,7 @@
 use av_toolbox_cubek::sobel::{SobelPlanes, sobel};
 use av_toolbox_cubek::testing::reflect;
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 fn reference_sobel(input: &[f32], width: u32, height: u32) -> (Vec<f32>, Vec<f32>) {
     let width = width as i32;
@@ -33,45 +32,34 @@ fn reference_sobel(input: &[f32], width: u32, height: u32) -> (Vec<f32>, Vec<f32
     (horizontal, vertical)
 }
 
-struct Gradients {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-}
+fn run_gradients(input: &[f32], width: u32, height: u32) -> (Vec<f32>, Vec<f32>) {
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
 
-impl BuildTask for Gradients {
-    type Output = (Vec<f32>, Vec<f32>);
+    let input_buffer = upload_f32(client, input);
+    let horizontal = empty(client, bytes);
+    let vertical = empty(client, bytes);
+    let input_plane = plane(&input_buffer, width, height);
+    let horizontal_plane = plane(&horizontal, width, height);
+    let vertical_plane = plane(&vertical, width, height);
+    let planes = SobelPlanes {
+        input: input_plane,
+        horizontal: horizontal_plane,
+        vertical: vertical_plane,
+    };
+    sobel(client, planes).expect("sobel should launch");
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
+    let across = read_f32(client, &horizontal);
+    let down = read_f32(client, &vertical);
 
-        let input = upload_f32(client, &self.input);
-        let horizontal = empty(client, bytes);
-        let vertical = empty(client, bytes);
-        let input_plane = plane(&input, self.width, self.height);
-        let horizontal_plane = plane(&horizontal, self.width, self.height);
-        let vertical_plane = plane(&vertical, self.width, self.height);
-        let planes = SobelPlanes {
-            input: input_plane,
-            horizontal: horizontal_plane,
-            vertical: vertical_plane,
-        };
-        sobel(client, &sizing, planes);
-
-        let across = read_f32(client, &horizontal);
-        let down = read_f32(client, &vertical);
-
-        (across, down)
-    }
+    (across, down)
 }
 
 fn check(input: Vec<f32>, width: u32, height: u32) -> (Vec<f32>, Vec<f32>) {
     let (expected_across, expected_down) = reference_sobel(&input, width, height);
 
-    let (across, down) = backend().build(Gradients { input, width, height });
+    let (across, down) = run_gradients(&input, width, height);
 
     assert_close(&across, &expected_across, 1e-5);
     assert_close(&down, &expected_down, 1e-5);

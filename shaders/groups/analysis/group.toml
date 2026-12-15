@@ -1,0 +1,1 @@
+slices = ["edges-sobel", "labels-hysteresis", "heatmap-lineart"]

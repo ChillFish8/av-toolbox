@@ -1,53 +1,45 @@
 use av_toolbox_cubek::heatmap::{FLOOR, Heatmap, HeatmapPlanes, PaintLayout, Painting, Style};
 use av_toolbox_cubek::matrix::{Coefficients, MatrixSamples, SampleRange, scaling};
 use av_toolbox_cubek::testing::{decode_samples, encode_samples, reference_heatmap};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_u8, seeded_plane, upload_f32, upload_u8};
+use crate::support::{backend, empty, plane, read_u8, seeded_plane, upload_f32, upload_u8};
 
 const SCALE: f32 = 0.003;
 
-/// Paints a map over a picture, given and returned as little-endian sample bytes, on the device.
-struct Paint {
+fn paint_on_device(
     painting: Painting,
-    picture: [Vec<u8>; 3],
-    map: Vec<f32>,
+    picture_bytes: [Vec<u8>; 3],
+    map: &[f32],
     width: u32,
     height: u32,
-}
+) -> [Vec<u8>; 3] {
+    let backend = backend();
+    let client = backend.client();
+    let [luma_size, chroma_size, _] = plane_sizes(width, height, painting.layout);
+    let map_bytes = (width * height) as usize * size_of::<f32>();
+    let byte_counts = picture_bytes.each_ref().map(Vec::len);
 
-impl BuildTask for Paint {
-    type Output = [Vec<u8>; 3];
+    let picture = picture_bytes.each_ref().map(|bytes| upload_u8(client, bytes));
+    let output = byte_counts.map(|bytes| empty(client, bytes));
+    let map = upload_f32(client, map);
+    let smooths = painting.smooth;
+    let scratch = smooths.then(|| empty(client, map_bytes));
+    let smoothed = smooths.then(|| empty(client, map_bytes));
+    let sizes = [luma_size, chroma_size, chroma_size];
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
-        let (width, height) = (self.width, self.height);
-        let [luma_size, chroma_size, _] = plane_sizes(width, height, self.painting.layout);
-        let map_bytes = (width * height) as usize * size_of::<f32>();
+    let picture_planes = [0, 1, 2].map(|index| plane(&picture[index], sizes[index].0, sizes[index].1));
+    let output_planes = [0, 1, 2].map(|index| plane(&output[index], sizes[index].0, sizes[index].1));
+    let planes = HeatmapPlanes {
+        picture: picture_planes,
+        map: plane(&map, width, height),
+        scratch: scratch.as_ref().map(|handle| plane(handle, width, height)),
+        smoothed: smoothed.as_ref().map(|handle| plane(handle, width, height)),
+        output: output_planes,
+    };
+    let heatmap = Heatmap::new(client, painting, height).expect("heatmap should initialize");
+    heatmap.apply(client, planes).expect("heatmap should launch");
 
-        let picture = self.picture.each_ref().map(|bytes| upload_u8(client, bytes));
-        let output = self.picture.each_ref().map(|bytes| empty(client, bytes.len()));
-        let map = upload_f32(client, &self.map);
-        let smooths = self.painting.smooth;
-        let scratch = smooths.then(|| empty(client, map_bytes));
-        let smoothed = smooths.then(|| empty(client, map_bytes));
-        let sizes = [luma_size, chroma_size, chroma_size];
-
-        let picture_planes = [0, 1, 2].map(|index| plane(&picture[index], sizes[index].0, sizes[index].1));
-        let output_planes = [0, 1, 2].map(|index| plane(&output[index], sizes[index].0, sizes[index].1));
-        let planes = HeatmapPlanes {
-            picture: picture_planes,
-            map: plane(&map, width, height),
-            scratch: scratch.as_ref().map(|handle| plane(handle, width, height)),
-            smoothed: smoothed.as_ref().map(|handle| plane(handle, width, height)),
-            output: output_planes,
-        };
-        let heatmap = Heatmap::new(client, self.painting, height);
-        heatmap.apply(client, &sizing, planes);
-
-        output.each_ref().map(|handle| read_u8(client, handle))
-    }
+    [0, 1, 2].map(|index| read_u8(client, &output[index], byte_counts[index]))
 }
 
 /// The width and height of each plane, luma first.
@@ -162,14 +154,7 @@ fn painted_on_device(
     let picture_bytes = picture
         .each_ref()
         .map(|values| to_bytes(values, painting.samples));
-    let task = Paint {
-        painting,
-        picture: picture_bytes,
-        map,
-        width,
-        height,
-    };
-    let written = backend().build(task);
+    let written = paint_on_device(painting, picture_bytes, &map, width, height);
 
     written.map(|bytes| {
         let decoded = decode_samples(&bytes, painting.samples);

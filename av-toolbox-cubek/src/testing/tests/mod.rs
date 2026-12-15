@@ -8,9 +8,6 @@ mod h264;
 mod pp7;
 mod qed;
 
-// Slice 1B: analysis
-
-#[cfg(any())]
 mod heatmap;
 
 // Wave 2: artcnn

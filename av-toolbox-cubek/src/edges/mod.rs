@@ -1,12 +1,13 @@
 #[cfg(test)]
 mod tests;
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::neighbourhood::NeighbourPlanes;
-use crate::{DevicePlane, Dispatch, reflect};
+use crate::shaders::analysis as analysis_shaders;
+use crate::{DevicePlane, assert_plane, reflect};
 
 /// Which edge operator computes a magnitude.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -17,7 +18,7 @@ pub enum Operator {
 }
 
 impl Operator {
-    fn code(self) -> u32 {
+    const fn code(self) -> u32 {
         match self {
             Self::Prewitt => 0,
             Self::Sobel => 1,
@@ -51,7 +52,37 @@ impl EdgeLimits {
     }
 }
 
-#[cube]
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct EdgesPush {
+    samples: u32,
+    row_stride: u32,
+    width: u32,
+    height: u32,
+    multi: f32,
+    low: f32,
+    high: f32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BinarizePush {
+    samples: u32,
+    row_stride: u32,
+    threshold: f32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct AddCappedPush {
+    samples: u32,
+    row_stride: u32,
+    peak: f32,
+}
+
+#[expect(dead_code, reason = "shared with upcoming antialiasing kernels")]
 pub(crate) fn tap(input: &[f32], width: u32, height: u32, column: i32, row: i32) -> f32 {
     let x = reflect(column, width as i32);
     let y = reflect(row, height as i32);
@@ -61,7 +92,7 @@ pub(crate) fn tap(input: &[f32], width: u32, height: u32, column: i32, row: i32)
 }
 
 /// The Prewitt gradient across a 3x3 window, its left column less its right column.
-#[cube]
+#[expect(dead_code, reason = "shared with upcoming antialiasing kernels")]
 pub(crate) fn prewitt_across(
     top_left: f32,
     left: f32,
@@ -74,7 +105,7 @@ pub(crate) fn prewitt_across(
 }
 
 /// The Prewitt gradient down a 3x3 window, its top row less its bottom row.
-#[cube]
+#[expect(dead_code, reason = "shared with upcoming antialiasing kernels")]
 pub(crate) fn prewitt_down(
     top_left: f32,
     top: f32,
@@ -86,261 +117,89 @@ pub(crate) fn prewitt_down(
     top_left + top + top_right - bottom_left - bottom - bottom_right
 }
 
-/// The neighbour `slot` steps clockwise from the top left, among the 8 already read taps.
-#[cube]
-fn ring_value(
-    top_left: f32,
-    top: f32,
-    top_right: f32,
-    right: f32,
-    bottom_right: f32,
-    bottom: f32,
-    bottom_left: f32,
-    left: f32,
-    slot: u32,
-) -> f32 {
-    let mut value = top_left;
-
-    if slot == 1u32 {
-        value = top;
-    } else if slot == 2u32 {
-        value = top_right;
-    } else if slot == 3u32 {
-        value = right;
-    } else if slot == 4u32 {
-        value = bottom_right;
-    } else if slot == 5u32 {
-        value = bottom;
-    } else if slot == 6u32 {
-        value = bottom_left;
-    } else if slot == 7u32 {
-        value = left;
-    }
-
-    value
-}
-
-/// The largest `|8 * run - 3 * ring|` over the 8 runs of 3 that walk the ring clockwise.
-#[cube]
-fn kirsch_magnitude(
-    top_left: f32,
-    top: f32,
-    top_right: f32,
-    right: f32,
-    bottom_right: f32,
-    bottom: f32,
-    bottom_left: f32,
-    left: f32,
-) -> f32 {
-    let ring_total = top_left + top + top_right + right + bottom_right + bottom + bottom_left + left;
-    let mut strongest = 0.0f32;
-
-    for start in 0..8u32 {
-        let second_slot = (start + 1u32) % 8u32;
-        let third_slot = (start + 2u32) % 8u32;
-        let first = ring_value(
-            top_left,
-            top,
-            top_right,
-            right,
-            bottom_right,
-            bottom,
-            bottom_left,
-            left,
-            start,
-        );
-        let second = ring_value(
-            top_left,
-            top,
-            top_right,
-            right,
-            bottom_right,
-            bottom,
-            bottom_left,
-            left,
-            second_slot,
-        );
-        let third = ring_value(
-            top_left,
-            top,
-            top_right,
-            right,
-            bottom_right,
-            bottom,
-            bottom_left,
-            left,
-            third_slot,
-        );
-        let run = first + second + third;
-        let value = 8.0 * run - 3.0 * ring_total;
-        let value_size = f32::abs(value);
-
-        strongest = f32::max(strongest, value_size);
-    }
-
-    strongest
-}
-
-#[cube(launch_unchecked)]
-fn edges_kernel(
-    input: &[f32],
-    output: &mut [f32],
-    width: u32,
-    height: u32,
-    operator: u32,
-    multi: f32,
-    low: f32,
-    high: f32,
-    peak: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let x = (position % width) as i32;
-    let y = (position / width) as i32;
-
-    let top_left = tap(input, width, height, x - 1, y - 1);
-    let top = tap(input, width, height, x, y - 1);
-    let top_right = tap(input, width, height, x + 1, y - 1);
-    let left = tap(input, width, height, x - 1, y);
-    let right = tap(input, width, height, x + 1, y);
-    let bottom_left = tap(input, width, height, x - 1, y + 1);
-    let bottom = tap(input, width, height, x, y + 1);
-    let bottom_right = tap(input, width, height, x + 1, y + 1);
-
-    let magnitude = if operator == 0u32 {
-        let gx = prewitt_across(top_left, left, bottom_left, top_right, right, bottom_right);
-        let gy = prewitt_down(top_left, top, top_right, bottom_left, bottom, bottom_right);
-        f32::sqrt(gx * gx + gy * gy)
-    } else if operator == 1u32 {
-        let gx = top_left + 2.0 * left + bottom_left - top_right - 2.0 * right - bottom_right;
-        let gy = top_left + 2.0 * top + top_right - bottom_left - 2.0 * bottom - bottom_right;
-        f32::sqrt(gx * gx + gy * gy)
-    } else {
-        kirsch_magnitude(
-            top_left,
-            top,
-            top_right,
-            right,
-            bottom_right,
-            bottom,
-            bottom_left,
-            left,
-        )
-    };
-
-    let scaled = magnitude * multi;
-    let mut limited = scaled;
-    if scaled < low {
-        limited = 0.0;
-    } else if scaled > high {
-        limited = peak;
-    }
-
-    output[ABSOLUTE_POS] = f32::clamp(limited, 0.0, peak);
-}
-
-#[cube(launch_unchecked)]
-fn binarize_kernel(input: &[f32], output: &mut [f32], threshold: f32, peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let value = input[ABSOLUTE_POS];
-    let mut binarized = peak;
-    if value < threshold {
-        binarized = 0.0;
-    }
-
-    output[ABSOLUTE_POS] = binarized;
-}
-
-#[cube(launch_unchecked)]
-fn add_capped_kernel(first: &[f32], second: &[f32], output: &mut [f32], peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let combined = first[ABSOLUTE_POS] + second[ABSOLUTE_POS];
-    output[ABSOLUTE_POS] = f32::min(combined, peak);
-}
-
 /// Writes the edge strength of each sample, cut and filled by the limits.
 pub fn edges(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: NeighbourPlanes<'_>,
     operator: Operator,
     limits: EdgeLimits,
-) {
+) -> Result<(), GpuError> {
     let width = planes.input.width();
     let height = planes.input.height();
-    let samples = planes.output.samples();
-    let operator_code = operator.code();
-    let input = planes.input.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    assert_plane(&planes.input, width, height, "edges input");
+    assert_plane(&planes.output, width, height, "edges output");
 
-    // Safety: both planes hold `samples` f32 values, and every read is reflected inside the plane.
-    unsafe {
-        edges_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            output,
-            width,
-            height,
-            operator_code,
-            limits.multi,
-            limits.low,
-            limits.high,
-            limits.peak,
-        );
-    }
+    let samples = planes.output.samples();
+    let kernel = &analysis_shaders::EDGES_KERNEL;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = EdgesPush {
+        samples: samples as u32,
+        row_stride,
+        width,
+        height,
+        multi: limits.multi,
+        low: limits.low,
+        high: limits.high,
+        peak: limits.peak,
+    };
+    let spec = [operator.code()];
+    let bindings = [planes.input.range(), planes.output.range()];
+
+    launch_groups(client, kernel, &spec, &push, &bindings, groups)
 }
 
 /// Writes `peak` where a sample is at least `threshold`, otherwise 0.
 pub fn binarize(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: NeighbourPlanes<'_>,
     threshold: f32,
     peak: f32,
-) {
-    let samples = planes.output.samples();
-    let input = planes.input.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+) -> Result<(), GpuError> {
+    let width = planes.input.width();
+    let height = planes.input.height();
+    assert_plane(&planes.input, width, height, "binarize input");
+    assert_plane(&planes.output, width, height, "binarize output");
 
-    // Safety: both planes hold `samples` f32 values.
-    unsafe {
-        binarize_kernel::launch_unchecked(client, cubes, unit, input, output, threshold, peak);
-    }
+    let samples = planes.output.samples();
+    let kernel = &analysis_shaders::BINARIZE_KERNEL;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = BinarizePush {
+        samples: samples as u32,
+        row_stride,
+        threshold,
+        peak,
+    };
+    let bindings = [planes.input.range(), planes.output.range()];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes `min(first + second, peak)`.
 pub fn add_capped(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     first: DevicePlane<'_>,
     second: DevicePlane<'_>,
     output: DevicePlane<'_>,
     peak: f32,
-) {
-    let samples = output.samples();
-    let first_read = first.array();
-    let second_read = second.array();
-    let output_write = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+) -> Result<(), GpuError> {
+    let width = output.width();
+    let height = output.height();
+    assert_plane(&first, width, height, "add_capped first");
+    assert_plane(&second, width, height, "add_capped second");
+    assert_plane(&output, width, height, "add_capped output");
 
-    // Safety: the first, second and output planes each hold `samples` f32 values.
-    unsafe {
-        add_capped_kernel::launch_unchecked(client, cubes, unit, first_read, second_read, output_write, peak);
-    }
+    let samples = output.samples();
+    let kernel = &analysis_shaders::ADD_CAPPED_KERNEL;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = AddCappedPush {
+        samples: samples as u32,
+        row_stride,
+        peak,
+    };
+    let bindings = [first.range(), second.range(), output.range()];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

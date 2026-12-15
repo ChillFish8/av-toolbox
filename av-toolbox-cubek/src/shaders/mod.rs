@@ -61,9 +61,11 @@ pub(crate) mod retinex;
 )]
 pub(crate) mod warp;
 
-// Slice 1B: analysis
-//
-// pub(crate) mod analysis;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod analysis;
 
 #[cfg_attr(
     not(test),
@@ -120,9 +122,7 @@ mod tests {
             super::resize::ALL,
             super::retinex::ALL,
             super::warp::ALL,
-            // Slice 1B: analysis
-            //
-            // super::analysis::ALL,
+            super::analysis::ALL,
             super::dehalo::ALL,
             // Slice 1G: deinterlace + ivtc
             //

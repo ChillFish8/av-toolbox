@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch, reflect};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::analysis as analysis_shaders;
+use crate::{DevicePlane, assert_plane};
 
 /// A plane and where its horizontal and vertical gradients land. All are f32 and of one size.
 #[derive(Debug, Clone, Copy)]
@@ -12,52 +13,38 @@ pub struct SobelPlanes<'a> {
     pub vertical: DevicePlane<'a>,
 }
 
-#[cube]
-fn tap(input: &[f32], width: u32, height: u32, column: i32, row: i32) -> f32 {
-    let x = reflect(column, width as i32);
-    let y = reflect(row, height as i32);
-    let index = y as u32 * width + x as u32;
-
-    input[index as usize]
-}
-
-#[cube(launch_unchecked)]
-fn gradients(input: &[f32], horizontal: &mut [f32], vertical: &mut [f32], width: u32, height: u32) {
-    if ABSOLUTE_POS >= horizontal.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let x = (position % width) as i32;
-    let y = (position / width) as i32;
-
-    let up_left = tap(input, width, height, x - 1, y - 1);
-    let up = tap(input, width, height, x, y - 1);
-    let up_right = tap(input, width, height, x + 1, y - 1);
-    let left = tap(input, width, height, x - 1, y);
-    let right = tap(input, width, height, x + 1, y);
-    let down_left = tap(input, width, height, x - 1, y + 1);
-    let down = tap(input, width, height, x, y + 1);
-    let down_right = tap(input, width, height, x + 1, y + 1);
-
-    horizontal[ABSOLUTE_POS] = (up_right + 2.0 * right + down_right) - (up_left + 2.0 * left + down_left);
-    vertical[ABSOLUTE_POS] = (down_left + 2.0 * down + down_right) - (up_left + 2.0 * up + up_right);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SobelPush {
+    samples: u32,
+    row_stride: u32,
+    width: u32,
+    height: u32,
 }
 
 /// Writes the 3x3 Sobel gradients of `input`.
-pub fn sobel(client: &Client, dispatch: &impl Dispatch, planes: SobelPlanes<'_>) {
-    let samples = planes.input.samples();
+pub fn sobel(client: &GpuClient, planes: SobelPlanes<'_>) -> Result<(), GpuError> {
     let width = planes.input.width();
     let height = planes.input.height();
+    assert_plane(&planes.input, width, height, "sobel input");
+    assert_plane(&planes.horizontal, width, height, "sobel horizontal");
+    assert_plane(&planes.vertical, width, height, "sobel vertical");
 
-    let input = planes.input.array();
-    let horizontal = planes.horizontal.array();
-    let vertical = planes.vertical.array();
-    let cubes = dispatch.cube_count(samples);
-    let shape = dispatch.cube_dim();
+    let samples = planes.input.samples();
+    let kernel = &analysis_shaders::SOBEL_GRADIENTS;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = SobelPush {
+        samples: samples as u32,
+        row_stride,
+        width,
+        height,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.horizontal.range(),
+        planes.vertical.range(),
+    ];
 
-    // Safety: all three planes hold `samples` f32 values and the kernel writes nothing past them.
-    unsafe {
-        gradients::launch_unchecked(client, cubes, shape, input, horizontal, vertical, width, height);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

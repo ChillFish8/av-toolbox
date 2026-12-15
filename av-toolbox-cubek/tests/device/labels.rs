@@ -1,8 +1,7 @@
 use av_toolbox_cubek::labels::{CountPlanes, KeepPlanes, LabelPlanes, UNSET, count, keep, label};
 use av_toolbox_cubek::testing::{SplitMix, reference_labels};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_u8, read_u32, upload_u8, upload_u32};
+use crate::support::{backend, empty, plane, read_u8, read_u32, upload_u8, upload_u32};
 
 /// What labelling a mark plane gave.
 struct Labelled {
@@ -22,61 +21,56 @@ struct Label {
     stale: Option<u32>,
 }
 
-impl BuildTask for Label {
-    type Output = Labelled;
+fn run_label(task: Label) -> Labelled {
+    let backend = backend();
+    let client = backend.client();
+    let samples = task.marks.len();
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let samples = self.marks.len();
+    let marks = upload_u8(client, &task.marks);
+    let counted = upload_u8(client, &task.counted);
+    let labels = match task.stale {
+        Some(value) => {
+            let filled = vec![value; samples];
+            upload_u32(client, &filled)
+        },
+        None => empty(client, samples * size_of::<u32>()),
+    };
+    let counts = empty(client, samples * size_of::<u32>());
+    let kept = empty(client, samples);
 
-        let marks = upload_u8(client, &self.marks);
-        let counted = upload_u8(client, &self.counted);
-        let labels = match self.stale {
-            Some(value) => {
-                let filled = vec![value; samples];
-                upload_u32(client, &filled)
-            },
-            None => empty(client, samples * size_of::<u32>()),
-        };
-        let counts = empty(client, samples * size_of::<u32>());
-        let kept = empty(client, samples);
+    let marks_plane = plane(&marks, task.width, task.height);
+    let labels_plane = plane(&labels, task.width, task.height);
+    let label_planes = LabelPlanes {
+        marks: marks_plane,
+        labels: labels_plane,
+    };
+    label(client, label_planes).expect("label should launch");
 
-        let marks_plane = plane(&marks, self.width, self.height);
-        let labels_plane = plane(&labels, self.width, self.height);
-        let label_planes = LabelPlanes {
-            marks: marks_plane,
-            labels: labels_plane,
-        };
-        label(client, &sizing, label_planes);
+    let labels_plane = plane(&labels, task.width, task.height);
+    let counted_plane = plane(&counted, task.width, task.height);
+    let counts_plane = plane(&counts, task.width, task.height);
+    let count_planes = CountPlanes {
+        labels: labels_plane,
+        marks: counted_plane,
+        counts: counts_plane,
+    };
+    count(client, count_planes).expect("count should launch");
 
-        let labels_plane = plane(&labels, self.width, self.height);
-        let counted_plane = plane(&counted, self.width, self.height);
-        let counts_plane = plane(&counts, self.width, self.height);
-        let count_planes = CountPlanes {
-            labels: labels_plane,
-            marks: counted_plane,
-            counts: counts_plane,
-        };
-        count(client, &sizing, count_planes);
+    let labels_plane = plane(&labels, task.width, task.height);
+    let counts_plane = plane(&counts, task.width, task.height);
+    let kept_plane = plane(&kept, task.width, task.height);
+    let keep_planes = KeepPlanes {
+        labels: labels_plane,
+        counts: counts_plane,
+        output: kept_plane,
+    };
+    keep(client, keep_planes, task.minimum).expect("keep should launch");
 
-        let labels_plane = plane(&labels, self.width, self.height);
-        let counts_plane = plane(&counts, self.width, self.height);
-        let kept_plane = plane(&kept, self.width, self.height);
-        let keep_planes = KeepPlanes {
-            labels: labels_plane,
-            counts: counts_plane,
-            output: kept_plane,
-        };
-        keep(client, &sizing, keep_planes, self.minimum);
+    let labels = read_u32(client, &labels);
+    let counts = read_u32(client, &counts);
+    let kept = read_u8(client, &kept, samples);
 
-        let labels = read_u32(client, &labels);
-        let counts = read_u32(client, &counts);
-        let kept = read_u8(client, &kept);
-
-        Labelled { labels, counts, kept }
-    }
+    Labelled { labels, counts, kept }
 }
 
 /// Marks from a picture, where `#` is set and `.` is not.
@@ -95,7 +89,7 @@ fn picture(rows: &[&str]) -> (Vec<u8>, u32, u32) {
 fn run(rows: &[&str], minimum: u32) -> Labelled {
     let (marks, width, height) = picture(rows);
 
-    backend().build(Label {
+    run_label(Label {
         counted: marks.clone(),
         marks,
         width,
@@ -171,7 +165,7 @@ fn counting_other_marks_flags_the_blobs_they_touch() {
     let (blob_marks, width, height) = picture(&["##...", "##...", ".....", "...##"]);
     let (strong_marks, _, _) = picture(&["#....", ".....", ".....", "....."]);
 
-    let labelled = backend().build(Label {
+    let labelled = run_label(Label {
         marks: blob_marks,
         counted: strong_marks,
         width,
@@ -186,7 +180,7 @@ fn counting_other_marks_flags_the_blobs_they_touch() {
 }
 
 fn label_marks(marks: Vec<u8>, width: u32, height: u32, stale: Option<u32>) -> Labelled {
-    backend().build(Label {
+    run_label(Label {
         counted: marks.clone(),
         marks,
         width,

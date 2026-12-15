@@ -32,15 +32,9 @@ mod resize;
 mod retinex;
 mod warp;
 
-// Slice 1B: analysis
-
-#[cfg(any())]
 mod edges;
-#[cfg(any())]
 mod heatmap;
-#[cfg(any())]
 mod labels;
-#[cfg(any())]
 mod lineart;
 
 mod dehalo;
@@ -130,8 +124,6 @@ pub use self::dehalo::{
 // Re-exports for Slice 1A: core-ops
 pub use self::depth::{reference_depth, reference_float_depth};
 pub use self::dering::{reference_hq_dering, reference_ring_mask};
-// Re-exports for Slice 1B: analysis
-#[cfg(any())]
 pub use self::edges::{reference_add_capped, reference_binarize, reference_edges};
 #[cfg(any())]
 pub use self::eedi2::{
@@ -182,7 +174,6 @@ pub use self::h264::{
     reference_h264_padded,
     split_planes,
 };
-#[cfg(any())]
 pub use self::heatmap::{reference_colour, reference_heatmap, reference_strength};
 pub use self::hysteresis::reference_hysteresis;
 #[cfg(any())]
@@ -217,9 +208,7 @@ pub use self::ivtc::{
     vfm_decisions,
     vfm_matched_frames,
 };
-#[cfg(any())]
 pub use self::labels::reference_labels;
-#[cfg(any())]
 pub use self::lineart::{
     reference_clamped_merge,
     reference_darken,

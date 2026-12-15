@@ -14,10 +14,9 @@ use av_toolbox_cubek::testing::{
     reference_vertical_121,
     reference_vinverse,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 const SIZES: [(u32, u32); 4] = [(37, 23), (1, 5), (5, 1), (2, 2)];
 
@@ -29,91 +28,61 @@ const MERGE_TOLERANCE: f32 = 1e-4;
 /// 1.53e-5, the same order as the merge.
 const VINVERSE_TOLERANCE: f32 = 1e-4;
 
-struct Merge {
-    input: Vec<f32>,
-    filtered: Vec<f32>,
-    weight: Vec<f32>,
+fn run_merge(input: &[f32], filtered: &[f32], weight: &[f32], width: u32, height: u32) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+
+    let input = upload_f32(client, input);
+    let filtered = upload_f32(client, filtered);
+    let weight = upload_f32(client, weight);
+    let planes = MergePlanes {
+        input: plane(&input, width, height),
+        filtered: plane(&filtered, width, height),
+        weight: plane(&weight, width, height),
+    };
+    merge(client, planes, 255.0).expect("merge should launch");
+
+    read_f32(client, &filtered)
+}
+
+fn run_clamped_merge(
+    input: &[f32],
+    filtered: &[f32],
+    weight: &[f32],
     width: u32,
     height: u32,
-}
-
-impl BuildTask for Merge {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-
-        let input = upload_f32(client, &self.input);
-        let filtered = upload_f32(client, &self.filtered);
-        let weight = upload_f32(client, &self.weight);
-        let planes = MergePlanes {
-            input: plane(&input, self.width, self.height),
-            filtered: plane(&filtered, self.width, self.height),
-            weight: plane(&weight, self.width, self.height),
-        };
-        merge(client, &sizing, planes, 255.0);
-
-        read_f32(client, &filtered)
-    }
-}
-
-/// Runs [clamped_merge](av_toolbox_cubek::lineart::clamped_merge) with a weight peak of 255.
-struct ClampedMerge {
-    merge: Merge,
     peak: f32,
+) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+
+    let input = upload_f32(client, input);
+    let filtered = upload_f32(client, filtered);
+    let weight = upload_f32(client, weight);
+    let planes = MergePlanes {
+        input: plane(&input, width, height),
+        filtered: plane(&filtered, width, height),
+        weight: plane(&weight, width, height),
+    };
+    clamped_merge(client, planes, 255.0, peak).expect("clamped_merge should launch");
+
+    read_f32(client, &filtered)
 }
 
-impl BuildTask for ClampedMerge {
-    type Output = Vec<f32>;
+fn run_vertical_121(input: &[f32], width: u32, height: u32) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let width = self.merge.width;
-        let height = self.merge.height;
+    let input = upload_f32(client, input);
+    let output = empty(client, bytes);
+    let planes = NeighbourPlanes {
+        input: plane(&input, width, height),
+        output: plane(&output, width, height),
+    };
+    vertical_121(client, planes).expect("vertical_121 should launch");
 
-        let input = upload_f32(client, &self.merge.input);
-        let filtered = upload_f32(client, &self.merge.filtered);
-        let weight = upload_f32(client, &self.merge.weight);
-        let planes = MergePlanes {
-            input: plane(&input, width, height),
-            filtered: plane(&filtered, width, height),
-            weight: plane(&weight, width, height),
-        };
-        clamped_merge(client, &sizing, planes, 255.0, self.peak);
-
-        read_f32(client, &filtered)
-    }
-}
-
-struct Vertical121 {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-}
-
-impl BuildTask for Vertical121 {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let output = empty(client, bytes);
-        let planes = NeighbourPlanes {
-            input: plane(&input, self.width, self.height),
-            output: plane(&output, self.width, self.height),
-        };
-        vertical_121(client, &sizing, planes);
-
-        read_f32(client, &output)
-    }
+    read_f32(client, &output)
 }
 
 /// A weight plane stepping through 0, 255 and the values between.
@@ -158,15 +127,8 @@ fn merge_matches_the_reference() {
         let input = busy(width, height);
         let filtered = shifted(&input);
         let weight = weights(width, height);
-        let task = Merge {
-            input: input.clone(),
-            filtered: filtered.clone(),
-            weight: weight.clone(),
-            width,
-            height,
-        };
 
-        let actual = backend().build(task);
+        let actual = run_merge(&input, &filtered, &weight, width, height);
         let expected = reference_merge(&input, &filtered, &weight, 255.0);
 
         assert_eq!(actual.len(), expected.len());
@@ -190,15 +152,8 @@ fn merge_is_exact_at_no_weight_and_full_weight() {
     let input = busy(width, height);
     let filtered = shifted(&input);
     let weight = weights(width, height);
-    let task = Merge {
-        input: input.clone(),
-        filtered: filtered.clone(),
-        weight: weight.clone(),
-        width,
-        height,
-    };
 
-    let actual = backend().build(task);
+    let actual = run_merge(&input, &filtered, &weight, width, height);
 
     for (index, sample_weight) in weight.iter().enumerate() {
         if *sample_weight == 0.0 {
@@ -213,15 +168,11 @@ fn merge_is_exact_at_no_weight_and_full_weight() {
 
 #[test]
 fn a_full_weight_lands_on_a_fractional_filtered_value_far_from_the_input() {
-    let task = Merge {
-        input: vec![1000.0, 0.3],
-        filtered: vec![0.3, 1000.0],
-        weight: vec![255.0, 255.0],
-        width: 2,
-        height: 1,
-    };
+    let input = [1000.0, 0.3];
+    let filtered = [0.3, 1000.0];
+    let weight = [255.0, 255.0];
 
-    let actual = backend().build(task);
+    let actual = run_merge(&input, &filtered, &weight, 2, 1);
 
     assert_eq!(actual, vec![0.3, 1000.0]);
 }
@@ -239,16 +190,8 @@ fn clamped_merge_matches_the_reference() {
             .iter()
             .filter(|value| !(0.0..=255.0).contains(*value))
             .count();
-        let merge = Merge {
-            input: input.clone(),
-            filtered: filtered.clone(),
-            weight: weight.clone(),
-            width,
-            height,
-        };
-        let task = ClampedMerge { merge, peak: 255.0 };
 
-        let actual = backend().build(task);
+        let actual = run_clamped_merge(&input, &filtered, &weight, width, height, 255.0);
         let expected = reference_clamped_merge(&input, &filtered, &weight, 255.0, 255.0);
 
         assert_eq!(actual.len(), expected.len());
@@ -271,16 +214,11 @@ fn clamped_merge_matches_the_reference() {
 /// A full weight hands back a filtered value below 0 as 0 and one above the peak as the peak.
 #[test]
 fn a_full_weight_hands_back_the_clamped_filtered_value() {
-    let merge = Merge {
-        input: vec![60.0, 200.0, 100.0],
-        filtered: vec![-67.0, 300.0, 42.5],
-        weight: vec![255.0, 255.0, 255.0],
-        width: 3,
-        height: 1,
-    };
-    let task = ClampedMerge { merge, peak: 255.0 };
+    let input = [60.0, 200.0, 100.0];
+    let filtered = [-67.0, 300.0, 42.5];
+    let weight = [255.0, 255.0, 255.0];
 
-    let actual = backend().build(task);
+    let actual = run_clamped_merge(&input, &filtered, &weight, 3, 1, 255.0);
 
     assert_eq!(actual, vec![0.0, 255.0, 42.5]);
 }
@@ -289,49 +227,32 @@ fn a_full_weight_hands_back_the_clamped_filtered_value() {
 fn vertical_121_matches_the_reference() {
     for (width, height) in SIZES {
         let input = busy(width, height);
-        let task = Vertical121 {
-            input: input.clone(),
-            width,
-            height,
-        };
 
-        let actual = backend().build(task);
+        let actual = run_vertical_121(&input, width, height);
         let expected = reference_vertical_121(&input, width, height);
 
         assert_eq!(actual, expected, "{width}x{height}");
     }
 }
 
-struct Vinverse {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-    params: VinverseParams,
-}
+fn run_vinverse(input: &[f32], width: u32, height: u32, params: &VinverseParams) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
 
-impl BuildTask for Vinverse {
-    type Output = Vec<f32>;
+    let input = upload_f32(client, input);
+    let output = empty(client, bytes);
+    let blurred = empty(client, bytes);
+    let sbr = empty(client, bytes);
+    let planes = VinversePlanes {
+        input: plane(&input, width, height),
+        output: plane(&output, width, height),
+        blurred: plane(&blurred, width, height),
+        sbr: plane(&sbr, width, height),
+    };
+    vinverse(client, planes, params).expect("vinverse should launch");
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let output = empty(client, bytes);
-        let blurred = empty(client, bytes);
-        let sbr = empty(client, bytes);
-        let planes = VinversePlanes {
-            input: plane(&input, self.width, self.height),
-            output: plane(&output, self.width, self.height),
-            blurred: plane(&blurred, self.width, self.height),
-            sbr: plane(&sbr, self.width, self.height),
-        };
-        vinverse(client, &sizing, planes, &self.params);
-
-        read_f32(client, &output)
-    }
+    read_f32(client, &output)
 }
 
 /// Checks the device vinverse against the reference on a busy plane, returning the largest difference.
@@ -345,14 +266,8 @@ fn vinverse_difference(width: u32, height: u32, amnt: Option<f32>) -> f32 {
         scl: 0.25,
         amnt,
     };
-    let task = Vinverse {
-        input: input.clone(),
-        width,
-        height,
-        params,
-    };
 
-    let actual = backend().build(task);
+    let actual = run_vinverse(&input, width, height, &params);
     let expected = reference_vinverse(&input, width, height, 2.7, 0.25, amnt);
     let difference = largest_difference(&actual, &expected);
 

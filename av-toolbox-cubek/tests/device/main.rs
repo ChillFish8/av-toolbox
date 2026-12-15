@@ -33,19 +33,11 @@ mod resize;
 mod retinex;
 mod warp;
 
-// Slice 1B: analysis
-
-#[cfg(any())]
 mod edges;
-#[cfg(any())]
 mod heatmap;
-#[cfg(any())]
 mod hysteresis;
-#[cfg(any())]
 mod labels;
-#[cfg(any())]
 mod lineart;
-#[cfg(any())]
 mod sobel;
 
 mod dehalo;

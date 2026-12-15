@@ -1,10 +1,9 @@
 use av_toolbox_cubek::edges::{EdgeLimits, Operator, add_capped, binarize, edges};
 use av_toolbox_cubek::neighbourhood::NeighbourPlanes;
 use av_toolbox_cubek::testing::{reference_add_capped, reference_binarize, reference_edges};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 /// The largest value `busy` ever produces.
 const BUSY_RANGE: f32 = 255.0;
@@ -14,102 +13,47 @@ enum Operation {
     Binarize(f32, f32),
 }
 
-struct Edges {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-    operation: Operation,
-}
-
-impl BuildTask for Edges {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let output = empty(client, bytes);
-        let input_plane = plane(&input, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-        let planes = NeighbourPlanes {
-            input: input_plane,
-            output: output_plane,
-        };
-
-        match self.operation {
-            Operation::Edges(operator, limits) => {
-                edges(client, &sizing, planes, operator, limits);
-            },
-            Operation::Binarize(threshold, peak) => {
-                binarize(client, &sizing, planes, threshold, peak);
-            },
-        }
-
-        read_f32(client, &output)
-    }
-}
-
 fn on_device(input: &[f32], width: u32, height: u32, operation: Operation) -> Vec<f32> {
-    let task = Edges {
-        input: input.to_vec(),
-        width,
-        height,
-        operation,
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
+
+    let input_buffer = upload_f32(client, input);
+    let output_buffer = empty(client, bytes);
+    let input_plane = plane(&input_buffer, width, height);
+    let output_plane = plane(&output_buffer, width, height);
+    let planes = NeighbourPlanes {
+        input: input_plane,
+        output: output_plane,
     };
 
-    backend().build(task)
-}
-
-struct AddCapped {
-    first: Vec<f32>,
-    second: Vec<f32>,
-    width: u32,
-    height: u32,
-    peak: f32,
-}
-
-impl BuildTask for AddCapped {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.first.len() * size_of::<f32>();
-
-        let first = upload_f32(client, &self.first);
-        let second = upload_f32(client, &self.second);
-        let output = empty(client, bytes);
-        let first_plane = plane(&first, self.width, self.height);
-        let second_plane = plane(&second, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-
-        add_capped(
-            client,
-            &sizing,
-            first_plane,
-            second_plane,
-            output_plane,
-            self.peak,
-        );
-
-        read_f32(client, &output)
+    match operation {
+        Operation::Edges(operator, limits) => {
+            edges(client, planes, operator, limits).expect("edges should launch");
+        },
+        Operation::Binarize(threshold, peak) => {
+            binarize(client, planes, threshold, peak).expect("binarize should launch");
+        },
     }
+
+    read_f32(client, &output_buffer)
 }
 
 fn on_device_add_capped(first: &[f32], second: &[f32], width: u32, height: u32, peak: f32) -> Vec<f32> {
-    let task = AddCapped {
-        first: first.to_vec(),
-        second: second.to_vec(),
-        width,
-        height,
-        peak,
-    };
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(first);
 
-    backend().build(task)
+    let first_buffer = upload_f32(client, first);
+    let second_buffer = upload_f32(client, second);
+    let output_buffer = empty(client, bytes);
+    let first_plane = plane(&first_buffer, width, height);
+    let second_plane = plane(&second_buffer, width, height);
+    let output_plane = plane(&output_buffer, width, height);
+
+    add_capped(client, first_plane, second_plane, output_plane, peak).expect("add_capped should launch");
+
+    read_f32(client, &output_buffer)
 }
 
 /// Limits wide enough that no magnitude off `busy` reaches them.

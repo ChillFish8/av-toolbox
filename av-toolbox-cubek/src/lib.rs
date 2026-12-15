@@ -44,19 +44,11 @@ pub mod resize;
 pub mod retinex;
 pub mod warp;
 
-// Slice 1B: analysis
-
-#[cfg(any())]
 pub mod edges;
-#[cfg(any())]
 pub mod heatmap;
-#[cfg(any())]
 pub mod hysteresis;
-#[cfg(any())]
 pub mod labels;
-#[cfg(any())]
 pub mod lineart;
-#[cfg(any())]
 pub mod sobel;
 
 pub mod dehalo;
