@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use av_toolbox_core::{Filter, StageError};
-use av_toolbox_gpu::{BuildContext, Client, FrameFormat};
-use cubecl::prelude::CubeElement;
-use cubecl::server::{Handle, ServerError};
+use av_toolbox_cubek::DevicePlane;
+use av_toolbox_gpu::{BuildContext, FrameFormat, GpuClient, GpuError};
+use bytemuck::Pod;
 use serde::{Deserialize, Deserializer};
 
 use super::cache::FieldCache;
@@ -16,7 +16,7 @@ fn unreadable_args(error: impl std::fmt::Display) -> StageError {
     StageError::msg(message)
 }
 
-fn unreadable_motion(error: ServerError) -> StageError {
+fn unreadable_motion(error: GpuError) -> StageError {
     let message = format!("{STAGE} could not read its motion back: {error}");
 
     StageError::msg(message)
@@ -85,7 +85,7 @@ impl QtgmcMotionLog {
         };
 
         let client = chain.rebuilder.client();
-        let read_flags = read::<u32>(client, flags.plane().handle())?;
+        let read_flags = read::<u32>(client, flags.plane())?;
 
         let flagged = read_flags.first().is_some_and(|flag| *flag != 0);
         let mut repairs = self.repairs.lock().unwrap_or_else(|error| error.into_inner());
@@ -103,15 +103,15 @@ impl QtgmcMotionLog {
         let pel = chain.settings.motion.pel;
 
         let flags = match &motion.flags {
-            Some(flags) => read::<u32>(client, flags.plane().handle())?,
+            Some(flags) => read::<u32>(client, flags.plane())?,
             None => Vec::new(),
         };
 
         let mut found = Vec::with_capacity(motion.neighbours.len());
         for (neighbour, flag) in motion.neighbours.iter().zip(&flags) {
             let planes = neighbour.buffers.field(pel, false).planes;
-            let vectors = read::<i32>(client, planes.vectors.handle())?;
-            let sads = read::<f32>(client, planes.sads.handle())?;
+            let vectors = read::<i32>(client, planes.vectors)?;
+            let sads = read::<f32>(client, planes.sads)?;
 
             found.push(QtgmcMotion {
                 field,
@@ -129,10 +129,8 @@ impl QtgmcMotionLog {
     }
 }
 
-fn read<E: CubeElement>(client: &Client, handle: &Handle) -> Result<Vec<E>, StageError> {
-    let bytes = client.read_one(handle.clone()).map_err(unreadable_motion)?;
-
-    Ok(E::from_bytes(&bytes).to_vec())
+fn read<E: Pod>(client: &GpuClient, plane: DevicePlane<'_>) -> Result<Vec<E>, StageError> {
+    crate::dispatch::read_range(client, plane.range()).map_err(unreadable_motion)
 }
 
 /// Builds `deinterlace/qtgmc` with `args` for frames of `input`, recording every motion search it runs.

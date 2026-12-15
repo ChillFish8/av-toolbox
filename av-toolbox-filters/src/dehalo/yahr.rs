@@ -27,12 +27,13 @@ use av_toolbox_cubek::rgvs::{RepairMode, RepairPlanes, repair};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -46,12 +47,12 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::{accepts_integer_or_f32_frames, between_u32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::padded_warp::padded_warp;
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "dehalo/yahr";
 
@@ -111,12 +112,11 @@ pub(crate) fn yahr_params(args: &YahrArgs, sample: SampleFormat) -> Result<YahrP
 
 /// Runs MinBlur radius 2 then a binomial smooth on `input`, into a fresh scratch plane.
 fn min_blur_then_smooth(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     min_blur_chain: &BinomialChain,
     input: DevicePlane<'_>,
-) -> Scratch {
-    let sizing = Sizing(context);
+) -> Result<Scratch, GpuError> {
     let width = input.width();
     let height = input.height();
 
@@ -132,7 +132,7 @@ fn min_blur_then_smooth(
         median: median_plane,
         output: picked_plane,
     };
-    min_blur(client, &sizing, min_blur_planes, min_blur_chain);
+    min_blur(client, min_blur_planes, min_blur_chain)?;
 
     let blurred = Scratch::new::<f32>(context, width, height);
     let blurred_plane = blurred.plane();
@@ -140,25 +140,24 @@ fn min_blur_then_smooth(
         input: picked_plane,
         output: blurred_plane,
     };
-    smooth(client, &sizing, smooth_planes, Smooth::Binomial);
+    smooth(client, smooth_planes, Smooth::Binomial)?;
 
-    blurred
+    Ok(blurred)
 }
 
 /// Runs havsfunc's YAHR on one f32 plane, limiting its detail to the detail of its warped self.
 fn yahr(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     min_blur_chain: &BinomialChain,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     params: &YahrParams,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
 
-    let blurred = min_blur_then_smooth(client, context, min_blur_chain, input);
+    let blurred = min_blur_then_smooth(client, context, min_blur_chain, input)?;
     let blurred_plane = blurred.plane();
     let detail = Scratch::new::<f32>(context, width, height);
     let detail_plane = detail.plane();
@@ -167,14 +166,14 @@ fn yahr(
         second: blurred_plane,
         output: detail_plane,
     };
-    difference(client, &sizing, detail_planes);
+    difference(client, detail_planes)?;
 
     let warped = Scratch::new::<f32>(context, width, height);
     let warped_plane = warped.plane();
     let warp_params = params.warp_params();
-    padded_warp(client, context, input, warped_plane, &warp_params);
+    padded_warp(client, context, input, warped_plane, &warp_params)?;
 
-    let warped_blurred = min_blur_then_smooth(client, context, min_blur_chain, warped_plane);
+    let warped_blurred = min_blur_then_smooth(client, context, min_blur_chain, warped_plane)?;
     let warped_blurred_plane = warped_blurred.plane();
     let warped_detail = Scratch::new::<f32>(context, width, height);
     let warped_detail_plane = warped_detail.plane();
@@ -183,7 +182,7 @@ fn yahr(
         second: warped_blurred_plane,
         output: warped_detail_plane,
     };
-    difference(client, &sizing, warped_detail_planes);
+    difference(client, warped_detail_planes)?;
 
     let limited = Scratch::new::<f32>(context, width, height);
     let limited_plane = limited.plane();
@@ -192,7 +191,7 @@ fn yahr(
         reference: warped_detail_plane,
         output: limited_plane,
     };
-    repair(client, &sizing, limit_planes, RepairMode::Thirteen);
+    repair(client, limit_planes, RepairMode::Thirteen)?;
 
     let combine_planes = YahrPlanes {
         clip: input,
@@ -200,7 +199,7 @@ fn yahr(
         limited: limited_plane,
         output,
     };
-    yahr_combine(client, &sizing, combine_planes);
+    yahr_combine(client, combine_planes)
 }
 
 fn not_frames() -> StageError {
@@ -305,7 +304,7 @@ impl FilterDefinition for Yahr {
         let selected = selected_planes(STAGE, args.planes.as_deref(), input.layout, PlaneDefault::First)?;
 
         let client = context.client().clone();
-        let min_blur_chain = BinomialChain::new(&client, 2);
+        let min_blur_chain = BinomialChain::new(&client, 2).map_err(|error| gpu_error(STAGE, error))?;
 
         let codes = CodeValues::new(&input, SampleFormat::F32);
         let planewise = Planewise {
@@ -327,7 +326,7 @@ impl FilterDefinition for Yahr {
 
 /// Runs `dehalo/yahr` on every selected plane of a frame.
 struct Cleaner {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     params: YahrParams,
     min_blur_chain: BinomialChain,
@@ -348,9 +347,8 @@ impl PlaneFilter for Cleaner {
             input,
             output,
             &self.params,
-        );
-
-        Ok(())
+        )
+        .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

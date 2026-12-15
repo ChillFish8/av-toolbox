@@ -42,12 +42,13 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -69,11 +70,11 @@ use super::alpha::{
 use crate::bits::bits_of;
 use crate::checks::{accepts_integer_or_f32_frames, at_least, between_f32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "dehalo/fine";
 
@@ -196,16 +197,15 @@ pub(crate) fn fine_params(args: &FineArgs, sample: SampleFormat) -> Result<FineP
 
 /// Runs a chain of maximum or minimum passes from `input` into `output`, through two scratch planes.
 fn expand_into(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     passes: &[Shape],
     which: Extreme,
-) {
+) -> Result<(), GpuError> {
     debug_assert!(!passes.is_empty());
 
-    let sizing = Sizing(context);
     let width = input.width();
     let height = input.height();
     let first = Scratch::new::<f32>(context, width, height);
@@ -228,22 +228,23 @@ fn expand_into(
             input: source,
             output: target,
         };
-        extreme(client, &sizing, planes, which, *shape);
+        extreme(client, planes, which, *shape)?;
         source = target;
     }
+
+    Ok(())
 }
 
 /// Runs `dehalo/fine` on one f32 plane.
 fn fine_dehalo(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     tables: &AlphaTables,
     shrink_blur: &Separable,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     params: &FineParams,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let peak = params.alpha.peak();
@@ -251,7 +252,7 @@ fn fine_dehalo(
 
     let dehaloed = Scratch::new::<f32>(context, width, height);
     let dehaloed_plane = dehaloed.plane();
-    dehalo_alpha(client, context, tables, input, dehaloed_plane, &params.alpha);
+    dehalo_alpha(client, context, tables, input, dehaloed_plane, &params.alpha)?;
 
     let mut contrasharpened_scratch = None;
     if params.contra > 0.0 {
@@ -261,7 +262,7 @@ fn fine_dehalo(
             input: dehaloed_plane,
             output: blurred_plane,
         };
-        smooth(client, &sizing, blur_planes, Smooth::Binomial);
+        smooth(client, blur_planes, Smooth::Binomial)?;
 
         let median_plane_scratch = Scratch::new::<f32>(context, width, height);
         let median_plane = median_plane_scratch.plane();
@@ -269,7 +270,7 @@ fn fine_dehalo(
             input: blurred_plane,
             output: median_plane,
         };
-        median(client, &sizing, median_planes, 2);
+        median(client, median_planes, 2)?;
 
         let first = Scratch::new::<f32>(context, width, height);
         let first_plane = first.plane();
@@ -278,7 +279,7 @@ fn fine_dehalo(
             reference: median_plane,
             output: first_plane,
         };
-        repair(client, &sizing, first_repair_planes, RepairMode::One);
+        repair(client, first_repair_planes, RepairMode::One)?;
 
         let repaired = Scratch::new::<f32>(context, width, height);
         let repaired_plane = repaired.plane();
@@ -287,7 +288,7 @@ fn fine_dehalo(
             reference: first_plane,
             output: repaired_plane,
         };
-        repair(client, &sizing, second_repair_planes, RepairMode::One);
+        repair(client, second_repair_planes, RepairMode::One)?;
 
         let contrasharpened = Scratch::new::<f32>(context, width, height);
         let contrasharpened_plane = contrasharpened.plane();
@@ -298,7 +299,7 @@ fn fine_dehalo(
             clip: input,
             output: contrasharpened_plane,
         };
-        contrasharpen(client, &sizing, contrast_planes, params.contra);
+        contrasharpen(client, contrast_planes, params.contra)?;
 
         contrasharpened_scratch = Some(contrasharpened);
     }
@@ -314,7 +315,7 @@ fn fine_dehalo(
         input,
         output: edges_plane,
     };
-    prewitt(client, &sizing, edge_planes, peak);
+    prewitt(client, edge_planes, peak)?;
 
     let strong = Scratch::new::<f32>(context, width, height);
     let strong_plane = strong.plane();
@@ -324,14 +325,7 @@ fn fine_dehalo(
         input: edges_plane,
         output: strong_plane,
     };
-    ramp(
-        client,
-        &sizing,
-        strong_ramp_planes,
-        strong_low,
-        strong_range,
-        peak,
-    );
+    ramp(client, strong_ramp_planes, strong_low, strong_range, peak)?;
 
     let light = Scratch::new::<f32>(context, width, height);
     let light_plane = light.plane();
@@ -341,7 +335,7 @@ fn fine_dehalo(
         input: edges_plane,
         output: light_plane,
     };
-    ramp(client, &sizing, light_ramp_planes, light_low, light_range, peak);
+    ramp(client, light_ramp_planes, light_low, light_range, peak)?;
 
     let rectangle = expansion_passes(across, down, Expansion::Rectangle);
     let large = Scratch::new::<f32>(context, width, height);
@@ -353,7 +347,7 @@ fn fine_dehalo(
         large_plane,
         &rectangle,
         Extreme::Maximum,
-    );
+    )?;
 
     let ellipse = expansion_passes(across, down, Expansion::Ellipse);
     let grown = Scratch::new::<f32>(context, width, height);
@@ -365,7 +359,7 @@ fn fine_dehalo(
         grown_plane,
         &ellipse,
         Extreme::Maximum,
-    );
+    )?;
 
     let brightened = Scratch::new::<f32>(context, width, height);
     let brightened_plane = brightened.plane();
@@ -373,7 +367,7 @@ fn fine_dehalo(
         input: grown_plane,
         output: brightened_plane,
     };
-    scale_values(client, &sizing, brighten_planes, 4.0, peak);
+    scale_values(client, brighten_planes, 4.0, peak)?;
 
     let thinned = Scratch::new::<f32>(context, width, height);
     let thinned_plane = thinned.plane();
@@ -384,7 +378,7 @@ fn fine_dehalo(
         thinned_plane,
         &ellipse,
         Extreme::Minimum,
-    );
+    )?;
 
     let shrink = Scratch::new::<f32>(context, width, height);
     let shrink_plane = shrink.plane();
@@ -392,7 +386,7 @@ fn fine_dehalo(
         input: thinned_plane,
         output: shrink_plane,
     };
-    shrink_blur.apply_as(client, &sizing, shrink_planes, Edge::Reflect, Storage::F32);
+    shrink_blur.apply_as(client, shrink_planes, Edge::Reflect, Storage::F32)?;
 
     let band = Scratch::new::<f32>(context, width, height);
     let band_plane = band.plane();
@@ -402,14 +396,7 @@ fn fine_dehalo(
         shrink: shrink_plane,
         output: band_plane,
     };
-    outside_mask(
-        client,
-        &sizing,
-        outside_planes,
-        params.excl,
-        params.edgeproc,
-        peak,
-    );
+    outside_mask(client, outside_planes, params.excl, params.edgeproc, peak)?;
 
     let blurred_band = Scratch::new::<f32>(context, width, height);
     let blurred_band_plane = blurred_band.plane();
@@ -417,7 +404,7 @@ fn fine_dehalo(
         input: band_plane,
         output: blurred_band_plane,
     };
-    smooth(client, &sizing, blurred_band_planes, Smooth::Box);
+    smooth(client, blurred_band_planes, Smooth::Box)?;
 
     let outside = Scratch::new::<f32>(context, width, height);
     let outside_plane = outside.plane();
@@ -425,7 +412,7 @@ fn fine_dehalo(
         input: blurred_band_plane,
         output: outside_plane,
     };
-    scale_values(client, &sizing, outside_scale_planes, 2.0, peak);
+    scale_values(client, outside_scale_planes, 2.0, peak)?;
 
     let merge_planes = MergePlanes {
         clip: input,
@@ -433,7 +420,7 @@ fn fine_dehalo(
         mask: outside_plane,
         output,
     };
-    merge_masked(client, &sizing, merge_planes, peak);
+    merge_masked(client, merge_planes, peak)
 }
 
 fn not_frames() -> StageError {
@@ -557,7 +544,8 @@ impl FilterDefinition for Fine {
                 return Err(missing_dimensions(*channel));
             };
             let sizes = checked_alpha_sizes(STAGE, *channel, width, height, &params.alpha)?;
-            let plane_tables = AlphaTables::new(&client, width, height, &sizes);
+            let plane_tables =
+                AlphaTables::new(&client, width, height, &sizes).map_err(|error| gpu_error(STAGE, error))?;
             tables.push(Some(plane_tables));
         }
 
@@ -568,7 +556,8 @@ impl FilterDefinition for Fine {
             selected,
             codes,
         };
-        let shrink_blur = Separable::new(&client, &SHRINK_WEIGHTS);
+        let shrink_blur =
+            Separable::new(&client, &SHRINK_WEIGHTS).map_err(|error| gpu_error(STAGE, error))?;
         let dehaloer = FineDehaloer {
             client,
             planewise,
@@ -583,7 +572,7 @@ impl FilterDefinition for Fine {
 
 /// Runs `dehalo/fine` on every selected plane of a frame.
 struct FineDehaloer {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     params: FineParams,
     /// One set of tables per plane, for the selected planes only.
@@ -617,9 +606,8 @@ impl PlaneFilter for FineDehaloer {
             input,
             output,
             &self.params,
-        );
-
-        Ok(())
+        )
+        .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

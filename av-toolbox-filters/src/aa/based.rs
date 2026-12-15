@@ -40,13 +40,13 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
     FrameLayout,
+    GpuClient,
     Mask,
     Offered,
     OutputFormats,
@@ -75,6 +75,7 @@ use crate::bits::bits_of;
 use crate::checks::{between_f32, between_u32};
 use crate::cnn::{PrecisionName, checked_precision};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -88,7 +89,6 @@ use crate::masked::{
 };
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 const STAGE: &str = "aa/based";
 
@@ -465,13 +465,13 @@ struct Halving {
 }
 
 impl Halving {
-    fn new(client: &Client, width: u32, height: u32) -> Self {
+    fn new(client: &GpuClient, width: u32, height: u32) -> Result<Self, StageError> {
         let across_taps = centred_taps(2 * width, width, &Kernel::Box);
         let down_taps = centred_taps(2 * height, height, &Kernel::Box);
-        let across = upload(client, &across_taps);
-        let down = upload(client, &down_taps);
+        let across = upload(client, &across_taps).map_err(|error| gpu_error(STAGE, error))?;
+        let down = upload(client, &down_taps).map_err(|error| gpu_error(STAGE, error))?;
 
-        Self { across, down }
+        Ok(Self { across, down })
     }
 }
 
@@ -484,23 +484,23 @@ struct TurnedClips {
 impl TurnedClips {
     /// Transposes `supersampled`, keeping `mclip`, the clip already transposed.
     fn new(
-        client: &Client,
+        client: &GpuClient,
         context: &FrameContext,
         supersampled: DevicePlane<'_>,
         mclip: Option<Scratch>,
-    ) -> Self {
-        let sizing = Sizing(context);
+    ) -> Result<Self, StageError> {
         let width = supersampled.width();
         let height = supersampled.height();
 
         let turned_supersampled = Scratch::new::<f32>(context, height, width);
         let turned_supersampled_plane = turned_supersampled.plane();
-        transpose(client, &sizing, supersampled, turned_supersampled_plane);
+        transpose(client, supersampled, turned_supersampled_plane)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
-        Self {
+        Ok(Self {
             supersampled: turned_supersampled,
             mclip,
-        }
+        })
     }
 
     fn clips(&self) -> Eedi3DeviceClips<'_> {
@@ -516,7 +516,7 @@ impl TurnedClips {
 
 /// Everything `aa/based` settles at build, which runs its chain on a luma plane of one size.
 pub(crate) struct BasedChain {
-    client: Client,
+    client: GpuClient,
     supersampler: Supersampler,
     settings: Eedi3Settings,
     direction: Direction,
@@ -547,7 +547,7 @@ impl BasedChain {
         let settings = Eedi3Settings::new(arguments, bits);
         let threshold = prewitt_threshold(args.mask_thr, bits);
         let keep = (args.pscale != 1.0).then_some(1.0 - args.pscale);
-        let halving = Halving::new(&client, width, height);
+        let halving = Halving::new(&client, width, height)?;
         let peak = ((1u32 << bits) - 1) as f32;
 
         Ok(Self {
@@ -582,7 +582,7 @@ impl BasedChain {
         let turned_mclip_plane = turned_mclip.as_ref().map(Scratch::plane);
 
         let mask_peak = match planes.edges {
-            Some(edges) => self.prepare_mask(context, planes.luma, edges, turned_mclip_plane),
+            Some(edges) => self.prepare_mask(context, planes.luma, edges, turned_mclip_plane)?,
             None => self.peak,
         };
 
@@ -596,26 +596,25 @@ impl BasedChain {
             mclip,
             turned_mclip,
             planes.antialiased,
-        );
+        )?;
 
         if self.postfilter {
             let blended = Scratch::new::<f32>(context, width, height);
             let blended_plane = blended.plane();
 
-            self.downscale(context, &planes, blended_plane);
-            self.postfilter(context, planes.luma, blended_plane, planes.merged);
+            self.downscale(context, &planes, blended_plane)?;
+            self.postfilter(context, planes.luma, blended_plane, planes.merged)?;
         } else {
-            self.downscale(context, &planes, planes.merged);
+            self.downscale(context, &planes, planes.merged)?;
         }
 
         if let Some(edges) = planes.edges {
-            let sizing = Sizing(context);
             let merge_planes = MergePlanes {
                 input: planes.luma,
                 filtered: planes.merged,
                 weight: edges.mask,
             };
-            merge(&self.client, &sizing, merge_planes, mask_peak);
+            merge(&self.client, merge_planes, mask_peak).map_err(|error| gpu_error(STAGE, error))?;
         }
 
         Ok(())
@@ -630,30 +629,36 @@ impl BasedChain {
         luma: DevicePlane<'_>,
         edges: EdgePlanes<'_>,
         turned: Option<DevicePlane<'_>>,
-    ) -> f32 {
-        let sizing = Sizing(context);
-
+    ) -> Result<f32, StageError> {
         let mask_peak = if edges.bound {
             MASK_PEAK
         } else {
-            self.build_mask(context, luma, edges.mask);
+            self.build_mask(context, luma, edges.mask)?;
             self.peak
         };
 
         match turned {
             Some(turned) => {
-                double_mclip_turned(&self.client, &sizing, edges.mask, edges.mclip, turned, mask_peak);
+                double_mclip_turned(&self.client, edges.mask, edges.mclip, turned, mask_peak)
+                    .map_err(|error| gpu_error(STAGE, error))?;
             },
-            None => double_mclip(&self.client, &sizing, edges.mask, edges.mclip, mask_peak),
+            None => {
+                double_mclip(&self.client, edges.mask, edges.mclip, mask_peak)
+                    .map_err(|error| gpu_error(STAGE, error))?;
+            },
         }
 
-        mask_peak
+        Ok(mask_peak)
     }
 
     /// Writes the Prewitt binarize of `luma`, widened by a 3x3 maximum and softened by a 3x3 box, into
     /// `mask`.
-    fn build_mask(&self, context: &FrameContext, luma: DevicePlane<'_>, mask: DevicePlane<'_>) {
-        let sizing = Sizing(context);
+    fn build_mask(
+        &self,
+        context: &FrameContext,
+        luma: DevicePlane<'_>,
+        mask: DevicePlane<'_>,
+    ) -> Result<(), StageError> {
         let width = luma.width();
         let height = luma.height();
         let binarized = Scratch::new::<f32>(context, width, height);
@@ -661,26 +666,21 @@ impl BasedChain {
         let binarized_plane = binarized.plane();
         let widened_plane = widened.plane();
 
-        binarize_prewitt(
-            &self.client,
-            &sizing,
-            luma,
-            binarized_plane,
-            self.threshold,
-            self.peak,
-        );
+        binarize_prewitt(&self.client, luma, binarized_plane, self.threshold, self.peak)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let maximum = NeighbourPlanes {
             input: binarized_plane,
             output: widened_plane,
         };
-        extreme(&self.client, &sizing, maximum, Extreme::Maximum, Shape::Square);
+        extreme(&self.client, maximum, Extreme::Maximum, Shape::Square)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let softened = NeighbourPlanes {
             input: widened_plane,
             output: mask,
         };
-        smooth(&self.client, &sizing, softened, Smooth::Box);
+        smooth(&self.client, softened, Smooth::Box).map_err(|error| gpu_error(STAGE, error))
     }
 
     /// Runs EEDI3 on `supersampled` into `output`, with `supersampled` as its `sclip`.
@@ -694,7 +694,7 @@ impl BasedChain {
         mclip: Option<DevicePlane<'_>>,
         turned_mclip: Option<Scratch>,
         output: DevicePlane<'_>,
-    ) {
+    ) -> Result<(), StageError> {
         let vertical = Eedi3FieldPass {
             client: &self.client,
             settings: self.settings,
@@ -704,10 +704,12 @@ impl BasedChain {
             },
         };
 
-        let turned = self
-            .direction
-            .runs_horizontally()
-            .then(|| TurnedClips::new(&self.client, context, supersampled, turned_mclip));
+        let turned = if self.direction.runs_horizontally() {
+            let clips = TurnedClips::new(&self.client, context, supersampled, turned_mclip)?;
+            Some(clips)
+        } else {
+            None
+        };
         let horizontal_clips = match &turned {
             Some(turned) => turned.clips(),
             None => Eedi3DeviceClips::default(),
@@ -726,18 +728,22 @@ impl BasedChain {
             supersampled,
             output,
             self.direction,
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))
     }
 
     /// Halves the anti-aliased plane into `output`, putting back `1 - pscale` of what supersampling
     /// changed.
-    fn downscale(&self, context: &FrameContext, planes: &BasedPlanes<'_>, output: DevicePlane<'_>) {
+    fn downscale(
+        &self,
+        context: &FrameContext,
+        planes: &BasedPlanes<'_>,
+        output: DevicePlane<'_>,
+    ) -> Result<(), StageError> {
         let Some(keep) = self.keep else {
-            self.halve(context, planes.antialiased, output);
-            return;
+            return self.halve(context, planes.antialiased, output);
         };
 
-        let sizing = Sizing(context);
         let width = output.width();
         let height = output.height();
         let halved = Scratch::new::<f32>(context, width, height);
@@ -745,22 +751,19 @@ impl BasedChain {
         let halved_plane = halved.plane();
         let down_plane = down.plane();
 
-        self.halve(context, planes.antialiased, halved_plane);
-        self.halve(context, planes.supersampled, down_plane);
-        pscale_blend(
-            &self.client,
-            &sizing,
-            halved_plane,
-            planes.luma,
-            down_plane,
-            output,
-            keep,
-        );
+        self.halve(context, planes.antialiased, halved_plane)?;
+        self.halve(context, planes.supersampled, down_plane)?;
+        pscale_blend(&self.client, halved_plane, planes.luma, down_plane, output, keep)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 
     /// Averages each 2x2 block of `input` into `output`.
-    fn halve(&self, context: &FrameContext, input: DevicePlane<'_>, output: DevicePlane<'_>) {
-        let sizing = Sizing(context);
+    fn halve(
+        &self,
+        context: &FrameContext,
+        input: DevicePlane<'_>,
+        output: DevicePlane<'_>,
+    ) -> Result<(), StageError> {
         let rows = Scratch::new::<f32>(context, output.width(), input.height());
         let rows_plane = rows.plane();
         let planes = ResizePlanes {
@@ -769,13 +772,8 @@ impl BasedChain {
             output,
         };
 
-        apply_float(
-            &self.client,
-            &sizing,
-            planes,
-            &self.halving.across,
-            &self.halving.down,
-        );
+        apply_float(&self.client, planes, &self.halving.across, &self.halving.down)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 
     /// Writes the median of `blended`, `luma` and the bilateral of `blended` against `luma` into
@@ -786,8 +784,7 @@ impl BasedChain {
         luma: DevicePlane<'_>,
         blended: DevicePlane<'_>,
         output: DevicePlane<'_>,
-    ) {
-        let sizing = Sizing(context);
+    ) -> Result<(), StageError> {
         let smoothed = Scratch::new::<f32>(context, luma.width(), luma.height());
         let smoothed_plane = smoothed.plane();
 
@@ -801,9 +798,10 @@ impl BasedChain {
             sigma_r: SIGMA_R,
             peak: self.peak,
         };
-        bilateral(&self.client, &sizing, planes, settings);
+        bilateral(&self.client, planes, settings).map_err(|error| gpu_error(STAGE, error))?;
 
-        median_of_three(&self.client, &sizing, blended, luma, smoothed_plane, output);
+        median_of_three(&self.client, blended, luma, smoothed_plane, output)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

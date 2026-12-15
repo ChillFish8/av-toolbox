@@ -14,12 +14,13 @@ use av_toolbox_cubek::aa::{SangnomPlanes, sangnom_aaf, sangnom_field, sangnom_ma
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -33,6 +34,7 @@ use crate::aa::direction::{Direction, FieldPass, checked_dimensions, run_directi
 use crate::bits::bits_of;
 use crate::checks::between_u32;
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -47,7 +49,6 @@ use crate::masked::{
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "aa/sangnom";
 
@@ -202,28 +203,33 @@ impl FilterDefinition for Sangnom {
 
 /// One SangNom field pass at one plane's bit depth.
 pub(crate) struct SangnomPass<'a> {
-    pub(crate) client: &'a Client,
+    pub(crate) client: &'a GpuClient,
     pub(crate) aaf: f32,
     pub(crate) max: f32,
 }
 
 impl FieldPass for SangnomPass<'_> {
-    fn run(&self, context: &FrameContext, input: DevicePlane<'_>, output: DevicePlane<'_>, offset: u32) {
+    fn run(
+        &self,
+        context: &FrameContext,
+        input: DevicePlane<'_>,
+        output: DevicePlane<'_>,
+        offset: u32,
+    ) -> Result<(), GpuError> {
         let bytes = sangnom_scratch(input.width(), input.height());
         let smoothed = context.scratch(bytes);
         let planes = SangnomPlanes {
             input,
             output,
-            smoothed: smoothed.handle(),
+            smoothed: smoothed.gpu_buffer(),
         };
-        let sizing = Sizing(context);
-        sangnom_field(self.client, &sizing, planes, offset, self.aaf, self.max);
+        sangnom_field(self.client, planes, offset, self.aaf, self.max)
     }
 }
 
 /// Runs `aa/sangnom` on every selected plane of a frame.
 struct Antialiaser {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     direction: Direction,
     aaf: f32,
@@ -244,9 +250,8 @@ impl PlaneFilter for Antialiaser {
             max: self.max,
         };
 
-        run_direction(&self.client, context, &pass, &pass, input, output, self.direction);
-
-        Ok(())
+        run_direction(&self.client, context, &pass, &pass, input, output, self.direction)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

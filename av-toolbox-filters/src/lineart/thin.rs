@@ -18,11 +18,11 @@ use av_toolbox_cubek::warp::{BlurKind, WarpParams};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
+    GpuClient,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -36,6 +36,7 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::{between_f32, between_i32, between_u32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -51,7 +52,6 @@ use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "lineart/thin";
 
@@ -243,7 +243,7 @@ impl FilterDefinition for Thin {
 
 /// Runs `lineart/thin` on every selected plane of a frame.
 struct Thinner {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     settings: ThinSettings,
     steps: Vec<Step>,
@@ -252,7 +252,7 @@ struct Thinner {
 /// Warps one plane. With `built_in_mask` set, the warped plane is merged over the input by a mask of
 /// the plane's lines.
 struct ThinPass<'a> {
-    client: &'a Client,
+    client: &'a GpuClient,
     settings: &'a ThinSettings,
     steps: &'a [Step],
     built_in_mask: bool,
@@ -266,7 +266,8 @@ impl PlaneFilter for ThinPass<'_> {
         input: DevicePlane<'_>,
         output: DevicePlane<'_>,
     ) -> Result<(), StageError> {
-        padded_warp(self.client, context, input, output, &self.settings.warp);
+        padded_warp(self.client, context, input, output, &self.settings.warp)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         if !self.built_in_mask {
             return Ok(());
@@ -274,7 +275,6 @@ impl PlaneFilter for ThinPass<'_> {
 
         let width = input.width();
         let height = input.height();
-        let sizing = Sizing(context);
         let peak = self.settings.peak;
 
         let magnitude = Scratch::new::<f32>(context, width, height);
@@ -289,29 +289,29 @@ impl PlaneFilter for ThinPass<'_> {
             output: magnitude_plane,
         };
         let limits = EdgeLimits::open(peak);
-        edges(self.client, &sizing, edge_planes, Operator::Prewitt, limits);
+        edges(self.client, edge_planes, Operator::Prewitt, limits)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let binary_planes = NeighbourPlanes {
             input: magnitude_plane,
             output: binary_plane,
         };
-        binarize(self.client, &sizing, binary_planes, self.settings.threshold, peak);
+        binarize(self.client, binary_planes, self.settings.threshold, peak)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let chain_planes = ChainPlanes {
             input: binary_plane,
             scratch: magnitude_plane,
             output: mask_plane,
         };
-        chain(self.client, &sizing, chain_planes, self.steps);
+        chain(self.client, chain_planes, self.steps).map_err(|error| gpu_error(STAGE, error))?;
 
         let merge_planes = MergePlanes {
             input,
             filtered: output,
             weight: mask_plane,
         };
-        merge(self.client, &sizing, merge_planes, peak);
-
-        Ok(())
+        merge(self.client, merge_planes, peak).map_err(|error| gpu_error(STAGE, error))
     }
 }
 

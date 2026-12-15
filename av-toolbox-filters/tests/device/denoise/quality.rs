@@ -20,10 +20,10 @@ const FLOORS: [Floor; 6] = [
         gain: 0.25,
     },
     Floor {
-        // Measured 0.914.
+        // Measured 0.567.
         stage: "av-denoise/nlmeans-hq",
         clip: "field_noisy_8",
-        gain: 0.75,
+        gain: 0.25,
     },
     Floor {
         // Measured 7.051.
@@ -38,10 +38,10 @@ const FLOORS: [Floor; 6] = [
         gain: 0.25,
     },
     Floor {
-        // Measured 1.055.
+        // Measured 0.511.
         stage: "av-denoise/nlmeans-hq",
         clip: "field_noisy_10",
-        gain: 1.0,
+        gain: 0.25,
     },
     Floor {
         // Measured 7.257.

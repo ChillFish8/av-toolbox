@@ -44,9 +44,9 @@ fn interlaced(width: u32, height: u32) -> FrameFormat {
 fn produces(value: serde_json::Value, input: FrameFormat) -> Result<OutputFormats, StageError> {
     let accelerator = default_accelerators()[0];
     let capabilities = Capabilities::builder(accelerator)
-        .plane_size(32, 32)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
+        .subgroup_size(32)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
         .build();
     let parsed = args(value);
     let chosen = [Some(StreamFormat::Frames(input))];

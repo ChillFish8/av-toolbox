@@ -23,9 +23,7 @@ use av_toolbox_cubek::testing::{
     transposed_plane,
 };
 use av_toolbox_filters::testing::{BasedPlanes, EdgePlanes, based_stages};
-use av_toolbox_gpu::{BuildContext, BuildTask, Depth, SampleFormat};
-use cubecl::prelude::CubeElement;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{BuildContext, BuildTask, Depth, GpuBuffer, SampleFormat};
 use serde_json::json;
 
 use super::{grey, largest_vertical_step, one_sample_diagonal, yuv420};
@@ -203,27 +201,23 @@ struct ChainRun {
     args: serde_json::Value,
 }
 
-/// A plane of f32 samples over `handle`, asserting `handle` holds `width * height` of them.
-fn plane(handle: &Handle, width: u32, height: u32) -> DevicePlane<'_> {
+/// A plane of f32 samples over `buffer`, asserting `buffer` holds `width * height` of them.
+fn plane(buffer: &GpuBuffer, width: u32, height: u32) -> DevicePlane<'_> {
     let needed = width as u64 * height as u64 * size_of::<f32>() as u64;
-    let held = handle.size_in_used();
+    let held = buffer.bytes();
     assert!(
         held >= needed,
-        "the handle holds {held} bytes, expected at least {needed} for {width}x{height}"
+        "the buffer holds {held} bytes, expected at least {needed} for {width}x{height}"
     );
 
-    // Safety: the assert above checks `handle` holds `width * height` f32 samples.
-    unsafe { DevicePlane::new(handle, width, height) }
+    DevicePlane::whole(buffer, width, height)
 }
 
-fn read_f32(build: &BuildContext, handle: &Handle) -> Vec<f32> {
-    let owned = handle.clone();
-    let bytes = build
+fn read_f32(build: &BuildContext, buffer: &GpuBuffer) -> Vec<f32> {
+    build
         .client()
-        .read_one(owned)
-        .expect("the device should hand back the plane");
-
-    f32::from_bytes(&bytes).to_vec()
+        .read::<f32>(buffer)
+        .expect("the device should hand back the plane")
 }
 
 impl BuildTask for ChainRun {
@@ -233,22 +227,22 @@ impl BuildTask for ChainRun {
         let client = build.client();
         let width = self.width;
         let height = self.height;
-        let bytes = (width * height) as usize * size_of::<f32>();
+        let bytes = (width * height) as u64 * size_of::<f32>() as u64;
         let doubled_bytes = 4 * bytes;
 
-        let luma_bytes = f32::as_bytes(&self.luma);
-        let luma = client.create_from_slice(luma_bytes);
-        let supersampled = client.empty(doubled_bytes);
-        let antialiased = client.empty(doubled_bytes);
-        let merged = client.empty(bytes);
+        let luma_bytes: &[u8] = bytemuck::cast_slice(&self.luma);
+        let luma = client.upload(luma_bytes).expect("luma should upload");
+        let supersampled = client.alloc(doubled_bytes).expect("supersampled should allocate");
+        let antialiased = client.alloc(doubled_bytes).expect("antialiased should allocate");
+        let merged = client.alloc(bytes).expect("merged should allocate");
         let mask = match &self.bound {
             Some(values) => {
-                let mask_bytes = f32::as_bytes(values);
-                client.create_from_slice(mask_bytes)
+                let mask_bytes: &[u8] = bytemuck::cast_slice(values);
+                client.upload(mask_bytes).expect("mask should upload")
             },
-            None => client.empty(bytes),
+            None => client.alloc(bytes).expect("mask should allocate"),
         };
-        let mclip = client.empty(doubled_bytes);
+        let mclip = client.alloc(doubled_bytes).expect("mclip should allocate");
 
         let edges = self.edge_mask.then(|| EdgePlanes {
             mask: plane(&mask, width, height),

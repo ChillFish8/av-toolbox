@@ -26,7 +26,6 @@ use av_toolbox_cubek::matrix::{
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     ColourInfo,
     ColourRange,
     DeviceSide,
@@ -35,6 +34,7 @@ use av_toolbox_gpu::{
     FrameContext,
     FrameFormat,
     FrameLayout,
+    GpuClient,
     Matrix as StreamMatrix,
     Offered,
     OutputFormats,
@@ -50,8 +50,8 @@ use serde::Deserialize;
 
 use crate::bits::sample_kind;
 use crate::checks::accepts_integer_or_f32_frames;
+use crate::dispatch::gpu_error;
 use crate::scratch::device_plane;
-use crate::sizing::Sizing;
 
 const STAGE: &str = "resample/matrix";
 
@@ -387,7 +387,7 @@ impl FilterDefinition for Matrix {
 
         let client = context.client().clone();
         let affine = planned.conversion.affine();
-        let values = upload_affine(&client, &affine);
+        let values = upload_affine(&client, &affine).map_err(|error| gpu_error(STAGE, error))?;
         let converter = MatrixConverter {
             client,
             input,
@@ -402,7 +402,7 @@ impl FilterDefinition for Matrix {
 
 /// Converts every frame of a clip through one affine map.
 struct MatrixConverter {
-    client: Client,
+    client: GpuClient,
     input: FrameFormat,
     output: FrameFormat,
     conversion: MatrixConversion,
@@ -430,13 +430,8 @@ fn frame_planes<'a>(frame: &'a Frame, format: &FrameFormat) -> Result<[&'a Plane
 }
 
 /// The planes as device planes.
-///
-/// # Safety
-///
-/// Every plane must hold samples of the format the conversion reads or writes it as.
-unsafe fn device_planes<'a>(planes: [&'a Plane; 3]) -> [DevicePlane<'a>; 3] {
-    // Safety: the caller guarantees the element type, and a plane holds `width * height` of them.
-    planes.map(|plane| unsafe { device_plane(plane) })
+fn device_planes<'a>(planes: [&'a Plane; 3]) -> [DevicePlane<'a>; 3] {
+    planes.map(device_plane)
 }
 
 impl StageInstance for MatrixConverter {}
@@ -452,15 +447,11 @@ impl Filter for MatrixConverter {
         let sources = frame_planes(&input, &self.input)?;
         let targets = frame_planes(&output, &self.output)?;
 
-        // Safety: both frames are in the formats the converter was built for, so their planes hold
-        // the samples `self.conversion` reads and writes.
-        let inputs = unsafe { device_planes(sources) };
-
-        // Safety: as above.
-        let outputs = unsafe { device_planes(targets) };
+        let inputs = device_planes(sources);
+        let outputs = device_planes(targets);
         let planes = MatrixPlanes { inputs, outputs };
-        let sizing = Sizing(context);
-        convert(&self.client, &sizing, planes, &self.conversion, &self.values);
+        convert(&self.client, planes, &self.conversion, &self.values)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok(vec![output])
     }

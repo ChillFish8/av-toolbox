@@ -42,12 +42,13 @@ use av_toolbox_cubek::rgvs::{RepairMode, RepairPlanes, repair};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -61,11 +62,11 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::{accepts_integer_or_f32_frames, at_least, between_f32, between_u32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "dering/hq";
 
@@ -222,15 +223,14 @@ enum Step {
 
 /// Runs `steps` from `input` into `output`, through two ping-pong scratch planes.
 fn ping_pong(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     steps: &[Step],
-) {
+) -> Result<(), GpuError> {
     debug_assert!(!steps.is_empty());
 
-    let sizing = Sizing(context);
     let width = input.width();
     let height = input.height();
     let first = Scratch::new::<f32>(context, width, height);
@@ -254,13 +254,15 @@ fn ping_pong(
             output: target,
         };
         match step {
-            Step::Maximum => extreme(client, &sizing, planes, Extreme::Maximum, Shape::Square),
-            Step::Minimum => extreme(client, &sizing, planes, Extreme::Minimum, Shape::Square),
-            Step::Inflate => spread(client, &sizing, planes, Spread::Inflate),
+            Step::Maximum => extreme(client, planes, Extreme::Maximum, Shape::Square)?,
+            Step::Minimum => extreme(client, planes, Extreme::Minimum, Shape::Square)?,
+            Step::Inflate => spread(client, planes, Spread::Inflate)?,
         }
 
         source = target;
     }
+
+    Ok(())
 }
 
 /// The ring mask's outer edge, `mrad` square maximum passes then `msmooth` inflate passes.
@@ -285,14 +287,13 @@ fn inner_steps(minp: u32) -> Vec<Step> {
 
 /// Contrasharpens `min_blurred` against `input`, as deep as `sharp_chain` reaches, into `output`.
 fn contra_sharpen(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     sharp_chain: &BinomialChain,
     input: DevicePlane<'_>,
     min_blurred: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
 
@@ -302,7 +303,7 @@ fn contra_sharpen(
         input: min_blurred,
         output: pre_plane,
     };
-    median(client, &sizing, pre_planes, 1);
+    median(client, pre_planes, 1)?;
 
     let method = Scratch::new::<f32>(context, width, height);
     let method_plane = method.plane();
@@ -310,7 +311,7 @@ fn contra_sharpen(
         input: pre_plane,
         output: method_plane,
     };
-    sharp_chain.apply(client, &sizing, method_planes);
+    sharp_chain.apply(client, method_planes)?;
 
     let sharpened = Scratch::new::<f32>(context, width, height);
     let sharpened_plane = sharpened.plane();
@@ -319,7 +320,7 @@ fn contra_sharpen(
         second: method_plane,
         output: sharpened_plane,
     };
-    difference(client, &sizing, sharpened_diff_planes);
+    difference(client, sharpened_diff_planes)?;
 
     let removed = Scratch::new::<f32>(context, width, height);
     let removed_plane = removed.plane();
@@ -328,7 +329,7 @@ fn contra_sharpen(
         second: min_blurred,
         output: removed_plane,
     };
-    difference(client, &sizing, removed_diff_planes);
+    difference(client, removed_diff_planes)?;
 
     let repaired = Scratch::new::<f32>(context, width, height);
     let repaired_plane = repaired.plane();
@@ -337,7 +338,7 @@ fn contra_sharpen(
         reference: removed_plane,
         output: repaired_plane,
     };
-    repair(client, &sizing, repair_planes, RepairMode::One);
+    repair(client, repair_planes, RepairMode::One)?;
 
     let contra_planes = ContraPlanes {
         smoothed: min_blurred,
@@ -345,20 +346,19 @@ fn contra_sharpen(
         repaired: repaired_plane,
         output,
     };
-    contra_limit(client, &sizing, contra_planes);
+    contra_limit(client, contra_planes)
 }
 
 /// The seed-and-keep hysteresis pass that joins the ring mask's edges, `pm_median` seeding
 /// `pm`'s 8-connected components.
 fn ring_edges(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     pm_median: DevicePlane<'_>,
     pm: DevicePlane<'_>,
     output: DevicePlane<'_>,
     peak: f32,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = pm.width();
     let height = pm.height();
 
@@ -378,19 +378,18 @@ fn ring_edges(
         kept: kept.plane(),
         output,
     };
-    hysteresis(client, &sizing, hysteresis_planes, peak);
+    hysteresis(client, hysteresis_planes, peak)
 }
 
 /// Runs havsfunc's HQDeringmod on one f32 plane.
 fn hq_dering(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     chains: &DeringChains,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     params: &DeringParams,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let peak = params.peak();
@@ -405,7 +404,7 @@ fn hq_dering(
         median: min_median.plane(),
         output: min_blurred_plane,
     };
-    min_blur(client, &sizing, min_blur_planes, &chains.min_blur);
+    min_blur(client, min_blur_planes, &chains.min_blur)?;
 
     let smoothed_scratch = chains
         .sharp
@@ -414,7 +413,7 @@ fn hq_dering(
     let smoothed_plane = match &smoothed_scratch {
         Some((scratch, sharp_chain)) => {
             let target = scratch.plane();
-            contra_sharpen(client, context, sharp_chain, input, min_blurred_plane, target);
+            contra_sharpen(client, context, sharp_chain, input, min_blurred_plane, target)?;
 
             target
         },
@@ -432,7 +431,7 @@ fn hq_dering(
                 reference: smoothed_plane,
                 output: target,
             };
-            repair(client, &sizing, repair_planes, *mode);
+            repair(client, repair_planes, *mode)?;
 
             target
         },
@@ -448,7 +447,7 @@ fn hq_dering(
     };
     let thr = params.scale(params.thr);
     let darkthr = params.scale(params.darkthr);
-    limit_filter(client, &sizing, limit_planes, thr, darkthr, params.elast);
+    limit_filter(client, limit_planes, thr, darkthr, params.elast)?;
 
     let edges = Scratch::new::<f32>(context, width, height);
     let edges_plane = edges.plane();
@@ -456,7 +455,7 @@ fn hq_dering(
         input,
         output: edges_plane,
     };
-    prewitt(client, &sizing, edge_planes, peak);
+    prewitt(client, edge_planes, peak)?;
 
     let pm = Scratch::new::<f32>(context, width, height);
     let pm_plane = pm.plane();
@@ -465,7 +464,7 @@ fn hq_dering(
         input: edges_plane,
         output: pm_plane,
     };
-    threshold_mask(client, &sizing, pm_planes, floor, f32::MAX, peak, false);
+    threshold_mask(client, pm_planes, floor, f32::MAX, peak, false)?;
 
     let pm_median = Scratch::new::<f32>(context, width, height);
     let pm_median_plane = pm_median.plane();
@@ -473,11 +472,11 @@ fn hq_dering(
         input: pm_plane,
         output: pm_median_plane,
     };
-    median(client, &sizing, pm_median_planes, 1);
+    median(client, pm_median_planes, 1)?;
 
     let fmask = Scratch::new::<f32>(context, width, height);
     let fmask_plane = fmask.plane();
-    ring_edges(client, context, pm_median_plane, pm_plane, fmask_plane, peak);
+    ring_edges(client, context, pm_median_plane, pm_plane, fmask_plane, peak)?;
 
     let outer_scratch = if params.mrad > 0 || params.msmooth > 0 {
         Some(Scratch::new::<f32>(context, width, height))
@@ -488,7 +487,7 @@ fn hq_dering(
         Some(scratch) => {
             let target = scratch.plane();
             let steps = outer_steps(params.mrad, params.msmooth);
-            ping_pong(client, context, fmask_plane, target, &steps);
+            ping_pong(client, context, fmask_plane, target, &steps)?;
 
             target
         },
@@ -504,7 +503,7 @@ fn hq_dering(
         Some(scratch) => {
             let target = scratch.plane();
             let steps = inner_steps(params.minp);
-            ping_pong(client, context, fmask_plane, target, &steps);
+            ping_pong(client, context, fmask_plane, target, &steps)?;
 
             target
         },
@@ -518,7 +517,7 @@ fn hq_dering(
         inner: inner_plane,
         output: ring_mask_plane,
     };
-    ring_mask(client, &sizing, ring_planes, params.incedge, peak);
+    ring_mask(client, ring_planes, params.incedge, peak)?;
 
     let merge_planes = MergePlanes {
         clip: input,
@@ -526,7 +525,7 @@ fn hq_dering(
         mask: ring_mask_plane,
         output,
     };
-    merge_masked(client, &sizing, merge_planes, peak);
+    merge_masked(client, merge_planes, peak)
 }
 
 fn not_frames() -> StageError {
@@ -639,7 +638,7 @@ impl FilterDefinition for Hq {
             selected,
             codes,
         };
-        let chains = DeringChains::new(&client, &params);
+        let chains = DeringChains::new(&client, &params).map_err(|error| gpu_error(STAGE, error))?;
         let deringer = Deringer {
             client,
             planewise,
@@ -659,21 +658,21 @@ struct DeringChains {
 }
 
 impl DeringChains {
-    fn new(client: &Client, params: &DeringParams) -> Self {
-        let min_blur = BinomialChain::new(client, params.nrmode);
+    fn new(client: &GpuClient, params: &DeringParams) -> Result<Self, GpuError> {
+        let min_blur = BinomialChain::new(client, params.nrmode)?;
         let sharp = if params.sharp > 0 {
-            Some(BinomialChain::new(client, params.sharp))
+            Some(BinomialChain::new(client, params.sharp)?)
         } else {
             None
         };
 
-        Self { min_blur, sharp }
+        Ok(Self { min_blur, sharp })
     }
 }
 
 /// Runs `dering/hq` on every selected plane of a frame.
 struct Deringer {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     params: DeringParams,
     chains: DeringChains,
@@ -687,9 +686,8 @@ impl PlaneFilter for Deringer {
         input: DevicePlane<'_>,
         output: DevicePlane<'_>,
     ) -> Result<(), StageError> {
-        hq_dering(&self.client, context, &self.chains, input, output, &self.params);
-
-        Ok(())
+        hq_dering(&self.client, context, &self.chains, input, output, &self.params)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

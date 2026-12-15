@@ -4,12 +4,12 @@ use av_toolbox_cubek::aa::{Eedi2Settings, Eedi3DeviceClips, Eedi3Settings, sangn
 use av_toolbox_cubek::deinterlace::{BwdifField, BwdifPlanes, bwdif_field};
 use av_toolbox_gpu::{
     Channel,
-    Client,
     Frame,
     FrameContext,
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Plane,
     SampleFormat,
 };
@@ -20,8 +20,8 @@ use crate::aa::eedi3::Eedi3FieldPass;
 use crate::aa::sangnom::SangnomPass;
 use crate::codes::CodeValues;
 use crate::deinterlace::spatial::Predictor;
+use crate::dispatch::gpu_error;
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 fn missing_channel(stage: &str, channel: Channel) -> StageError {
     let message = format!("{stage} was handed a frame missing {channel}");
@@ -50,36 +50,36 @@ pub(crate) fn channel_plane<'a>(
 
 /// Widens `source` into a new f32 scratch plane of code values.
 pub(crate) fn widened_plane(
-    client: &Client,
+    stage: &str,
+    client: &GpuClient,
     context: &FrameContext,
     source: &Plane,
     codes: CodeValues,
     channel: Channel,
-) -> Scratch {
+) -> Result<Scratch, StageError> {
     let (width, height) = source.dimensions();
     let values = Scratch::new::<f32>(context, width, height);
-    let sizing = Sizing(context);
 
-    let source_handle = source.buffer().handle();
-
-    // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-    let source_plane = unsafe { DevicePlane::new(source_handle, width, height) };
+    let source_plane = DevicePlane::from_plane(source);
     let values_plane = values.plane();
 
-    codes.widen(client, &sizing, source_plane, values_plane, channel);
+    codes
+        .widen(client, source_plane, values_plane, channel)
+        .map_err(|error| gpu_error(stage, error))?;
 
-    values
+    Ok(values)
 }
 
 /// Runs `pass` on `current` once for each of `fields`, keeping the rows that field keeps.
 ///
 /// It gives one new plane per field, in the order of `fields`.
 fn run_fields(
+    stage: &str,
     pass: &impl FieldPass,
     context: &FrameContext,
     current: DevicePlane<'_>,
     fields: &[BwdifField],
-) -> Vec<Scratch> {
+) -> Result<Vec<Scratch>, StageError> {
     let width = current.width();
     let height = current.height();
     let outputs: Vec<Scratch> = fields
@@ -95,22 +95,24 @@ fn run_fields(
             (&outputs[1], &outputs[0])
         };
 
-        pass.run_both(context, current, even.plane(), odd.plane());
-        return outputs;
+        pass.run_both(context, current, even.plane(), odd.plane())
+            .map_err(|error| gpu_error(stage, error))?;
+        return Ok(outputs);
     }
 
     for (field, output) in fields.iter().zip(&outputs) {
         let kept = 1 - field.rebuilt;
-        pass.run(context, current, output.plane(), kept);
+        pass.run(context, current, output.plane(), kept)
+            .map_err(|error| gpu_error(stage, error))?;
     }
 
-    outputs
+    Ok(outputs)
 }
 
 /// Rebuilds the planes of interlaced frames the way bwdif does.
 pub(crate) struct FieldRebuilder {
     stage: &'static str,
-    client: Client,
+    client: GpuClient,
     input: FrameFormat,
     predictor: Predictor,
     codes: CodeValues,
@@ -124,7 +126,7 @@ impl FieldRebuilder {
     /// for them.
     pub(crate) fn new(
         stage: &'static str,
-        client: Client,
+        client: GpuClient,
         input: FrameFormat,
         output: SampleFormat,
         predictor: Predictor,
@@ -144,7 +146,7 @@ impl FieldRebuilder {
         }
     }
 
-    pub(crate) fn client(&self) -> &Client {
+    pub(crate) fn client(&self) -> &GpuClient {
         &self.client
     }
 
@@ -153,8 +155,13 @@ impl FieldRebuilder {
     }
 
     /// Widens `source` into a new f32 scratch plane.
-    pub(crate) fn widened(&self, context: &FrameContext, source: &Plane, channel: Channel) -> Scratch {
-        widened_plane(&self.client, context, source, self.codes, channel)
+    pub(crate) fn widened(
+        &self,
+        context: &FrameContext,
+        source: &Plane,
+        channel: Channel,
+    ) -> Result<Scratch, StageError> {
+        widened_plane(self.stage, &self.client, context, source, self.codes, channel)
     }
 
     /// Stores `values` into a new plane of the output's sample format.
@@ -177,15 +184,12 @@ impl FieldRebuilder {
         };
         let target = context.alloc_frame(&plane_format, meta.clone());
         let output = channel_plane(self.stage, &target, Channel::Y)?;
-        let sizing = Sizing(context);
 
-        let target_handle = output.buffer().handle();
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let target_plane = unsafe { DevicePlane::new(target_handle, width, height) };
+        let target_plane = DevicePlane::from_plane(output);
 
         self.codes
-            .store(&self.client, &sizing, device_values, target_plane, channel);
+            .store(&self.client, device_values, target_plane, channel)
+            .map_err(|error| gpu_error(self.stage, error))?;
 
         Ok(output.clone())
     }
@@ -199,9 +203,9 @@ impl FieldRebuilder {
         plane_index: usize,
         current: DevicePlane<'_>,
         fields: &[BwdifField],
-    ) -> Vec<Scratch> {
+    ) -> Result<Vec<Scratch>, StageError> {
         match self.predictor {
-            Predictor::Cubic => Vec::new(),
+            Predictor::Cubic => Ok(Vec::new()),
             Predictor::Eedi2(arguments) => {
                 let layout = self.input.layout;
                 let (across, _) = subsampling_shifts(layout, plane_index);
@@ -211,7 +215,7 @@ impl FieldRebuilder {
                     settings,
                 };
 
-                run_fields(&pass, context, current, fields)
+                run_fields(self.stage, &pass, context, current, fields)
             },
             Predictor::Eedi3(arguments) => {
                 let settings = Eedi3Settings::new(&arguments, self.codes.bits());
@@ -221,7 +225,7 @@ impl FieldRebuilder {
                     clips: Eedi3DeviceClips::default(),
                 };
 
-                run_fields(&pass, context, current, fields)
+                run_fields(self.stage, &pass, context, current, fields)
             },
             Predictor::Sangnom { aa } => {
                 let aaf = sangnom_aaf(aa, self.codes.bits());
@@ -232,7 +236,7 @@ impl FieldRebuilder {
                     max,
                 };
 
-                run_fields(&pass, context, current, fields)
+                run_fields(self.stage, &pass, context, current, fields)
             },
         }
     }
@@ -246,7 +250,7 @@ impl FieldRebuilder {
         context: &FrameContext,
         plane_index: usize,
         current: DevicePlane<'_>,
-    ) -> Vec<Scratch> {
+    ) -> Result<Vec<Scratch>, StageError> {
         let even_kept = BwdifField {
             rebuilt: 1,
             first: true,
@@ -268,14 +272,14 @@ impl FieldRebuilder {
         plane_index: usize,
         current: DevicePlane<'_>,
         kept: u32,
-    ) -> Option<Scratch> {
+    ) -> Result<Option<Scratch>, StageError> {
         let field = BwdifField {
             rebuilt: 1 - kept,
             first: true,
         };
 
-        let mut predicted = self.predictions(context, plane_index, current, &[field]);
-        predicted.pop()
+        let mut predicted = self.predictions(context, plane_index, current, &[field])?;
+        Ok(predicted.pop())
     }
 
     /// Rebuilds plane `plane_index` of the window's current frame once for each of `fields`.
@@ -292,14 +296,13 @@ impl FieldRebuilder {
         let current_source = channel_plane(self.stage, window.current, channel)?;
         let next_source = channel_plane(self.stage, window.next, channel)?;
 
-        let previous = self.widened(context, previous_source, channel);
-        let current = self.widened(context, current_source, channel);
-        let next = self.widened(context, next_source, channel);
+        let previous = self.widened(context, previous_source, channel)?;
+        let current = self.widened(context, current_source, channel)?;
+        let next = self.widened(context, next_source, channel)?;
         let (width, height) = current_source.dimensions();
-        let sizing = Sizing(context);
         let meta = window.current.meta();
         let current_plane = current.plane();
-        let predictions = self.predictions(context, plane_index, current_plane, fields);
+        let predictions = self.predictions(context, plane_index, current_plane, fields)?;
 
         let mut rebuilt = Vec::with_capacity(fields.len());
         for (index, field) in fields.iter().enumerate() {
@@ -312,7 +315,7 @@ impl FieldRebuilder {
                 spatial,
                 output: output.plane(),
             };
-            bwdif_field(&self.client, &sizing, planes, *field);
+            bwdif_field(&self.client, planes, *field).map_err(|error| gpu_error(self.stage, error))?;
 
             let plane = self.stored(context, &output, meta, channel)?;
             rebuilt.push(plane);

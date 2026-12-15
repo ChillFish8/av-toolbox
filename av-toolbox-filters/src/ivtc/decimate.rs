@@ -26,7 +26,6 @@ use av_toolbox_cubek::ivtc::{
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
@@ -35,14 +34,14 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameRate,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
     StreamTemplate,
 };
-use cubecl::prelude::CubeElement;
-use cubecl::server::ServerError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -50,11 +49,11 @@ use crate::aa::eedi2::subsampling_shifts;
 use crate::checks::{accepts_integer_or_f32_frames, between_u32};
 use crate::codes::CodeValues;
 use crate::deinterlace::rebuild::{channel_plane, widened_plane};
+use crate::dispatch::gpu_error;
 use crate::ivtc::checks::checked_block;
 use crate::ivtc::decimation::{Thresholds, find_drop, first_cycle_metrics};
 use crate::masked::{INPUT, checked_input, missing_input};
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 pub(crate) const STAGE: &str = "ivtc/decimate";
 
@@ -142,7 +141,7 @@ fn bad_frame(error: FrameError) -> StageError {
     StageError::msg(message)
 }
 
-fn unreadable_cells(error: ServerError) -> StageError {
+fn unreadable_cells(error: GpuError) -> StageError {
     let message = format!("{STAGE} could not read back its block differences");
 
     StageError::with_source(message, error)
@@ -393,7 +392,7 @@ struct StreamStart {
 
 /// Runs `ivtc/decimate` over a stream, emitting each cycle once all of its frames are in.
 struct Decimator {
-    client: Client,
+    client: GpuClient,
     input: FrameFormat,
     output: FrameFormat,
     codes: CodeValues,
@@ -420,7 +419,7 @@ impl Decimator {
         let mut planes = Vec::with_capacity(counted.len());
         for channel in counted {
             let source = channel_plane(STAGE, frame, *channel)?;
-            let widened = widened_plane(&self.client, context, source, self.codes, *channel);
+            let widened = widened_plane(STAGE, &self.client, context, source, self.codes, *channel)?;
             planes.push(widened);
         }
 
@@ -434,8 +433,6 @@ impl Decimator {
         previous: &[Scratch],
         current: &[Scratch],
     ) -> Result<DecimateMetric, StageError> {
-        let sizing = Sizing(context);
-
         let mut launched = Vec::with_capacity(current.len());
         for (plane_index, half) in self.halves.iter().enumerate() {
             let cells = Scratch::new::<u32>(context, self.across, self.down);
@@ -444,7 +441,8 @@ impl Decimator {
                 current: current[plane_index].plane(),
                 cells: cells.plane(),
             };
-            half_block_differences(&self.client, &sizing, planes, *half, self.across);
+            half_block_differences(&self.client, planes, *half, self.across)
+                .map_err(|error| gpu_error(STAGE, error))?;
 
             launched.push(cells);
         }
@@ -464,11 +462,8 @@ impl Decimator {
         Ok(metric)
     }
 
-    fn read_u32(&self, plane: DevicePlane<'_>) -> Result<Vec<u32>, ServerError> {
-        let handle = plane.handle().clone();
-        let bytes = self.client.read_one(handle)?;
-
-        Ok(u32::from_bytes(&bytes).to_vec())
+    fn read_u32(&self, plane: DevicePlane<'_>) -> Result<Vec<u32>, GpuError> {
+        crate::dispatch::read_range(&self.client, plane.range())
     }
 
     /// `frame` as the next output, at the output rate and counted on from the stream's first frame.

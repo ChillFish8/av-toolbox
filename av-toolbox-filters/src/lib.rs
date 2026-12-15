@@ -70,6 +70,7 @@ mod dehalo;
 mod deinterlace;
 mod denoise;
 mod dering;
+mod dispatch;
 mod ivtc;
 mod lineart;
 mod mask;
@@ -83,7 +84,7 @@ mod resize;
 mod sample_checks;
 mod scratch;
 mod selection;
-mod sizing;
+mod shaders;
 #[cfg(feature = "test-support")]
 pub mod testing;
 #[cfg(test)]

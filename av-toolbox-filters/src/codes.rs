@@ -1,3 +1,4 @@
+use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::depth::{Element, Source};
 use av_toolbox_cubek::matrix::SampleRange;
 use av_toolbox_cubek::values::{
@@ -8,8 +9,7 @@ use av_toolbox_cubek::values::{
     narrow,
     widen,
 };
-use av_toolbox_cubek::{DevicePlane, Dispatch};
-use av_toolbox_gpu::{Channel, Client, ColourRange, FrameFormat, SampleFormat};
+use av_toolbox_gpu::{Channel, ColourRange, FrameFormat, GpuClient, GpuError, SampleFormat};
 
 use crate::bits::bits_of;
 
@@ -106,21 +106,20 @@ impl CodeValues {
     /// Widens `source` into f32 code values held in `values`.
     pub(crate) fn widen(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         source: DevicePlane<'_>,
         values: DevicePlane<'_>,
         channel: Channel,
-    ) {
+    ) -> Result<(), GpuError> {
         match self.input {
-            Storage::Integer(element) => widen(client, dispatch, source, values, element),
+            Storage::Integer(element) => widen(client, source, values, element),
             Storage::Float if self.whole => {
                 let codes = self.float_codes(channel);
-                float_to_whole_codes(client, dispatch, source, values, codes);
+                float_to_whole_codes(client, source, values, codes)
             },
             Storage::Float => {
                 let codes = self.float_codes(channel);
-                float_to_codes(client, dispatch, source, values, codes);
+                float_to_codes(client, source, values, codes)
             },
         }
     }
@@ -130,17 +129,16 @@ impl CodeValues {
     /// Integers are rounded and clamped. F32 samples are neither.
     pub(crate) fn store(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         values: DevicePlane<'_>,
         target: DevicePlane<'_>,
         channel: Channel,
-    ) {
+    ) -> Result<(), GpuError> {
         match self.output {
-            Storage::Integer(element) => narrow(client, dispatch, values, target, element, self.peak()),
+            Storage::Integer(element) => narrow(client, values, target, element, self.peak()),
             Storage::Float => {
                 let codes = self.float_codes(channel);
-                codes_to_float(client, dispatch, values, target, Source::F32, codes);
+                codes_to_float(client, values, target, Source::F32, codes)
             },
         }
     }
@@ -154,18 +152,17 @@ impl CodeValues {
     /// Panics unless integer samples are stored as F32. Planes kept in their own sample are shared instead.
     pub(crate) fn convert(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         source: DevicePlane<'_>,
         target: DevicePlane<'_>,
         channel: Channel,
-    ) {
+    ) -> Result<(), GpuError> {
         let (Storage::Integer(element), Storage::Float) = (self.input, self.output) else {
             panic!("only integer samples stored as F32 are converted, not {self:?}");
         };
 
         let codes = self.float_codes(channel);
-        codes_to_float(client, dispatch, source, target, element.into(), codes);
+        codes_to_float(client, source, target, element.into(), codes)
     }
 
     fn float_codes(&self, channel: Channel) -> FloatCodes {

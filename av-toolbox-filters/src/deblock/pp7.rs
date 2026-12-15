@@ -26,13 +26,13 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameError,
     FrameFormat,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -46,6 +46,7 @@ use serde::Deserialize;
 use super::planes::{channel_shares, plane_like};
 use crate::bits::sample_kind;
 use crate::checks::{accepts_integer_or_f32_frames, between_f64};
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::scratch::device_plane;
 use crate::selection::{PlaneDefault, selected_planes};
@@ -252,7 +253,8 @@ impl FilterDefinition for Pp7 {
         let deblocking = checked_pp7(&args, &input)?;
 
         let client = context.client().clone();
-        let table = upload_thresholds(&client, deblocking.qp, deblocking.samples);
+        let table = upload_thresholds(&client, deblocking.qp, deblocking.samples)
+            .map_err(|error| gpu_error(STAGE, error))?;
         let aligned = aligned_sizes(&input);
         let deblocker = Pp7Deblocker {
             client,
@@ -268,7 +270,7 @@ impl FilterDefinition for Pp7 {
 
 /// Deblocks the selected planes of every frame, one launch per plane, with the thresholds uploaded at build.
 struct Pp7Deblocker {
-    client: Client,
+    client: GpuClient,
     format: FrameFormat,
     deblocking: Pp7Deblocking,
     table: ThresholdTable,
@@ -278,13 +280,9 @@ struct Pp7Deblocker {
 
 impl Pp7Deblocker {
     /// Deblocks `source`, the plane at `index` in channel order, into the same-sized `target`.
-    fn deblock_plane(&self, index: usize, source: &Plane, target: &Plane) {
-        // Safety: the source is a plane of the clip's format, whose sample type is the element `pp7_plane`
-        // reads for `self.deblocking.samples`.
-        let input = unsafe { device_plane(source) };
-
-        // Safety: as above, for a plane of a frame allocated in the clip's format.
-        let output = unsafe { device_plane(target) };
+    fn deblock_plane(&self, index: usize, source: &Plane, target: &Plane) -> Result<(), StageError> {
+        let input = device_plane(source);
+        let output = device_plane(target);
 
         let planes = Pp7Planes { input, output };
         let aligned_size = self.aligned[index];
@@ -296,7 +294,8 @@ impl Pp7Deblocker {
             &self.table,
             self.deblocking.mode,
             self.deblocking.samples,
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))
     }
 }
 
@@ -326,7 +325,7 @@ impl Filter for Pp7Deblocker {
                 return Err(missing_channel(*channel));
             };
 
-            self.deblock_plane(index, source, &target);
+            self.deblock_plane(index, source, &target)?;
             planes.push(target);
         }
 

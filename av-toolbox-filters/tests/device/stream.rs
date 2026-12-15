@@ -40,12 +40,8 @@ fn read_back(build: &BuildContext, format: &FrameFormat, emitted: Frame) -> Outp
     let mut planes = Vec::new();
     for channel in format.channels() {
         let plane = emitted.plane(*channel).expect("the output carries this channel");
-        let handle = plane.buffer().handle().clone();
-        let bytes = build
-            .client()
-            .read_one(handle)
-            .expect("the device should hand back the plane");
-        planes.push(bytes.to_vec());
+        let bytes = crate::support::read_plane_bytes(build, plane);
+        planes.push(bytes);
     }
 
     Output {

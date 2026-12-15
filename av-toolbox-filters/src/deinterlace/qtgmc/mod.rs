@@ -174,13 +174,17 @@ fn deinterlacer(
     let tables = match args.input {
         Input::Progressive => QtgmcTables::without_bobs(client, luma),
         _ => QtgmcTables::new(client, &sizes),
-    };
+    }
+    .map_err(|error| crate::dispatch::gpu_error(STAGE, error))?;
     let settings = chain_settings(args);
     let grid = BlockGrid::new(&settings.motion, input.width, input.height);
-    let mask_tables = args
-        .input
-        .is_repair()
-        .then(|| SadMaskTables::new(client, &grid, PROGRESSIVE_SAD_MASK, luma));
+    let mask_tables = if args.input.is_repair() {
+        let built = SadMaskTables::new(client, &grid, PROGRESSIVE_SAD_MASK, luma)
+            .map_err(|error| crate::dispatch::gpu_error(STAGE, error))?;
+        Some(built)
+    } else {
+        None
+    };
     let rebuilder = FieldRebuilder::new(STAGE, client.clone(), input, SampleFormat::F32, predictor);
     let bits = rebuilder.codes().bits();
 

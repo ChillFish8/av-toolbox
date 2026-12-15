@@ -177,7 +177,7 @@ impl<K: ResizeKernel> FilterDefinition for Resize<K> {
         let shapes = geometry(&input, &window);
         let identity = hands_back_input::<K>(&input, &args);
         let client = context.client().clone();
-        let resizer = Resizer::new(client, stage, &input, output, &shapes, &kernel, identity);
+        let resizer = Resizer::new(client, stage, &input, output, &shapes, &kernel, identity)?;
 
         Ok(Box::new(resizer))
     }
@@ -215,9 +215,9 @@ mod tests {
         let accelerator = default_accelerators()[0];
 
         Capabilities::builder(accelerator)
-            .plane_size(32, 32)
-            .max_units_per_cube(1024)
-            .max_cube_count(65535, 65535, 65535)
+            .subgroup_size(32)
+            .max_workgroup_invocations(1024)
+            .max_workgroups([65535, 65535, 65535])
             .storable(storable.iter().copied())
             .build()
     }

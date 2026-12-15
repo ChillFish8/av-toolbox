@@ -4,25 +4,25 @@ use av_denoise_core::tune::{TuneReport, TuningFrame, is_tuned};
 use av_denoise_core::{DevicePlane, Engine, EngineSpec, Nl4dOptions, TuningConfig, build_engine};
 use av_toolbox_core::{Artefact, Filter, Inputs, StageError, StageInstance, WantedArtefacts};
 use av_toolbox_cubek::depth::{Element, Source};
-use av_toolbox_cubek::values::{FloatCodes, codes_to_float, offset};
+use av_toolbox_cubek::values::{FloatCodes, codes_to_float};
 use av_toolbox_cubek::words::copy_plane;
 use av_toolbox_gpu::{
     BuildContext,
     Channel,
-    Client,
     Frame,
     FrameContext,
     FrameError,
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuBuffer,
+    GpuClient,
     Plane,
     PlaneBuffer,
     Retune,
     SampleFormat,
     Tuning,
 };
-use cubecl::server::Handle;
 
 use super::args::{AvdArgs, engine_spec};
 use super::grain::{GRAIN_TABLE, GrainLog};
@@ -37,8 +37,8 @@ use super::tuning::{
 };
 use crate::bits::bits_of;
 use crate::codes::sample_range;
+use crate::dispatch::gpu_error;
 use crate::masked::INPUT;
-use crate::sizing::Sizing;
 
 fn refused(stage: &str, error: av_denoise_core::Error) -> StageError {
     let message = format!("{stage} failed in av-denoise: {error}");
@@ -148,7 +148,7 @@ fn grain_exporting(stage: &str, spec: EngineSpec) -> Result<EngineSpec, StageErr
     };
 
     let luma = Nl4dOptions {
-        grain_export: true,
+        grain_data: true,
         ..options
     };
 
@@ -159,7 +159,7 @@ fn grain_exporting(stage: &str, spec: EngineSpec) -> Result<EngineSpec, StageErr
     })
 }
 
-/// Where av-denoise reads neutral float chroma, which av-toolbox stores at 0.
+/// The offset between unsigned `0..=1` chroma and av-denoise's centred `-0.5..=0.5` F32 chroma.
 const CHROMA_CENTRE: f32 = 0.5;
 
 /// How one plane reaches the engine.
@@ -169,9 +169,7 @@ enum Ingress {
     Direct,
     /// The plane falls short of whole words, so it goes through scratch rounded up to them.
     Padded,
-    /// Float chroma goes through scratch shifted by [CHROMA_CENTRE], since av-denoise reads it from 0 to 1.
-    Centred,
-    /// Integer codes go through F32 scratch as `code / max`, where av-denoise reads luma and chroma alike.
+    /// Integer codes go through F32 scratch as `code / max` for luma and `code / max - 0.5` for chroma.
     ///
     /// nl4d then measures colour on an 8-bit scale, so U16 neutral chroma reads about 127.6 rather than 128.
     Normalised,
@@ -182,10 +180,9 @@ enum Ingress {
 enum Egress {
     /// The engine writes the output plane itself.
     Direct,
-    /// Float chroma comes back through scratch, shifted back from [CHROMA_CENTRE] to 0.
-    Centred,
-    /// The engine writes integer input as `code / max`, which these codes map onto full range samples.
-    Rescaled(FloatCodes),
+    /// The engine writes integer input as `code / max` (shifted by `-0.5` for chroma), which these codes map
+    /// onto full range samples.
+    Rescaled { codes: FloatCodes, chroma: bool },
     /// A float plane the engine passes through goes to throwaway scratch, and the input plane is kept.
     Held,
 }
@@ -195,14 +192,13 @@ enum Egress {
 struct PlanePath {
     width: u32,
     height: u32,
+    chroma: bool,
     ingress: Ingress,
     egress: Egress,
 }
 
 impl PlanePath {
     /// The path of the plane at `plane_index` of `format`.
-    ///
-    /// Float chroma is always centred, since nl4d reads chroma it does not denoise to measure colour.
     fn new(
         stage: &str,
         format: &FrameFormat,
@@ -217,12 +213,9 @@ impl PlanePath {
         let chroma = matches!(channel, Channel::U | Channel::V);
         let denoised = if chroma { groups.chroma } else { groups.luma };
         let float = format.sample == SampleFormat::F32;
-        let centred = float && chroma;
 
         let ingress = if normalises(format, groups) {
             Ingress::Normalised
-        } else if centred {
-            Ingress::Centred
         } else if needs_padding(format.sample, width, height) {
             Ingress::Padded
         } else {
@@ -233,11 +226,9 @@ impl PlanePath {
             let bits = bits_of(format.sample);
             let range = sample_range(format.colour.range);
             let codes = FloatCodes::new(bits, range, chroma);
-            Egress::Rescaled(codes)
+            Egress::Rescaled { codes, chroma }
         } else if !denoised {
             Egress::Held
-        } else if centred {
-            Egress::Centred
         } else {
             Egress::Direct
         };
@@ -245,6 +236,7 @@ impl PlanePath {
         Ok(Self {
             width,
             height,
+            chroma,
             ingress,
             egress,
         })
@@ -262,28 +254,27 @@ impl PlanePath {
     }
 }
 
-/// The scratch handle when a plane was staged, otherwise the plane's own.
-fn bound_handle<'a>(plane: &'a Plane, staged: &'a Option<PlaneBuffer>) -> &'a Handle {
+/// The scratch buffer when a plane was staged, otherwise the plane's own.
+fn bound_buffer<'a>(plane: &'a Plane, staged: &'a Option<PlaneBuffer>) -> &'a GpuBuffer {
     match staged {
-        Some(scratch) => scratch.handle(),
-        None => plane.buffer().handle(),
+        Some(scratch) => scratch.gpu_buffer(),
+        None => plane.gpu_buffer(),
     }
 }
 
 /// Every plane of a frame as av-denoise takes them, luma first.
-fn device_planes<'a>(handles: &[&'a Handle], paths: &[PlanePath]) -> Vec<DevicePlane<'a>> {
-    handles
+fn device_planes<'a>(buffers: &[&'a GpuBuffer], paths: &[PlanePath]) -> Vec<DevicePlane<'a>> {
+    buffers
         .iter()
         .zip(paths)
-        .map(|(handle, path)| DevicePlane::new(handle, path.width, path.height))
+        .map(|(buffer, path)| DevicePlane::new(buffer, path.width, path.height))
         .collect()
 }
 
 /// Runs one av-denoise engine over a stream, taking and writing every plane of each frame.
 pub(crate) struct AvdFilter {
     stage: &'static str,
-    client: Client,
-    device: cubecl::Device,
+    client: GpuClient,
     mode: Tuning,
     retune: Retune,
     tuning: TuningConfig,
@@ -327,18 +318,16 @@ impl AvdFilter {
         }
 
         let client = context.client();
-        let device = context.cubecl_device();
         let mode = context.tuning();
         let retune = context.retune();
         let store = tuning_store();
         let tuning = tuning_config(mode, retune, store);
-        let built = build_engine(device, client, spec, &tuning);
+        let built = build_engine(client, spec, &tuning);
         let engine = built.map_err(|error| unbuildable(A::STAGE, error))?;
 
         let mut filter = Self {
             stage: A::STAGE,
             client: client.clone(),
-            device: device.clone(),
             mode,
             retune,
             tuning,
@@ -359,7 +348,7 @@ impl AvdFilter {
     /// How many frames a tuning pass on the spec wants, when the spec is untuned or retuned.
     fn planned_prefix(&self) -> Option<usize> {
         let specs = [self.spec];
-        let tuned = || is_tuned(&self.device, &self.client, &specs, &self.tuning);
+        let tuned = || is_tuned(&self.client, &specs, &self.tuning);
         let needed = needs_tuning_pass(self.mode, self.retune, tuned);
 
         needed.then(|| tuning_prefix(self.spec))
@@ -386,7 +375,7 @@ impl AvdFilter {
         // The original engine is dropped before the exporting one is built, so only one holds the GPU.
         drop(self.engine.take());
 
-        let built = build_engine(&self.device, &self.client, spec, &self.tuning);
+        let built = build_engine(&self.client, spec, &self.tuning);
         let engine = built.map_err(|error| unbuildable(self.stage, error))?;
         self.engine = Some(engine);
         self.spec = spec;
@@ -425,88 +414,77 @@ impl AvdFilter {
     }
 
     /// Copies `plane` into word-rounded scratch, zeroing the tail.
-    fn padded_copy(&self, context: &FrameContext, path: &PlanePath, plane: &Plane) -> PlaneBuffer {
+    fn padded_copy(
+        &self,
+        context: &FrameContext,
+        path: &PlanePath,
+        plane: &Plane,
+    ) -> Result<PlaneBuffer, StageError> {
         let bytes = path.padded_bytes(self.format.sample);
         let scratch = context.scratch(bytes);
         let padded_samples = (bytes / self.format.sample.bytes()) as u32;
         let element = element_of(self.format.sample);
-        let sizing = Sizing(context);
         let (width, height) = plane.dimensions();
 
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let source =
-            unsafe { av_toolbox_cubek::DevicePlane::new(plane.buffer().handle(), width * height, 1) };
+        let source = av_toolbox_cubek::DevicePlane::new(plane.as_range(), width * height, 1);
+        let target = av_toolbox_cubek::DevicePlane::new(scratch.as_range(), padded_samples, 1);
 
-        // Safety: the scratch holds `padded_samples` samples of the frame's sample format.
-        let target = unsafe { av_toolbox_cubek::DevicePlane::new(scratch.handle(), padded_samples, 1) };
+        copy_plane(&self.client, source, target, element).map_err(|error| gpu_error(self.stage, error))?;
 
-        copy_plane(&self.client, &sizing, source, target, element);
-
-        scratch
+        Ok(scratch)
     }
 
-    /// Writes `source` plus `amount` into `target`, two f32 planes of the same size.
-    fn shifted(&self, context: &FrameContext, source: &Handle, target: &Handle, samples: u32, amount: f32) {
-        let sizing = Sizing(context);
-
-        // Safety: both buffers hold `samples` f32 values.
-        let source_plane = unsafe { av_toolbox_cubek::DevicePlane::new(source, samples, 1) };
-
-        // Safety: both buffers hold `samples` f32 values.
-        let target_plane = unsafe { av_toolbox_cubek::DevicePlane::new(target, samples, 1) };
-
-        offset(&self.client, &sizing, source_plane, target_plane, amount);
-    }
-
-    /// Copies float chroma into scratch, moved from centred on 0 to centred on [CHROMA_CENTRE].
-    fn centred_copy(&self, context: &FrameContext, plane: &Plane) -> PlaneBuffer {
-        let scratch = context.scratch(plane.buffer().bytes());
-        let samples = plane.samples() as u32;
-
-        self.shifted(
-            context,
-            plane.buffer().handle(),
-            scratch.handle(),
-            samples,
-            CHROMA_CENTRE,
-        );
-
-        scratch
-    }
-
-    /// Copies integer `plane` into F32 scratch as `code / max`.
-    fn normalised_copy(&self, context: &FrameContext, path: &PlanePath, plane: &Plane) -> PlaneBuffer {
+    /// Copies integer `plane` into F32 scratch as `code / max` for luma and `code / max - 0.5` for chroma.
+    fn normalised_copy(
+        &self,
+        context: &FrameContext,
+        path: &PlanePath,
+        plane: &Plane,
+    ) -> Result<PlaneBuffer, StageError> {
         let samples = path.samples();
         let scratch = context.scratch(samples * SampleFormat::F32.bytes());
         let bits = bits_of(self.format.sample);
         let peak = ((1u32 << bits) - 1) as f32;
+        let offset = if path.chroma { CHROMA_CENTRE * peak } else { 0.0 };
         let codes = FloatCodes {
-            offset: 0.0,
+            offset,
             scale: peak,
             peak,
         };
         let source = source_of(self.format.sample);
-        let sizing = Sizing(context);
 
-        // Safety: a frame's plane holds exactly `samples` samples of its sample format.
-        let source_plane =
-            unsafe { av_toolbox_cubek::DevicePlane::new(plane.buffer().handle(), samples as u32, 1) };
+        let source_plane = av_toolbox_cubek::DevicePlane::new(plane.as_range(), samples as u32, 1);
+        let target_plane = av_toolbox_cubek::DevicePlane::new(scratch.as_range(), samples as u32, 1);
 
-        // Safety: the scratch holds `samples` f32 values.
-        let target_plane = unsafe { av_toolbox_cubek::DevicePlane::new(scratch.handle(), samples as u32, 1) };
+        codes_to_float(&self.client, source_plane, target_plane, source, codes)
+            .map_err(|error| gpu_error(self.stage, error))?;
 
-        codes_to_float(&self.client, &sizing, source_plane, target_plane, source, codes);
-
-        scratch
+        Ok(scratch)
     }
 
     /// The scratch `plane` is staged through on its way into the engine, if it needs any.
-    fn staged_input(&self, context: &FrameContext, path: &PlanePath, plane: &Plane) -> Option<PlaneBuffer> {
+    fn staged_input(
+        &self,
+        context: &FrameContext,
+        path: &PlanePath,
+        plane: &Plane,
+    ) -> Result<Option<PlaneBuffer>, StageError> {
         match path.ingress {
-            Ingress::Direct => None,
-            Ingress::Padded => Some(self.padded_copy(context, path, plane)),
-            Ingress::Centred => Some(self.centred_copy(context, plane)),
-            Ingress::Normalised => Some(self.normalised_copy(context, path, plane)),
+            Ingress::Direct => {
+                if plane.offset() == 0 {
+                    return Ok(None);
+                }
+
+                let range = plane.as_range();
+                let scratch = context.scratch(range.bytes as usize);
+                let target = scratch.as_range();
+                self.client
+                    .copy_range(range, target)
+                    .map_err(|error| gpu_error(self.stage, error))?;
+                Ok(Some(scratch))
+            },
+            Ingress::Padded => Ok(Some(self.padded_copy(context, path, plane)?)),
+            Ingress::Normalised => Ok(Some(self.normalised_copy(context, path, plane)?)),
         }
     }
 
@@ -530,7 +508,7 @@ impl AvdFilter {
         let mut staged = Vec::with_capacity(self.paths.len());
         for (plane_index, path) in self.paths.iter().enumerate() {
             let plane = self.plane_of(frame, plane_index)?;
-            let scratch = self.staged_input(context, path, plane);
+            let scratch = self.staged_input(context, path, plane)?;
             staged.push((plane, scratch));
         }
 
@@ -540,11 +518,11 @@ impl AvdFilter {
     /// Pushes every plane of `frame` into the engine and returns how many frames are ready.
     fn push(&mut self, context: &FrameContext, frame: &Frame) -> Result<usize, StageError> {
         let staged = self.staged_planes(context, frame)?;
-        let handles: Vec<&Handle> = staged
+        let buffers: Vec<&GpuBuffer> = staged
             .iter()
-            .map(|(plane, scratch)| bound_handle(plane, scratch))
+            .map(|(plane, scratch)| bound_buffer(plane, scratch))
             .collect();
-        let planes = device_planes(&handles, &self.paths);
+        let planes = device_planes(&buffers, &self.paths);
 
         let stage = self.stage;
         let pushed = self.engine()?.push(&planes);
@@ -555,11 +533,11 @@ impl AvdFilter {
     /// A device copy of `frame` as the engine reads it, for a tuning pass.
     fn tuning_frame(&self, context: &FrameContext, frame: &Frame) -> Result<TuningFrame, String> {
         let staged = self.staged_planes(context, frame).map_err(skip_reason)?;
-        let handles: Vec<&Handle> = staged
+        let buffers: Vec<&GpuBuffer> = staged
             .iter()
-            .map(|(plane, scratch)| bound_handle(plane, scratch))
+            .map(|(plane, scratch)| bound_buffer(plane, scratch))
             .collect();
-        let planes = device_planes(&handles, &self.paths);
+        let planes = device_planes(&buffers, &self.paths);
 
         let specs = [self.spec];
         let copied = TuningFrame::copy_from(&self.client, &specs, &[&planes]);
@@ -579,14 +557,7 @@ impl AvdFilter {
             }
         }
 
-        tune_once(
-            &self.device,
-            &self.client,
-            self.spec,
-            &tuning_frames,
-            &self.tuning,
-            self.retune,
-        )
+        tune_once(&self.client, self.spec, &tuning_frames, &self.tuning, self.retune)
     }
 
     /// Tunes on the held frames, then builds the engine and runs every held frame through it in order.
@@ -598,7 +569,7 @@ impl AvdFilter {
 
         guarded_tuning(self.stage, || self.copy_and_tune(context));
 
-        let built = build_engine(&self.device, &self.client, self.spec, &self.tuning);
+        let built = build_engine(&self.client, self.spec, &self.tuning);
         let engine = built.map_err(|error| unbuildable(self.stage, error))?;
         self.engine = Some(engine);
 
@@ -689,12 +660,12 @@ impl AvdFilter {
             staged.push(scratch);
         }
 
-        let handles: Vec<&Handle> = outputs
+        let buffers: Vec<&GpuBuffer> = outputs
             .iter()
             .zip(&staged)
-            .map(|(plane, scratch)| bound_handle(plane, scratch))
+            .map(|(plane, scratch)| bound_buffer(plane, scratch))
             .collect();
-        let planes = device_planes(&handles, &self.paths);
+        let planes = device_planes(&buffers, &self.paths);
 
         let stage = self.stage;
         let emitted = self.engine()?.emit_into(&planes);
@@ -705,45 +676,39 @@ impl AvdFilter {
                 continue;
             };
 
-            self.restore(context, path.egress, scratch, output);
+            self.restore(path.egress, scratch, output)?;
         }
 
         Ok(outputs)
     }
 
     /// Writes an F32 scratch plane into its output plane, mapped onto full range samples.
-    fn restore(&self, context: &FrameContext, egress: Egress, scratch: &PlaneBuffer, output: &Plane) {
-        let samples = output.samples() as u32;
-
+    fn restore(&self, egress: Egress, scratch: &PlaneBuffer, output: &Plane) -> Result<(), StageError> {
         match egress {
-            Egress::Direct | Egress::Held => {},
-            Egress::Centred => {
-                let amount = -CHROMA_CENTRE;
-                self.shifted(
-                    context,
-                    scratch.handle(),
-                    output.buffer().handle(),
-                    samples,
-                    amount,
-                );
-            },
-            Egress::Rescaled(codes) => self.rescaled(context, scratch, output, codes),
+            Egress::Direct | Egress::Held => Ok(()),
+            Egress::Rescaled { codes, chroma } => self.rescaled(scratch, output, codes, chroma),
         }
     }
 
-    /// Maps the engine's `code / max` floats in `scratch` onto full range samples in `output`.
-    fn rescaled(&self, context: &FrameContext, scratch: &PlaneBuffer, output: &Plane, codes: FloatCodes) {
-        let sizing = Sizing(context);
+    /// Maps the engine's F32 output in `scratch` onto full range samples in `output`.
+    fn rescaled(
+        &self,
+        scratch: &PlaneBuffer,
+        output: &Plane,
+        codes: FloatCodes,
+        chroma: bool,
+    ) -> Result<(), StageError> {
         let samples = output.samples() as u32;
+        let source = av_toolbox_cubek::DevicePlane::new(scratch.as_range(), samples, 1);
+        let target = av_toolbox_cubek::DevicePlane::new(output.as_range(), samples, 1);
 
-        // Safety: the scratch holds `samples` f32 values.
-        let source = unsafe { av_toolbox_cubek::DevicePlane::new(scratch.handle(), samples, 1) };
+        let mut unit_codes = codes.per_unit();
+        if chroma {
+            unit_codes.offset -= CHROMA_CENTRE;
+        }
 
-        // Safety: the output is an F32 plane of `samples` values.
-        let target = unsafe { av_toolbox_cubek::DevicePlane::new(output.buffer().handle(), samples, 1) };
-
-        let unit_codes = codes.per_unit();
-        codes_to_float(&self.client, &sizing, source, target, Source::F32, unit_codes);
+        codes_to_float(&self.client, source, target, Source::F32, unit_codes)
+            .map_err(|error| gpu_error(self.stage, error))
     }
 
     /// Builds the F32 output of the oldest held frame from the engine's planes.

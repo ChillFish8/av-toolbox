@@ -88,7 +88,7 @@ avtbx-bestsource = { path = "thirdparty/bestsource", version = "0.2.1" }
 avtbx-vship = { path = "thirdparty/vship", version = "0.2.1" }
 
 av-scenechange = { version = "0.24", default-features = false, features = ["asm", "threading"] }
-av-denoise-core = { git = "https://github.com/ChillFish8/av-denoise", rev = "d0359af24aac0a4ca52ae7ca5aedf6da22ae57f4", default-features = false }
+av-denoise-core = { git = "https://github.com/ChillFish8/av-denoise", tag = "v0.7.0-alpha3", default-features = false }
 
 # cubek builds on upstream CubeCL, so this keeps it on the same CubeCL build as everything else.
 [patch."https://github.com/tracel-ai/cubecl"]

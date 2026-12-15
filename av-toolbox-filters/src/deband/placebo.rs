@@ -18,7 +18,6 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     ColourRange,
     DeviceSide,
     FormatSet,
@@ -28,6 +27,7 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -40,8 +40,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 const STAGE: &str = "deband/placebo";
 
@@ -363,7 +363,7 @@ fn source_of(sample: SampleFormat) -> Source {
 /// The rest are shared when the input is already F32, and converted when not. A frame with every
 /// plane skipped passes through.
 struct Debander {
-    client: Client,
+    client: GpuClient,
     output: FrameFormat,
     planes: Vec<PlaneSettings>,
     codes: CodeValues,
@@ -398,38 +398,22 @@ impl Debander {
             return Err(missing_channel(Channel::Y));
         };
 
-        let source_handle = source.buffer().handle();
-        let target_handle = output.buffer().handle();
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let source_plane = unsafe { DevicePlane::new(source_handle, width, height) };
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let target_plane = unsafe { DevicePlane::new(target_handle, width, height) };
-
-        let sizing = Sizing(context);
+        let source_plane = DevicePlane::from_plane(source);
+        let target_plane = DevicePlane::from_plane(output);
 
         if settings.skipped {
-            self.codes.convert(
-                &self.client,
-                &sizing,
-                source_plane,
-                target_plane,
-                settings.channel,
-            );
+            self.codes
+                .convert(&self.client, source_plane, target_plane, settings.channel)
+                .map_err(|error| gpu_error(STAGE, error))?;
             return Ok(output.clone());
         }
 
         let values = Scratch::new::<f32>(context, width, height);
         let values_plane = values.plane();
-        self.deband_values(context, source_plane, values_plane, settings, plane_index, meta);
-        self.codes.store(
-            &self.client,
-            &sizing,
-            values_plane,
-            target_plane,
-            settings.channel,
-        );
+        self.deband_values(context, source_plane, values_plane, settings, plane_index, meta)?;
+        self.codes
+            .store(&self.client, values_plane, target_plane, settings.channel)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok(output.clone())
     }
@@ -443,8 +427,7 @@ impl Debander {
         settings: &PlaneSettings,
         plane_index: u32,
         meta: &FrameMeta,
-    ) {
-        let sizing = Sizing(context);
+    ) -> Result<(), StageError> {
         let widened = if self.source == Source::F32 {
             Some(Scratch::new::<f32>(context, source.width(), source.height()))
         } else {
@@ -456,7 +439,8 @@ impl Debander {
             Some(scratch) => {
                 let widened_plane = scratch.plane();
                 self.codes
-                    .widen(&self.client, &sizing, source, widened_plane, settings.channel);
+                    .widen(&self.client, source, widened_plane, settings.channel)
+                    .map_err(|error| gpu_error(STAGE, error))?;
                 widened_plane
             },
             None => source,
@@ -477,7 +461,7 @@ impl Debander {
         };
         let plane_salt = salt(meta.index, self.seed, plane_index);
 
-        deband(&self.client, &sizing, planes, &params, plane_salt);
+        deband(&self.client, planes, &params, plane_salt).map_err(|error| gpu_error(STAGE, error))
     }
 }
 

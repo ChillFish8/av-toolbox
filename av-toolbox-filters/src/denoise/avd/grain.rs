@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use av_denoise_core::{GrainChunk, SceneGrain, build_table};
+use av_denoise_core::{FitOptions, GrainChunk, GrainChunks, SceneGrain, build_table};
 use av_toolbox_core::{Artefact, ArtefactData, ArtefactDecl, ArtefactPiece, StageError};
 use serde::{Deserialize, Serialize};
 
@@ -59,24 +59,34 @@ fn no_pieces() -> StageError {
     StageError::msg(message)
 }
 
+fn table_error(error: impl Display) -> StageError {
+    let message = format!("{STAGE} could not build {GRAIN_TABLE}: {error}");
+
+    StageError::msg(message)
+}
+
 /// The grain statistics of one chunk, as a piece holds them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ChunkPiece {
     frames: u32,
-    source_hist: Vec<u32>,
-    kept_hist: Vec<u32>,
-    autocov: Vec<f64>,
-    pixels: Vec<f64>,
+    frame_tables: Vec<f32>,
+    frame_records: Vec<f64>,
+    frame_sigma: Vec<f32>,
+    frame_noise_map: Vec<f32>,
+    frame_noise: Vec<f32>,
+    frame_colour: Vec<f32>,
 }
 
 impl From<&GrainChunk> for ChunkPiece {
     fn from(chunk: &GrainChunk) -> Self {
         Self {
             frames: chunk.frames,
-            source_hist: chunk.source_hist.clone(),
-            kept_hist: chunk.kept_hist.clone(),
-            autocov: chunk.autocov.clone(),
-            pixels: chunk.pixels.clone(),
+            frame_tables: chunk.frame_tables.clone(),
+            frame_records: chunk.frame_records.clone(),
+            frame_sigma: chunk.frame_sigma.clone(),
+            frame_noise_map: chunk.frame_noise_map.clone(),
+            frame_noise: chunk.frame_noise.clone(),
+            frame_colour: chunk.frame_colour.clone(),
         }
     }
 }
@@ -85,10 +95,12 @@ impl From<ChunkPiece> for GrainChunk {
     fn from(piece: ChunkPiece) -> Self {
         Self {
             frames: piece.frames,
-            source_hist: piece.source_hist,
-            kept_hist: piece.kept_hist,
-            autocov: piece.autocov,
-            pixels: piece.pixels,
+            frame_tables: piece.frame_tables,
+            frame_records: piece.frame_records,
+            frame_sigma: piece.frame_sigma,
+            frame_noise_map: piece.frame_noise_map,
+            frame_noise: piece.frame_noise,
+            frame_colour: piece.frame_colour,
         }
     }
 }
@@ -98,15 +110,19 @@ impl From<ChunkPiece> for GrainChunk {
 struct ScenePiece {
     first_frame: u64,
     chunks: Vec<ChunkPiece>,
+    #[serde(default)]
+    chroma_chunks: Vec<ChunkPiece>,
 }
 
 impl From<&SceneGrain> for ScenePiece {
     fn from(scene: &SceneGrain) -> Self {
         let chunks = scene.chunks.iter().map(ChunkPiece::from).collect();
+        let chroma_chunks = scene.chroma_chunks.iter().map(ChunkPiece::from).collect();
 
         Self {
             first_frame: scene.first_frame,
             chunks,
+            chroma_chunks,
         }
     }
 }
@@ -114,20 +130,26 @@ impl From<&SceneGrain> for ScenePiece {
 impl From<ScenePiece> for SceneGrain {
     fn from(piece: ScenePiece) -> Self {
         let chunks = piece.chunks.into_iter().map(GrainChunk::from).collect();
+        let chroma_chunks = piece.chroma_chunks.into_iter().map(GrainChunk::from).collect();
 
         Self {
             first_frame: piece.first_frame,
             chunks,
+            chroma_chunks,
         }
     }
 }
 
 impl ChunkPiece {
     fn is_finite(&self) -> bool {
-        let autocov_finite = self.autocov.iter().all(|value| value.is_finite());
-        let pixels_finite = self.pixels.iter().all(|value| value.is_finite());
+        let tables_finite = self.frame_tables.iter().all(|value| value.is_finite());
+        let records_finite = self.frame_records.iter().all(|value| value.is_finite());
+        let sigma_finite = self.frame_sigma.iter().all(|value| value.is_finite());
+        let noise_map_finite = self.frame_noise_map.iter().all(|value| value.is_finite());
+        let noise_finite = self.frame_noise.iter().all(|value| value.is_finite());
+        let colour_finite = self.frame_colour.iter().all(|value| value.is_finite());
 
-        autocov_finite && pixels_finite
+        tables_finite && records_finite && sigma_finite && noise_map_finite && noise_finite && colour_finite
     }
 }
 
@@ -158,7 +180,7 @@ impl GrainPiece {
     fn is_finite(&self) -> bool {
         self.scenes
             .iter()
-            .flat_map(|scene| &scene.chunks)
+            .flat_map(|scene| scene.chunks.iter().chain(&scene.chroma_chunks))
             .all(ChunkPiece::is_finite)
     }
 
@@ -211,16 +233,17 @@ pub(crate) fn joined_scenes(pieces: Vec<ArtefactPiece>) -> Result<((u64, u64), V
 /// Fits every scene in `pieces` into one grain table.
 pub(crate) fn merge_grain_table(pieces: Vec<ArtefactPiece>) -> Result<ArtefactData, StageError> {
     let (frame_rate, scenes) = joined_scenes(pieces)?;
-    let table = build_table(&scenes, frame_rate);
+    let options = FitOptions::default();
+    let table = build_table(&scenes, frame_rate, &options).map_err(table_error)?;
 
-    if table == EMPTY_TABLE {
+    if table.text == EMPTY_TABLE {
         tracing::warn!(
             stage = STAGE,
             "no grain could be measured, so {GRAIN_TABLE} has no entries"
         );
     }
 
-    Ok(ArtefactData::Opaque(table.into_bytes()))
+    Ok(ArtefactData::Opaque(table.text.into_bytes()))
 }
 
 /// The grain one NL4D instance measured since it last handed a piece over.
@@ -252,16 +275,20 @@ impl GrainLog {
     }
 
     /// Keeps the chunks measured over the stream that just ended as one scene, unless there are none.
-    pub(crate) fn keep(&mut self, chunks: Vec<GrainChunk>) {
+    pub(crate) fn keep(&mut self, chunks: GrainChunks) {
         let Some(first_frame) = self.first_frame else {
             return;
         };
 
-        if chunks.is_empty() {
+        if chunks.luma.is_empty() && chunks.chroma.is_empty() {
             return;
         }
 
-        self.scenes.push(SceneGrain { first_frame, chunks });
+        self.scenes.push(SceneGrain {
+            first_frame,
+            chunks: chunks.luma,
+            chroma_chunks: chunks.chroma,
+        });
     }
 
     /// Hands over every scene kept since the last call as one piece.

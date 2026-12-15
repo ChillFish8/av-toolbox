@@ -1,30 +1,29 @@
 use av_toolbox_core::{Filter, Inputs, StageError, StageInstance};
-use av_toolbox_gpu::{Channel, Client, Frame, FrameContext, FrameFormat, FrameLayout, Plane, SampleFormat};
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{
+    Channel,
+    Frame,
+    FrameContext,
+    FrameFormat,
+    FrameLayout,
+    GpuClient,
+    Plane,
+    SampleFormat,
+};
+use bytemuck::{Pod, Zeroable};
 
 use super::{Edges, cropped};
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::shaders::basic;
 
-#[cube(launch_unchecked)]
-fn crop_kernel<E: Int>(
-    input: &[E],
-    output: &mut [E],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CropPush {
+    samples: u32,
+    row_stride: u32,
     input_width: u32,
     output_width: u32,
     left: u32,
     top: u32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % output_width;
-    let row = position / output_width;
-    let source = (row + top) * input_width + column + left;
-
-    output[ABSOLUTE_POS] = input[source as usize];
 }
 
 /// Where one plane's window starts, in that plane's own samples.
@@ -55,7 +54,7 @@ fn missing_channel(stage: &str) -> StageError {
 
 /// Copies one window out of every plane of a frame.
 pub(crate) struct Cropper {
-    client: Client,
+    client: GpuClient,
     stage: &'static str,
     input: FrameFormat,
     output: FrameFormat,
@@ -64,7 +63,7 @@ pub(crate) struct Cropper {
 
 impl Cropper {
     pub(crate) fn new(
-        client: Client,
+        client: GpuClient,
         stage: &'static str,
         input: FrameFormat,
         edges: Edges,
@@ -80,64 +79,32 @@ impl Cropper {
         })
     }
 
-    fn crop_plane(&self, context: &FrameContext, channel: Channel, input: &Plane, output: &Plane) {
+    fn crop_plane(&self, channel: Channel, input: &Plane, output: &Plane) -> Result<(), StageError> {
         let (input_width, _) = input.dimensions();
         let (output_width, _) = output.dimensions();
         let (left, top) = plane_offset(self.input.layout, channel, &self.edges);
-        let cubes = context.cube_count(output.samples());
-        let shape = context.cube_dim();
+        let samples = output.samples();
 
-        // Safety: both bindings name exactly as many elements as their plane holds, and every read
-        // lands inside the input because the window was checked against the input's size.
-        unsafe {
-            match self.input.sample {
-                SampleFormat::U8 => {
-                    let input = input.array::<u8>();
-                    let output = output.array::<u8>();
-                    crop_kernel::launch_unchecked::<u8>(
-                        &self.client,
-                        cubes,
-                        shape,
-                        input,
-                        output,
-                        input_width,
-                        output_width,
-                        left,
-                        top,
-                    );
-                },
-                SampleFormat::U16 { .. } => {
-                    let input = input.array::<u16>();
-                    let output = output.array::<u16>();
-                    crop_kernel::launch_unchecked::<u16>(
-                        &self.client,
-                        cubes,
-                        shape,
-                        input,
-                        output,
-                        input_width,
-                        output_width,
-                        left,
-                        top,
-                    );
-                },
-                SampleFormat::F32 => {
-                    let input = input.array::<u32>();
-                    let output = output.array::<u32>();
-                    crop_kernel::launch_unchecked::<u32>(
-                        &self.client,
-                        cubes,
-                        shape,
-                        input,
-                        output,
-                        input_width,
-                        output_width,
-                        left,
-                        top,
-                    );
-                },
-            }
-        }
+        let (kernel, elements) = match self.input.sample {
+            SampleFormat::U8 => (&basic::CROP_U8, samples.div_ceil(4)),
+            SampleFormat::U16 { .. } => (&basic::CROP_U16, samples.div_ceil(2)),
+            SampleFormat::F32 => (&basic::CROP_U32, samples),
+        };
+
+        let max_workgroups = self.client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(elements, kernel.workgroup[0], max_workgroups);
+        let push = CropPush {
+            samples: samples as u32,
+            row_stride,
+            input_width,
+            output_width,
+            left,
+            top,
+        };
+        let bindings = [input.as_range(), output.as_range()];
+
+        launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
+            .map_err(|error| gpu_error(self.stage, error))
     }
 }
 
@@ -165,7 +132,7 @@ impl Filter for Cropper {
                 return Err(missing_channel(self.stage));
             };
 
-            self.crop_plane(context, *channel, input_plane, output_plane);
+            self.crop_plane(*channel, input_plane, output_plane)?;
         }
 
         Ok(vec![output])

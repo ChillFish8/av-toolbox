@@ -14,11 +14,11 @@ use av_toolbox_cubek::lineart::{DarkenPlanes, DarkenSettings, darken};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
+    GpuClient,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -32,6 +32,7 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::between_f32;
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -46,7 +47,6 @@ use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "lineart/darken";
 
@@ -212,7 +212,7 @@ impl FilterDefinition for Darken {
 
 /// Runs `lineart/darken` on every selected plane of a frame.
 struct Darkener {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     settings: DarkenSettings,
 }
@@ -242,10 +242,7 @@ impl PlaneFilter for Darkener {
             lines: closed.plane(),
             blurred: limited.plane(),
         };
-        let sizing = Sizing(context);
-        darken(&self.client, &sizing, planes, &self.settings);
-
-        Ok(())
+        darken(&self.client, planes, &self.settings).map_err(|error| gpu_error(STAGE, error))
     }
 }
 

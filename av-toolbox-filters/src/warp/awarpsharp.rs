@@ -19,7 +19,6 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
@@ -28,6 +27,7 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -41,10 +41,10 @@ use serde::Deserialize;
 
 use crate::bits::bits_of;
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::scratch::{self, Scratch};
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "warp/awarpsharp";
 
@@ -293,7 +293,7 @@ fn float_codes(input: &FrameFormat) -> Option<CodeValues> {
 
 /// Warps every selected plane of a frame, sharing the rest.
 struct Warper {
-    client: Client,
+    client: GpuClient,
     output: FrameFormat,
     settings: WarpSettings,
     /// How F32 planes map onto the 16-bit codes the warp runs on.
@@ -321,23 +321,24 @@ impl Warper {
             return Err(missing_channel(Channel::Y));
         };
 
-        // Safety: every kernel given this plane reads it as the frame's sample format.
-        let source_plane = unsafe { scratch::device_plane(source) };
-
-        // Safety: every kernel given this plane writes it as the frame's sample format.
-        let output_plane = unsafe { scratch::device_plane(output) };
+        let source_plane = scratch::device_plane(source);
+        let output_plane = scratch::device_plane(output);
 
         match &self.codes {
-            Some(codes) => self.warp_float(context, codes, source_plane, output_plane, channel),
-            None => self.warp_samples(context, source_plane, output_plane),
+            Some(codes) => self.warp_float(context, codes, source_plane, output_plane, channel)?,
+            None => self.warp_samples(context, source_plane, output_plane)?,
         }
 
         Ok(output.clone())
     }
 
     /// Warps the integer samples of `source` into `output`.
-    fn warp_samples(&self, context: &FrameContext, source: DevicePlane<'_>, output: DevicePlane<'_>) {
-        let sizing = Sizing(context);
+    fn warp_samples(
+        &self,
+        context: &FrameContext,
+        source: DevicePlane<'_>,
+        output: DevicePlane<'_>,
+    ) -> Result<(), StageError> {
         let width = source.width();
         let height = source.height();
 
@@ -351,7 +352,7 @@ impl Warper {
             scratch: warp_scratch_plane,
             output,
         };
-        warp_sharp(&self.client, &sizing, planes, &self.settings.params);
+        warp_sharp(&self.client, planes, &self.settings.params).map_err(|error| gpu_error(STAGE, error))
     }
 
     /// Warps an F32 `source` as whole 16-bit codes into `output`.
@@ -362,33 +363,37 @@ impl Warper {
         source: DevicePlane<'_>,
         output: DevicePlane<'_>,
         channel: Channel,
-    ) {
-        let sizing = Sizing(context);
+    ) -> Result<(), StageError> {
         let width = source.width();
         let height = source.height();
         let params = &self.settings.params;
 
         let values = Scratch::new::<f32>(context, width, height);
         let values_plane = values.plane();
-        codes.widen(&self.client, &sizing, source, values_plane, channel);
+        codes
+            .widen(&self.client, source, values_plane, channel)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let narrowed = scratch::samples(context, width, height, params.element);
         let narrowed_plane = narrowed.plane();
         narrow(
             &self.client,
-            &sizing,
             values_plane,
             narrowed_plane,
             params.element,
             codes.peak(),
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
         let warped = scratch::samples(context, width, height, params.element);
         let warped_plane = warped.plane();
-        self.warp_samples(context, narrowed_plane, warped_plane);
+        self.warp_samples(context, narrowed_plane, warped_plane)?;
 
-        widen(&self.client, &sizing, warped_plane, values_plane, params.element);
-        codes.store(&self.client, &sizing, values_plane, output, channel);
+        widen(&self.client, warped_plane, values_plane, params.element)
+            .map_err(|error| gpu_error(STAGE, error))?;
+        codes
+            .store(&self.client, values_plane, output, channel)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

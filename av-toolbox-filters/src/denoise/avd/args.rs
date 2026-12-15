@@ -5,8 +5,6 @@ use av_denoise_core::{
     EngineSpec,
     Geometry,
     HqParams,
-    MotionCompensationMode,
-    MotionSearch,
     Nl4dOptions,
     NlmTuning,
     NlmeansAlgorithm,
@@ -179,7 +177,6 @@ struct NlmSettings {
     luma_strength: Option<f32>,
     chroma_strength: Option<f32>,
     prefilter: Option<String>,
-    motion_compensation: bool,
 }
 
 impl NlmSettings {
@@ -214,14 +211,8 @@ impl NlmSettings {
             Some(spec) => parse_prefilter(spec).map_err(|error| bad_prefilter(stage, error))?,
         };
 
-        let motion_compensation = match self.motion_compensation {
-            true => MotionCompensationMode::from(MotionSearch::default()),
-            false => MotionCompensationMode::None,
-        };
-
         Ok(NlmeansOptions {
             prefilter,
-            motion_compensation,
             tuning,
             mode,
         })
@@ -259,9 +250,6 @@ pub(crate) struct NlmeansArgs {
     /// What patches are compared on, such as `nlm` or `bilateral:2.0,0.1`. The noisy input when not given.
     #[serde(default)]
     pub(crate) prefilter: Option<String>,
-    /// Follows motion between frames when denoising across them.
-    #[serde(default)]
-    pub(crate) motion_compensation: bool,
 }
 
 impl NlmeansArgs {
@@ -275,7 +263,6 @@ impl NlmeansArgs {
             luma_strength: self.luma_strength,
             chroma_strength: self.chroma_strength,
             prefilter: self.prefilter.clone(),
-            motion_compensation: self.motion_compensation,
         }
     }
 }
@@ -329,9 +316,6 @@ pub(crate) struct NlmeansHqArgs {
     /// What patches are compared on, such as `nlm` or `bilateral:2.0,0.1`. The noisy input when not given.
     #[serde(default)]
     pub(crate) prefilter: Option<String>,
-    /// Follows motion between frames when denoising across them.
-    #[serde(default)]
-    pub(crate) motion_compensation: bool,
     /// A fixed noise level between 0 and 1, measured from each frame when not given.
     #[serde(default)]
     pub(crate) sigma: Option<f32>,
@@ -351,7 +335,6 @@ impl NlmeansHqArgs {
             luma_strength: self.luma_strength,
             chroma_strength: self.chroma_strength,
             prefilter: self.prefilter.clone(),
-            motion_compensation: self.motion_compensation,
         }
     }
 }
@@ -414,12 +397,6 @@ pub(crate) struct Nl4dArgs {
     /// The half-width of the search for similar patches in the centre frame, av-denoise's default when not given.
     #[serde(default)]
     pub(crate) spatial_radius: Option<u32>,
-    /// The half-width of the search around each neighbour's predicted position.
-    #[serde(default)]
-    pub(crate) refine: Option<u32>,
-    /// Scales the luma threshold by how noisy each brightness level is, av-denoise's default when not given.
-    #[serde(default)]
-    pub(crate) noise_map: Option<bool>,
     /// Judges each coefficient together with its frequency neighbours, av-denoise's default when not given.
     #[serde(default)]
     pub(crate) pooled_threshold: Option<bool>,
@@ -467,8 +444,6 @@ impl AvdArgs for Nl4dArgs {
             lambda_ht,
             lambda_ht_scale: self.lambda_ht_scale.unwrap_or(defaults.lambda_ht_scale),
             spatial_radius: self.spatial_radius.unwrap_or(defaults.spatial_radius),
-            refine: self.refine.unwrap_or(defaults.refine),
-            noise_map: self.noise_map.unwrap_or(defaults.noise_map),
             pooled_threshold: self.pooled_threshold.unwrap_or(defaults.pooled_threshold),
             temporal_radius: self.temporal_radius(),
             ..defaults

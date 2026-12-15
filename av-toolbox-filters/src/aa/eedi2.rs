@@ -22,13 +22,14 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
     FrameLayout,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -42,6 +43,7 @@ use crate::aa::direction::{Direction, FieldPass, checked_dimensions, missing_pla
 use crate::bits::bits_of;
 use crate::checks::between_u32;
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -56,7 +58,6 @@ use crate::masked::{
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "aa/eedi2";
 
@@ -441,12 +442,18 @@ impl FilterDefinition for Eedi2 {
 
 /// One EEDI2 field pass at the thresholds of one plane and orientation.
 pub(crate) struct Eedi2Pass<'a> {
-    pub(crate) client: &'a Client,
+    pub(crate) client: &'a GpuClient,
     pub(crate) settings: Eedi2Settings,
 }
 
 impl FieldPass for Eedi2Pass<'_> {
-    fn run(&self, context: &FrameContext, input: DevicePlane<'_>, output: DevicePlane<'_>, offset: u32) {
+    fn run(
+        &self,
+        context: &FrameContext,
+        input: DevicePlane<'_>,
+        output: DevicePlane<'_>,
+        offset: u32,
+    ) -> Result<(), GpuError> {
         let sizes = eedi2_scratch(input.width(), input.height());
         let edges = context.scratch(sizes.edges);
         let working = context.scratch(sizes.working);
@@ -455,30 +462,21 @@ impl FieldPass for Eedi2Pass<'_> {
         let candidates = context.scratch(sizes.candidates);
         let rebuilt = context.scratch(sizes.rebuilt);
         let scratch = Eedi2Scratch {
-            edges: edges.handle(),
-            working: working.handle(),
-            directions: directions.handle(),
-            spare: spare.handle(),
-            candidates: candidates.handle(),
-            rebuilt: rebuilt.handle(),
+            edges: edges.gpu_buffer(),
+            working: working.gpu_buffer(),
+            directions: directions.gpu_buffer(),
+            spare: spare.gpu_buffer(),
+            candidates: candidates.gpu_buffer(),
+            rebuilt: rebuilt.gpu_buffer(),
         };
 
-        let sizing = Sizing(context);
-        eedi2_field(
-            self.client,
-            &sizing,
-            input,
-            output,
-            scratch,
-            offset,
-            &self.settings,
-        );
+        eedi2_field(self.client, input, output, scratch, offset, &self.settings)
     }
 }
 
 /// Runs `aa/eedi2` on every selected plane of a frame.
 struct Antialiaser {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     direction: Direction,
     arguments: Eedi2Arguments,
@@ -518,9 +516,8 @@ impl PlaneFilter for Antialiaser {
             input,
             output,
             self.direction,
-        );
-
-        Ok(())
+        )
+        .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

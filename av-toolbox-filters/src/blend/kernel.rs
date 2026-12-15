@@ -1,46 +1,17 @@
 use av_toolbox_core::{Filter, Inputs, StageError, StageInstance};
-use av_toolbox_gpu::{Frame, FrameContext, FrameFormat, Plane, SampleFormat};
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{Frame, FrameContext, FrameFormat, GpuClient, Plane, SampleFormat};
+use bytemuck::{Pod, Zeroable};
 
-/// Blends one sample as `base + (overlay - base) * m / 255`, rounded to the nearest sample value.
-#[cube(launch_unchecked)]
-fn blend_plane<E: Int>(base: &[E], overlay: &[E], mask: &[u8], output: &mut [E]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::shaders::basic;
 
-    let weight = f32::cast_from(mask[ABSOLUTE_POS]) / 255.0;
-    let low = f32::cast_from(base[ABSOLUTE_POS]);
-    let high = f32::cast_from(overlay[ABSOLUTE_POS]);
-    let blended = f32::round(low + (high - low) * weight);
+const STAGE: &str = "blend/masked";
 
-    output[ABSOLUTE_POS] = E::cast_from(blended);
-}
-
-/// Blends one float sample as `base + (overlay - base) * m / 255`, without rounding.
-#[cube(launch_unchecked)]
-fn blend_float_plane(base: &[f32], overlay: &[f32], mask: &[u8], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let weight = f32::cast_from(mask[ABSOLUTE_POS]) / 255.0;
-    let low = base[ABSOLUTE_POS];
-    let high = overlay[ABSOLUTE_POS];
-
-    output[ABSOLUTE_POS] = low + (high - low) * weight;
-}
-
-/// Copies one plane unchanged, for the planes `blend/masked` was not asked to blend.
-#[cube(launch_unchecked)]
-fn copy_plane<E: Numeric>(base: &[E], output: &mut [E]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = base[ABSOLUTE_POS];
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BlendPush {
+    samples: u32,
+    row_stride: u32,
 }
 
 fn missing_base() -> StageError {
@@ -64,13 +35,13 @@ fn missing_chroma() -> StageError {
 }
 
 pub(super) struct MaskedBlend {
-    client: Client,
+    client: GpuClient,
     format: FrameFormat,
     planes: Vec<u8>,
 }
 
 impl MaskedBlend {
-    pub(super) fn new(client: Client, format: FrameFormat, planes: Vec<u8>) -> Self {
+    pub(super) fn new(client: GpuClient, format: FrameFormat, planes: Vec<u8>) -> Self {
         Self {
             client,
             format,
@@ -78,88 +49,35 @@ impl MaskedBlend {
         }
     }
 
-    fn blend(&self, context: &FrameContext, planes: PlaneSet<'_>) {
+    fn blend(&self, planes: PlaneSet<'_>) -> Result<(), StageError> {
         let samples = planes.output.samples();
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
-        let mask = planes.mask.array::<u8>();
+        let (kernel, elements) = match self.format.sample {
+            SampleFormat::U8 => (&basic::BLEND_U8, samples.div_ceil(4)),
+            SampleFormat::F32 => (&basic::BLEND_F32, samples),
+            SampleFormat::U16 { .. } => (&basic::BLEND_U16, samples.div_ceil(2)),
+        };
 
-        // Safety: every binding names exactly as many elements as its plane holds, and the kernel
-        // writes nothing past the output's length.
-        unsafe {
-            match self.format.sample {
-                SampleFormat::U8 => {
-                    let base = planes.base.array::<u8>();
-                    let overlay = planes.overlay.array::<u8>();
-                    let output = planes.output.array::<u8>();
-                    blend_plane::launch_unchecked::<u8>(
-                        &self.client,
-                        cubes,
-                        shape,
-                        base,
-                        overlay,
-                        mask,
-                        output,
-                    );
-                },
-                SampleFormat::F32 => {
-                    let base = planes.base.array::<f32>();
-                    let overlay = planes.overlay.array::<f32>();
-                    let output = planes.output.array::<f32>();
-                    blend_float_plane::launch_unchecked(
-                        &self.client,
-                        cubes,
-                        shape,
-                        base,
-                        overlay,
-                        mask,
-                        output,
-                    );
-                },
-                _ => {
-                    let base = planes.base.array::<u16>();
-                    let overlay = planes.overlay.array::<u16>();
-                    let output = planes.output.array::<u16>();
-                    blend_plane::launch_unchecked::<u16>(
-                        &self.client,
-                        cubes,
-                        shape,
-                        base,
-                        overlay,
-                        mask,
-                        output,
-                    );
-                },
-            }
-        }
+        let max_workgroups = self.client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(elements, kernel.workgroup[0], max_workgroups);
+        let push = BlendPush {
+            samples: samples as u32,
+            row_stride,
+        };
+        let bindings = [
+            planes.base.as_range(),
+            planes.overlay.as_range(),
+            planes.mask.as_range(),
+            planes.output.as_range(),
+        ];
+
+        launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 
-    fn copy(&self, context: &FrameContext, base: &Plane, output: &Plane) {
-        let samples = output.samples();
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
-
-        // Safety: both bindings name exactly as many elements as their plane holds, and the kernel
-        // writes nothing past the output's length.
-        unsafe {
-            match self.format.sample {
-                SampleFormat::U8 => {
-                    let base = base.array::<u8>();
-                    let output = output.array::<u8>();
-                    copy_plane::launch_unchecked::<u8>(&self.client, cubes, shape, base, output);
-                },
-                SampleFormat::F32 => {
-                    let base = base.array::<f32>();
-                    let output = output.array::<f32>();
-                    copy_plane::launch_unchecked::<f32>(&self.client, cubes, shape, base, output);
-                },
-                _ => {
-                    let base = base.array::<u16>();
-                    let output = output.array::<u16>();
-                    copy_plane::launch_unchecked::<u16>(&self.client, cubes, shape, base, output);
-                },
-            }
-        }
+    fn copy(&self, base: &Plane, output: &Plane) -> Result<(), StageError> {
+        self.client
+            .copy_range(base.as_range(), output.as_range())
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 
@@ -199,9 +117,9 @@ impl Filter for MaskedBlend {
                     output: output_plane,
                 };
 
-                self.blend(context, planes);
+                self.blend(planes)?;
             } else {
-                self.copy(context, base_plane, output_plane);
+                self.copy(base_plane, output_plane)?;
             }
         }
 

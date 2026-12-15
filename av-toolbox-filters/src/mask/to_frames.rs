@@ -23,6 +23,7 @@ use av_toolbox_gpu::{
     FrameContext,
     FrameFormat,
     FrameLayout,
+    GpuClient,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -30,14 +31,22 @@ use av_toolbox_gpu::{
     StreamFormat,
     StreamTemplate,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::shaders::basic;
+
 const STAGE: &str = "mask/to_frames";
 const INPUT: usize = 0;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ToFramesPush {
+    samples: u32,
+    row_stride: u32,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -72,16 +81,6 @@ impl StageDefinition for ToFrames {
             .chunk_authority()]);
         SIGNATURE
     }
-}
-
-/// Writes each mask sample as its share of 255.
-#[cube(launch_unchecked)]
-fn share_of_peak(mask: &[u8], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = f32::cast_from(mask[ABSOLUTE_POS]) / 255.0;
 }
 
 fn not_a_mask() -> StageError {
@@ -197,7 +196,7 @@ impl FilterDefinition for ToFrames {
 
 /// Converts the full plane of every mask into a frame.
 struct MaskToFrames {
-    client: Client,
+    client: GpuClient,
     output: FrameFormat,
 }
 
@@ -213,16 +212,17 @@ impl Filter for MaskToFrames {
         let output_plane = output.plane(Channel::Y).ok_or_else(missing_output_plane)?;
 
         let samples = output_plane.samples();
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
-        let read = mask_plane.array::<u8>();
-        let write = output_plane.array::<f32>();
+        let kernel = &basic::SHARE_OF_PEAK;
+        let max_workgroups = self.client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+        let push = ToFramesPush {
+            samples: samples as u32,
+            row_stride,
+        };
+        let bindings = [mask_plane.as_range(), output_plane.as_range()];
 
-        // Safety: both bindings name exactly as many elements as their plane holds, and the kernel
-        // writes nothing past the output's length.
-        unsafe {
-            share_of_peak::launch_unchecked(&self.client, cubes, shape, read, write);
-        }
+        launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok(vec![output])
     }

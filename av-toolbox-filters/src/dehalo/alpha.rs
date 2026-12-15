@@ -32,12 +32,13 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -51,11 +52,11 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::{accepts_integer_or_f32_frames, at_least, between_f32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "dehalo/alpha";
 
@@ -145,13 +146,13 @@ struct ResizeTables {
 }
 
 impl ResizeTables {
-    fn new(client: &Client, from: (u32, u32), to: (u32, u32), kernel: &Kernel) -> Self {
+    fn new(client: &GpuClient, from: (u32, u32), to: (u32, u32), kernel: &Kernel) -> Result<Self, GpuError> {
         let across_taps = centred_taps(from.0, to.0, kernel);
         let down_taps = centred_taps(from.1, to.1, kernel);
-        let across = upload(client, &across_taps);
-        let down = upload(client, &down_taps);
+        let across = upload(client, &across_taps)?;
+        let down = upload(client, &down_taps)?;
 
-        Self { across, down }
+        Ok(Self { across, down })
     }
 }
 
@@ -173,36 +174,43 @@ pub(super) struct AlphaTables {
 
 impl AlphaTables {
     /// Builds the resize tables for one plane of `width` by `height`, sized according to `sizes`.
-    pub(super) fn new(client: &Client, width: u32, height: u32, sizes: &AlphaSizes) -> Self {
+    pub(super) fn new(
+        client: &GpuClient,
+        width: u32,
+        height: u32,
+        sizes: &AlphaSizes,
+    ) -> Result<Self, GpuError> {
         let full = (width, height);
-        let down = ResizeTables::new(client, full, sizes.small, &MITCHELL);
-        let up = ResizeTables::new(client, sizes.small, full, &SOFT_CUBIC);
+        let down = ResizeTables::new(client, full, sizes.small, &MITCHELL)?;
+        let up = ResizeTables::new(client, sizes.small, full, &SOFT_CUBIC)?;
 
-        let supersampled = sizes.supersampled.map(|large| Supersampled {
-            size: large,
-            clip_up: ResizeTables::new(client, full, large, &LANCZOS),
-            mask_up: ResizeTables::new(client, full, large, &MITCHELL),
-            back_down: ResizeTables::new(client, large, full, &LANCZOS),
-        });
+        let supersampled = match sizes.supersampled {
+            Some(large) => Some(Supersampled {
+                size: large,
+                clip_up: ResizeTables::new(client, full, large, &LANCZOS)?,
+                mask_up: ResizeTables::new(client, full, large, &MITCHELL)?,
+                back_down: ResizeTables::new(client, large, full, &LANCZOS)?,
+            }),
+            None => None,
+        };
 
-        Self {
+        Ok(Self {
             small: sizes.small,
             down,
             up,
             supersampled,
-        }
+        })
     }
 }
 
 /// Resizes `input` into `output` through `tables`, with a fresh scratch plane between the passes.
 fn resize_into(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     tables: &ResizeTables,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let rows = Scratch::new::<f32>(context, output.width(), input.height());
     let rows_plane = rows.plane();
     let planes = ResizePlanes {
@@ -211,33 +219,30 @@ fn resize_into(
         output,
     };
 
-    apply_float(client, &sizing, planes, &tables.across, &tables.down);
+    apply_float(client, planes, &tables.across, &tables.down)
 }
 
 /// Writes one plane's 3x3 maximum or minimum into `output`.
 fn extreme_into(
-    client: &Client,
-    context: &FrameContext,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     which: Extreme,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let planes = NeighbourPlanes { input, output };
 
-    extreme(client, &sizing, planes, which, Shape::Square);
+    extreme(client, planes, which, Shape::Square)
 }
 
 /// Runs `dehalo/alpha` on one f32 plane.
 pub(super) fn dehalo_alpha(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     tables: &AlphaTables,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     params: &AlphaParams,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let (small_width, small_height) = tables.small;
@@ -246,8 +251,8 @@ pub(super) fn dehalo_alpha(
     let halos = Scratch::new::<f32>(context, width, height);
     let small_plane = small.plane();
     let halos_plane = halos.plane();
-    resize_into(client, context, input, small_plane, &tables.down);
-    resize_into(client, context, small_plane, halos_plane, &tables.up);
+    resize_into(client, context, input, small_plane, &tables.down)?;
+    resize_into(client, context, small_plane, halos_plane, &tables.up)?;
 
     let clip_max = Scratch::new::<f32>(context, width, height);
     let clip_min = Scratch::new::<f32>(context, width, height);
@@ -257,10 +262,10 @@ pub(super) fn dehalo_alpha(
     let clip_min_plane = clip_min.plane();
     let halo_max_plane = halo_max.plane();
     let halo_min_plane = halo_min.plane();
-    extreme_into(client, context, input, clip_max_plane, Extreme::Maximum);
-    extreme_into(client, context, input, clip_min_plane, Extreme::Minimum);
-    extreme_into(client, context, halos_plane, halo_max_plane, Extreme::Maximum);
-    extreme_into(client, context, halos_plane, halo_min_plane, Extreme::Minimum);
+    extreme_into(client, input, clip_max_plane, Extreme::Maximum)?;
+    extreme_into(client, input, clip_min_plane, Extreme::Minimum)?;
+    extreme_into(client, halos_plane, halo_max_plane, Extreme::Maximum)?;
+    extreme_into(client, halos_plane, halo_min_plane, Extreme::Minimum)?;
 
     let lets = Scratch::new::<f32>(context, width, height);
     let lets_plane = lets.plane();
@@ -273,7 +278,7 @@ pub(super) fn dehalo_alpha(
         halo_min: halo_min_plane,
         output: lets_plane,
     };
-    blend_halo_mask(client, &sizing, halo_planes, params);
+    blend_halo_mask(client, halo_planes, params)?;
 
     let remove = Scratch::new::<f32>(context, width, height);
     let remove_plane = remove.plane();
@@ -284,9 +289,9 @@ pub(super) fn dehalo_alpha(
                 reference: lets_plane,
                 output: remove_plane,
             };
-            repair(client, &sizing, planes, RepairMode::One);
+            repair(client, planes, RepairMode::One)?;
         },
-        Some(large) => supersampled_clamp(client, context, large, input, lets_plane, remove_plane),
+        Some(large) => supersampled_clamp(client, context, large, input, lets_plane, remove_plane)?,
     }
 
     let strength_planes = StrengthPlanes {
@@ -294,19 +299,18 @@ pub(super) fn dehalo_alpha(
         remove: remove_plane,
         output,
     };
-    apply_strength(client, &sizing, strength_planes, params);
+    apply_strength(client, strength_planes, params)
 }
 
 /// Clamps the upscaled clip between the upscaled local extremes of `lets`, then scales it back.
 fn supersampled_clamp(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     tables: &Supersampled,
     input: DevicePlane<'_>,
     lets: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let (large_width, large_height) = tables.size;
@@ -315,8 +319,8 @@ fn supersampled_clamp(
     let lets_min = Scratch::new::<f32>(context, width, height);
     let lets_max_plane = lets_max.plane();
     let lets_min_plane = lets_min.plane();
-    extreme_into(client, context, lets, lets_max_plane, Extreme::Maximum);
-    extreme_into(client, context, lets, lets_min_plane, Extreme::Minimum);
+    extreme_into(client, lets, lets_max_plane, Extreme::Maximum)?;
+    extreme_into(client, lets, lets_min_plane, Extreme::Minimum)?;
 
     let clip_up = Scratch::new::<f32>(context, large_width, large_height);
     let highest = Scratch::new::<f32>(context, large_width, large_height);
@@ -324,9 +328,9 @@ fn supersampled_clamp(
     let clip_up_plane = clip_up.plane();
     let highest_plane = highest.plane();
     let lowest_plane = lowest.plane();
-    resize_into(client, context, input, clip_up_plane, &tables.clip_up);
-    resize_into(client, context, lets_max_plane, highest_plane, &tables.mask_up);
-    resize_into(client, context, lets_min_plane, lowest_plane, &tables.mask_up);
+    resize_into(client, context, input, clip_up_plane, &tables.clip_up)?;
+    resize_into(client, context, lets_max_plane, highest_plane, &tables.mask_up)?;
+    resize_into(client, context, lets_min_plane, lowest_plane, &tables.mask_up)?;
 
     let clamped = Scratch::new::<f32>(context, large_width, large_height);
     let clamped_plane = clamped.plane();
@@ -336,9 +340,9 @@ fn supersampled_clamp(
         lowest: lowest_plane,
         output: clamped_plane,
     };
-    clamp_between(client, &sizing, clamp_planes);
+    clamp_between(client, clamp_planes)?;
 
-    resize_into(client, context, clamped_plane, output, &tables.back_down);
+    resize_into(client, context, clamped_plane, output, &tables.back_down)
 }
 
 fn not_frames() -> StageError {
@@ -529,7 +533,8 @@ impl FilterDefinition for Alpha {
                 return Err(missing_dimensions(*channel));
             };
             let sizes = checked_alpha_sizes(STAGE, *channel, width, height, &params)?;
-            let plane_tables = AlphaTables::new(&client, width, height, &sizes);
+            let plane_tables =
+                AlphaTables::new(&client, width, height, &sizes).map_err(|error| gpu_error(STAGE, error))?;
             tables.push(Some(plane_tables));
         }
 
@@ -553,7 +558,7 @@ impl FilterDefinition for Alpha {
 
 /// Runs `dehalo/alpha` on every selected plane of a frame.
 struct Dehaloer {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     params: AlphaParams,
     /// One set of tables per plane, for the selected planes only.
@@ -578,9 +583,8 @@ impl PlaneFilter for Dehaloer {
             return Err(missing_tables(plane_index));
         };
 
-        dehalo_alpha(&self.client, context, tables, input, output, &self.params);
-
-        Ok(())
+        dehalo_alpha(&self.client, context, tables, input, output, &self.params)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

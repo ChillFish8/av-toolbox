@@ -3,10 +3,9 @@ use av_toolbox_cubek::dehalo::PADDING;
 use av_toolbox_cubek::padding::{crop, pad};
 use av_toolbox_cubek::values::{narrow, widen};
 use av_toolbox_cubek::warp::{WarpParams, WarpPlanes, warp_sharp};
-use av_toolbox_gpu::{Client, FrameContext};
+use av_toolbox_gpu::{FrameContext, GpuClient, GpuError};
 
 use crate::scratch::{self, Scratch};
-use crate::sizing::Sizing;
 
 /// Runs [warp_sharp] on `input` grown by [PADDING] on every side, then crops the result into
 /// `output`.
@@ -14,13 +13,12 @@ use crate::sizing::Sizing;
 /// `input` is rounded to whole samples before the warp and widened back to code values after, the
 /// way aWarpSharp2's own mask and warp work in integer samples.
 pub(crate) fn padded_warp(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     params: &WarpParams,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let padded_width = width + 2 * PADDING;
@@ -28,19 +26,12 @@ pub(crate) fn padded_warp(
 
     let padded = Scratch::new::<f32>(context, padded_width, padded_height);
     let padded_plane = padded.plane();
-    pad(client, &sizing, input, padded_plane, PADDING);
+    pad(client, input, padded_plane, PADDING)?;
 
     let peak = params.peak() as f32;
     let narrowed = scratch::samples(context, padded_width, padded_height, params.element);
     let narrowed_plane = narrowed.plane();
-    narrow(
-        client,
-        &sizing,
-        padded_plane,
-        narrowed_plane,
-        params.element,
-        peak,
-    );
+    narrow(client, padded_plane, narrowed_plane, params.element, peak)?;
 
     let mask = Scratch::new::<u32>(context, padded_width, padded_height);
     let warp_scratch = Scratch::new::<u32>(context, padded_width, padded_height);
@@ -54,11 +45,11 @@ pub(crate) fn padded_warp(
         scratch: warp_scratch_plane,
         output: warped_plane,
     };
-    warp_sharp(client, &sizing, warp_planes, params);
+    warp_sharp(client, warp_planes, params)?;
 
     let widened = Scratch::new::<f32>(context, padded_width, padded_height);
     let widened_plane = widened.plane();
-    widen(client, &sizing, warped_plane, widened_plane, params.element);
+    widen(client, warped_plane, widened_plane, params.element)?;
 
-    crop(client, &sizing, widened_plane, output, PADDING);
+    crop(client, widened_plane, output, PADDING)
 }

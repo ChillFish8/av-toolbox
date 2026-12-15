@@ -55,7 +55,7 @@ pub(crate) struct Args {
     #[arg(short, long, env = "AVTB_DEVICE", default_value = "default", global = true)]
     pub(crate) device: Device,
 
-    /// How the av-denoise stages pick between their candidate kernels.
+    /// How tunable GPU stages (av-denoise and CNN filters) pick between their candidate kernels.
     ///
     /// `auto` times the candidates of any kernel without a stored result and stores the fastest.
     ///

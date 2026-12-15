@@ -17,8 +17,8 @@ use super::chain::{Chain, held, lost_slot, no_prediction, state_of};
 use crate::deinterlace::qtgmc::STAGE;
 use crate::deinterlace::rebuild::channel_plane;
 use crate::deinterlace::spatial::Predictor;
+use crate::dispatch::gpu_error;
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 fn no_luma() -> StageError {
     let message = format!("{STAGE} was handed a frame without a luma plane");
@@ -64,7 +64,7 @@ impl Chain {
         let mut edi = Vec::with_capacity(channels.len());
         for channel in channels {
             let source = channel_plane(STAGE, frame, *channel)?;
-            let widened = self.rebuilder.widened(context, source, *channel);
+            let widened = self.rebuilder.widened(context, source, *channel)?;
             edi.push(widened);
         }
 
@@ -74,23 +74,23 @@ impl Chain {
 
         if !self.mode.is_repair() {
             let source = channel_plane(STAGE, frame, channels[0])?;
-            let bob = self.rebuilder.widened(context, source, channels[0]);
+            let bob = self.rebuilder.widened(context, source, channels[0])?;
             return Ok(FieldState::new(Some(meta), bob, edi));
         }
 
-        let bob = self.blurred(context, luma.plane());
+        let bob = self.blurred(context, luma.plane())?;
         let rebuilt = self.rebuilt_luma(context, luma.plane(), kept)?;
         let state = FieldState::new(Some(meta), bob, edi);
 
         Ok(state.with_rebuilt(rebuilt))
     }
 
-    fn blurred(&self, context: &FrameContext, luma: DevicePlane<'_>) -> Scratch {
+    fn blurred(&self, context: &FrameContext, luma: DevicePlane<'_>) -> Result<Scratch, StageError> {
         let output = self.scratch(context, 0);
-        let sizing = Sizing(context);
-        vertical_blur(self.rebuilder.client(), &sizing, luma, output.plane());
+        vertical_blur(self.rebuilder.client(), luma, output.plane())
+            .map_err(|error| gpu_error(STAGE, error))?;
 
-        output
+        Ok(output)
     }
 
     /// `luma` with the field of parity `kept` kept and the other rows rebuilt by the spatial predictor.
@@ -101,11 +101,11 @@ impl Chain {
         kept: Parity,
     ) -> Result<Scratch, StageError> {
         if let Predictor::Cubic = self.predictor {
-            let bobbed = self.bobbed(context, luma, 0, kept);
+            let bobbed = self.bobbed(context, luma, 0, kept)?;
             return Ok(bobbed);
         }
 
-        let rebuilt = self.rebuilder.one_field(context, 0, luma, kept.row_offset());
+        let rebuilt = self.rebuilder.one_field(context, 0, luma, kept.row_offset())?;
         rebuilt.ok_or_else(|| no_prediction(0))
     }
 
@@ -174,13 +174,17 @@ impl Chain {
         };
 
         let client = self.rebuilder.client();
-        let sizing = Sizing(context);
         let settings = &self.settings.motion;
-        let taken = cache.take_buffers(client, &self.grid, 1).pop();
+        let taken = cache
+            .take_buffers(client, &self.grid, 1)
+            .map_err(|error| gpu_error(STAGE, error))?
+            .pop();
         let Some(buffers) = taken else {
             return Err(lost_slot("motion buffers", field));
         };
-        let flags = cache.take_flags(client, 1);
+        let flags = cache
+            .take_flags(client, 1)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let state = state_of(cache, field)?;
         let next_state = state_of(cache, next)?;
@@ -189,26 +193,28 @@ impl Chain {
         let centre = pyramid_of(centre_levels);
         let searched = pyramid_of(next_levels);
         let motion_field = buffers.field(settings.pel, false);
-        search(client, &sizing, &centre, &searched, &motion_field, settings, None);
+        search(client, &centre, &searched, &motion_field, settings, None)
+            .map_err(|error| gpu_error(STAGE, error))?;
         scene_change_flags(
             client,
             &[motion_field],
             flags.plane(),
             self.settings.mask_scene_change,
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
-        let mask = self.masked(context, tables, &buffers, &flags);
+        let mask = self.masked(context, tables, &buffers, &flags)?;
         let edi = held(&state.edi, "edi", field)?;
         let rebuilt = held(&state.rebuilt, "rebuilt luma", field)?;
         let blended = self.scratch(context, 0);
         repair_blend(
             client,
-            &sizing,
             edi[0].plane(),
             rebuilt.plane(),
             mask.plane(),
             blended.plane(),
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
         let Some(state) = cache.field_mut(field) else {
             return Err(lost_slot("state", field));
@@ -230,21 +236,20 @@ impl Chain {
         tables: &SadMaskTables,
         buffers: &FieldBuffers,
         flags: &SceneFlags,
-    ) -> Scratch {
+    ) -> Result<Scratch, StageError> {
         let output = self.scratch(context, 0);
-        let sizing = Sizing(context);
         let motion_field = buffers.field(self.settings.motion.pel, false);
         let flag = flags.flag(0);
         sad_mask(
             self.rebuilder.client(),
-            &sizing,
             &motion_field,
             flag,
             tables,
             output.plane(),
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
-        output
+        Ok(output)
     }
 }
 

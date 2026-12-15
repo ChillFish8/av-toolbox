@@ -26,7 +26,6 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
@@ -34,6 +33,7 @@ use av_toolbox_gpu::{
     FrameError,
     FrameFormat,
     FrameMeta,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -47,10 +47,10 @@ use serde::Deserialize;
 use super::planes::plane_like;
 use crate::bits::sample_kind;
 use crate::checks::{accepts_integer_or_f32_frames, between_i32};
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::scratch::device_plane;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 pub(crate) const STAGE: &str = "deblock/h264";
 
@@ -261,7 +261,7 @@ impl FilterDefinition for H264 {
         let client = context.client().clone();
         let padded = padded_sizes(&input, &deblocking.selected);
         let layout_planes = uniform_layout(&padded, deblocking.thresholds);
-        let layout = upload_layout(&client, &layout_planes);
+        let layout = upload_layout(&client, &layout_planes).map_err(|error| gpu_error(STAGE, error))?;
         let deblocker = Deblocker {
             client,
             format: input,
@@ -276,7 +276,7 @@ impl FilterDefinition for H264 {
 /// Deblocks the selected planes of every frame, with one wavefront launch covering all of them and the
 /// layout uploaded at build.
 struct Deblocker {
-    client: Client,
+    client: GpuClient,
     format: FrameFormat,
     deblocking: Deblocking,
     layout: DeblockLayout,
@@ -298,17 +298,18 @@ impl Deblocker {
     }
 
     /// Deblocks `sources`, the selected planes in channel order, into the same-sized `targets`.
-    fn deblock_selected(&self, context: &FrameContext, sources: &[&Plane], targets: &[&Plane]) {
+    fn deblock_selected(
+        &self,
+        context: &FrameContext,
+        sources: &[&Plane],
+        targets: &[&Plane],
+    ) -> Result<(), StageError> {
         let mut inputs = Vec::with_capacity(sources.len());
         let mut outputs = Vec::with_capacity(targets.len());
 
         for (source, target) in sources.iter().zip(targets) {
-            // Safety: the source is a plane of the clip's format, whose sample type is the element `deblock`
-            // reads for `self.deblocking.samples`.
-            let input = unsafe { device_plane(source) };
-
-            // Safety: as above, for a plane of a frame allocated in the clip's format.
-            let output = unsafe { device_plane(target) };
+            let input = device_plane(source);
+            let output = device_plane(target);
 
             inputs.push(input);
             outputs.push(output);
@@ -321,16 +322,9 @@ impl Deblocker {
         let samples = self.deblocking.samples;
         let bytes = self.layout.bytes();
         let scratch = context.scratch(bytes);
-        let sizing = Sizing(context);
 
-        deblock(
-            &self.client,
-            &sizing,
-            planes,
-            scratch.handle(),
-            &self.layout,
-            samples,
-        );
+        deblock(&self.client, planes, scratch.gpu_buffer(), &self.layout, samples)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 
@@ -366,7 +360,7 @@ impl Filter for Deblocker {
         }
 
         let target_refs: Vec<&Plane> = targets.iter().collect();
-        self.deblock_selected(context, &sources, &target_refs);
+        self.deblock_selected(context, &sources, &target_refs)?;
 
         match Frame::from_planes(self.format, planes, meta) {
             Ok(frame) => Ok(vec![frame]),

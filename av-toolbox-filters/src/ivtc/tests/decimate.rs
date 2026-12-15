@@ -57,9 +57,9 @@ fn capabilities() -> Capabilities {
     let accelerator = default_accelerators()[0];
 
     Capabilities::builder(accelerator)
-        .plane_size(64, 64)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
+        .subgroup_size(64)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
         .build()
 }
 

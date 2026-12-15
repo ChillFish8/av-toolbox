@@ -3,12 +3,11 @@ use std::fmt;
 use av_toolbox_core::StageError;
 use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::aa::{merge_fields, transpose};
-use av_toolbox_gpu::{Channel, Client, FrameContext, FrameFormat};
+use av_toolbox_gpu::{Channel, FrameContext, FrameFormat, GpuClient, GpuError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 /// The axes an anti-aliasing stage works along.
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Deserialize, JsonSchema)]
@@ -94,7 +93,13 @@ pub(crate) trait FieldPass {
     /// Keeps the rows of `input` whose parity is `offset` and rebuilds the others into `output`.
     ///
     /// Both are f32 planes of one size, with an even height.
-    fn run(&self, context: &FrameContext, input: DevicePlane<'_>, output: DevicePlane<'_>, offset: u32);
+    fn run(
+        &self,
+        context: &FrameContext,
+        input: DevicePlane<'_>,
+        output: DevicePlane<'_>,
+        offset: u32,
+    ) -> Result<(), GpuError>;
 
     /// Runs the pass keeping the even rows into `even_output` and the one keeping the odd rows into
     /// `odd_output`.
@@ -104,9 +109,9 @@ pub(crate) trait FieldPass {
         input: DevicePlane<'_>,
         even_output: DevicePlane<'_>,
         odd_output: DevicePlane<'_>,
-    ) {
-        self.run(context, input, even_output, 0);
-        self.run(context, input, odd_output, 1);
+    ) -> Result<(), GpuError> {
+        self.run(context, input, even_output, 0)?;
+        self.run(context, input, odd_output, 1)
     }
 }
 
@@ -115,14 +120,14 @@ pub(crate) trait FieldPass {
 /// A vertical run averages the `vertical` pass keeping the even rows with the one keeping the odd rows.
 /// A horizontal run does the same with the `horizontal` pass on the transposed plane.
 pub(crate) fn run_direction(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     vertical: &impl FieldPass,
     horizontal: &impl FieldPass,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     direction: Direction,
-) {
+) -> Result<(), GpuError> {
     match direction {
         Direction::Vertical => run_vertical(client, context, vertical, input, output),
         Direction::Horizontal => run_horizontal(client, context, horizontal, input, output),
@@ -130,20 +135,20 @@ pub(crate) fn run_direction(
             let vertical_result = Scratch::new::<f32>(context, input.width(), input.height());
             let vertical_plane = vertical_result.plane();
 
-            run_vertical(client, context, vertical, input, vertical_plane);
-            run_horizontal(client, context, horizontal, vertical_plane, output);
+            run_vertical(client, context, vertical, input, vertical_plane)?;
+            run_horizontal(client, context, horizontal, vertical_plane, output)
         },
     }
 }
 
 /// Averages the field pass keeping the even rows with the one keeping the odd rows.
 fn run_vertical(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     pass: &impl FieldPass,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let even_kept = Scratch::new::<f32>(context, width, height);
@@ -151,29 +156,27 @@ fn run_vertical(
     let even_plane = even_kept.plane();
     let odd_plane = odd_kept.plane();
 
-    pass.run_both(context, input, even_plane, odd_plane);
+    pass.run_both(context, input, even_plane, odd_plane)?;
 
-    let sizing = Sizing(context);
-    merge_fields(client, &sizing, even_plane, odd_plane, output);
+    merge_fields(client, even_plane, odd_plane, output)
 }
 
 /// Anti-aliases the transposed plane vertically and transposes the result back.
 fn run_horizontal(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     pass: &impl FieldPass,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
-    let sizing = Sizing(context);
     let transposed = Scratch::new::<f32>(context, height, width);
     let filtered = Scratch::new::<f32>(context, height, width);
     let transposed_plane = transposed.plane();
     let filtered_plane = filtered.plane();
 
-    transpose(client, &sizing, input, transposed_plane);
-    run_vertical(client, context, pass, transposed_plane, filtered_plane);
-    transpose(client, &sizing, filtered_plane, output);
+    transpose(client, input, transposed_plane)?;
+    run_vertical(client, context, pass, transposed_plane, filtered_plane)?;
+    transpose(client, filtered_plane, output)
 }

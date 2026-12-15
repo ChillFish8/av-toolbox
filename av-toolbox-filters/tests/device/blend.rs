@@ -177,12 +177,7 @@ impl BuildTask for BlendOnce {
             .iter()
             .map(|channel| {
                 let plane = output.plane(*channel).expect("the output carries this channel");
-                let handle = plane.buffer().handle().clone();
-                let bytes = build
-                    .client()
-                    .read_one(handle)
-                    .expect("the device should hand back the plane");
-                bytes.to_vec()
+                crate::support::read_plane_bytes(build, plane)
             })
             .collect()
     }

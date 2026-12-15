@@ -318,14 +318,10 @@ fn the_output_is_f32_for_every_input() {
 #[test]
 fn the_level_summary_names_each_level_by_its_features() {
     let layer = LayerRun {
-        forced: false,
-        fused: true,
-        candidate: Some(Candidate::FusedCubek),
-        winograd_offered: false,
+        candidate: Candidate::TiledGemm32x32,
     };
     let deepest = LayerRun {
-        candidate: None,
-        ..layer
+        candidate: Candidate::TiledGemm64x64,
     };
     let mut layers = vec![layer; 56];
     layers[24..32].fill(deepest);
@@ -334,7 +330,7 @@ fn the_level_summary_names_each_level_by_its_features() {
 
     assert_eq!(
         summary,
-        "64: fused-cubek x16, 128: fused-cubek x16, 256: fused-cubek x16, 512: cubek x8"
+        "64: tiled-gemm-32x32 x16, 128: tiled-gemm-32x32 x16, 256: tiled-gemm-32x32 x16, 512: tiled-gemm-64x64 x8"
     );
 }
 
@@ -342,10 +338,7 @@ fn the_level_summary_names_each_level_by_its_features() {
 #[should_panic(expected = "ResBlock convolutions per pass")]
 fn the_level_summary_panics_on_a_partial_pass() {
     let layer = LayerRun {
-        forced: false,
-        fused: true,
-        candidate: Some(Candidate::FusedCubek),
-        winograd_offered: false,
+        candidate: Candidate::TiledGemm32x32,
     };
     let layers = vec![layer; 57];
 

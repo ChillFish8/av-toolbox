@@ -3,12 +3,12 @@ use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::depth::Element;
 use av_toolbox_cubek::resize::{Kernel, ResizePlanes, Samples, Weights, apply, taps, upload};
 use av_toolbox_cubek::values::FloatCodes;
-use av_toolbox_gpu::{Channel, Client, Frame, FrameContext, FrameFormat, Plane, SampleFormat};
+use av_toolbox_gpu::{Channel, Frame, FrameContext, FrameFormat, GpuClient, GpuError, Plane, SampleFormat};
 
 use super::geometry::{Geometry, PlaneShape};
 use crate::bits::bits_of;
 use crate::codes::sample_range;
-use crate::sizing::Sizing;
+use crate::dispatch::gpu_error;
 
 /// One plane's weight tables on the device.
 pub(crate) struct Tables {
@@ -17,13 +17,13 @@ pub(crate) struct Tables {
 }
 
 impl Tables {
-    pub(crate) fn new(client: &Client, shape: &PlaneShape, kernel: &Kernel) -> Self {
+    pub(crate) fn new(client: &GpuClient, shape: &PlaneShape, kernel: &Kernel) -> Result<Self, GpuError> {
         let across_taps = taps(shape.width, shape.across.scale, shape.across.offset, kernel);
         let down_taps = taps(shape.height, shape.down.scale, shape.down.offset, kernel);
-        let across = upload(client, &across_taps);
-        let down = upload(client, &down_taps);
+        let across = upload(client, &across_taps)?;
+        let down = upload(client, &down_taps)?;
 
-        Self { across, down }
+        Ok(Self { across, down })
     }
 }
 
@@ -60,38 +60,28 @@ pub(crate) fn samples_between(input: &FrameFormat, output: SampleFormat, chroma:
 
 /// Resizes `input` into `output` through `tables`, whatever their sizes.
 pub(crate) fn resize_plane(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     input: &Plane,
     output: &Plane,
     tables: &Tables,
     samples: Samples,
-) {
-    let (in_width, in_height) = input.dimensions();
-    let (out_width, out_height) = output.dimensions();
+) -> Result<(), GpuError> {
+    let (_, in_height) = input.dimensions();
+    let (out_width, _) = output.dimensions();
     let scratch_bytes = out_width as usize * in_height as usize * size_of::<f32>();
     let scratch = context.scratch(scratch_bytes);
 
-    let input_handle = input.buffer().handle();
-    let scratch_handle = scratch.handle();
-    let output_handle = output.buffer().handle();
-
-    // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-    let input_plane = unsafe { DevicePlane::new(input_handle, in_width, in_height) };
-
-    // Safety: the scratch was sized for exactly `out_width * in_height` f32 samples.
-    let scratch_plane = unsafe { DevicePlane::new(scratch_handle, out_width, in_height) };
-
-    // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-    let output_plane = unsafe { DevicePlane::new(output_handle, out_width, out_height) };
+    let input_plane = DevicePlane::from_plane(input);
+    let scratch_plane = DevicePlane::new(scratch.as_range(), out_width, in_height);
+    let output_plane = DevicePlane::from_plane(output);
 
     let planes = ResizePlanes {
         input: input_plane,
         scratch: scratch_plane,
         output: output_plane,
     };
-    let sizing = Sizing(context);
-    apply(client, &sizing, planes, &tables.across, &tables.down, samples);
+    apply(client, planes, &tables.across, &tables.down, samples)
 }
 
 fn is_chroma(channel: Channel) -> bool {
@@ -111,7 +101,7 @@ fn missing_channel(stage: &str) -> StageError {
 }
 
 pub(super) struct Resizer {
-    client: Client,
+    client: GpuClient,
     stage: String,
     output: FrameFormat,
     luma_samples: Samples,
@@ -125,20 +115,24 @@ pub(super) struct Resizer {
 impl Resizer {
     /// Builds and uploads every plane's weight tables once.
     pub(super) fn new(
-        client: Client,
+        client: GpuClient,
         stage: String,
         input: &FrameFormat,
         output: FrameFormat,
         shapes: &Geometry,
         kernel: &Kernel,
         identity: bool,
-    ) -> Self {
+    ) -> Result<Self, StageError> {
         let luma_samples = samples_between(input, output.sample, false);
         let chroma_samples = samples_between(input, output.sample, true);
-        let luma = Tables::new(&client, &shapes.luma, kernel);
-        let chroma = shapes.chroma.map(|shape| Tables::new(&client, &shape, kernel));
+        let luma = Tables::new(&client, &shapes.luma, kernel).map_err(|error| gpu_error(&stage, error))?;
+        let chroma = shapes
+            .chroma
+            .map(|shape| Tables::new(&client, &shape, kernel))
+            .transpose()
+            .map_err(|error| gpu_error(&stage, error))?;
 
-        Self {
+        Ok(Self {
             client,
             stage,
             output,
@@ -147,7 +141,7 @@ impl Resizer {
             luma,
             chroma,
             identity,
-        }
+        })
     }
 
     fn samples_of(&self, channel: Channel) -> Samples {
@@ -193,7 +187,8 @@ impl Filter for Resizer {
             let tables = self.tables_for(*channel);
             let samples = self.samples_of(*channel);
 
-            resize_plane(&self.client, context, input_plane, output_plane, tables, samples);
+            resize_plane(&self.client, context, input_plane, output_plane, tables, samples)
+                .map_err(|error| gpu_error(&self.stage, error))?;
         }
 
         Ok(vec![output])

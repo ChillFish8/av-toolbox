@@ -3,8 +3,6 @@ use av_denoise_core::{
     EngineSpec,
     Geometry,
     HqParams,
-    MotionCompensationMode,
-    MotionSearch,
     Nl4dOptions,
     NlmeansAlgorithm,
     NlmeansHqOptions,
@@ -63,6 +61,7 @@ fn engine_held(spec: fn(Geometry) -> EngineSpec) -> usize {
         input: av_denoise_core::SampleFormat::U8,
         output: av_denoise_core::SampleFormat::F32,
         chroma_siting: av_denoise_core::ChromaSiting::Unknown,
+        full_range: false,
     };
     let built = spec(geometry);
 
@@ -100,7 +99,6 @@ fn nlmeans_defaults_to_the_base_preset() {
     assert_eq!(options.tuning.patch_radius, None);
     assert_eq!(options.tuning.strength, None);
     assert_eq!(options.prefilter, PrefilterMode::None);
-    assert_eq!(options.motion_compensation, MotionCompensationMode::None);
     assert_eq!(held(&args), 2);
 }
 
@@ -160,18 +158,6 @@ fn per_plane_overrides_fall_back_to_shared() {
 }
 
 #[test]
-fn motion_compensation_uses_the_default_search() {
-    let args: NlmeansArgs = parsed(json!({ "motion_compensation": true }));
-
-    let NlmeansAlgorithm::Fast(options) = nlmeans_algorithm(&args, PlaneGroup::Luma) else {
-        panic!("nlmeans should run the fast variant");
-    };
-
-    let expected = MotionCompensationMode::from(MotionSearch::default());
-    assert_eq!(options.motion_compensation, expected);
-}
-
-#[test]
 fn a_prefilter_is_parsed_with_av_denoise_syntax() {
     let args: NlmeansArgs = parsed(json!({ "prefilter": "bilateral:2.0,0.1" }));
 
@@ -221,15 +207,15 @@ fn nl4d_radii_default_to_av_denoise() {
     let defaults = av_denoise_core::Nl4dOptions::default();
     assert_eq!(options.temporal_radius, defaults.temporal_radius);
     assert_eq!(options.spatial_radius, defaults.spatial_radius);
-    assert!(!options.grain_export);
-    assert_eq!(held(&args), 12);
+    assert!(!options.grain_data);
+    assert_eq!(held(&args), 15);
 }
 
 #[test]
 fn nl4d_holds_twice_its_radius_and_its_look_ahead() {
     let args: Nl4dArgs = parsed(json!({ "temporal_radius": 3 }));
 
-    assert_eq!(held(&args), 14);
+    assert_eq!(held(&args), 18);
 }
 
 #[test]
@@ -255,7 +241,7 @@ fn nlmeans_hq_without_sigma_holds_what_the_engine_holds() {
     });
 
     assert_eq!(held(&args), expected);
-    assert_eq!(held(&args), 10);
+    assert_eq!(held(&args), 13);
 }
 
 #[test]
