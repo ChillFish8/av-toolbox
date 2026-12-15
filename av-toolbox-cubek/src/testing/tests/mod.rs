@@ -4,11 +4,8 @@ mod matrix;
 
 // Slice 1E: deband + deblock
 
-#[cfg(any())]
 mod h264;
-#[cfg(any())]
 mod pp7;
-#[cfg(any())]
 mod qed;
 
 // Slice 1B: analysis

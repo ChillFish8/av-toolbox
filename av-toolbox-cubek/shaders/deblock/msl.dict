@@ -1,0 +1,2884 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _13
+{
+    uint _m0[1];
+};
+
+constant uint _10 = AVD_SPEC_0;
+
+struct _11
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+    uint _m3;
+    uint _m4;
+};
+
+struct _14
+{
+    _11 _m0;
+};
+
+kernel void h264_h264_crop(device _13& _4 [[buffer(0)]], device _13& _5 [[buffer(1)]], constant _14& _3 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    do
+    {
+        uint _50 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+        if (_10 == 0u)
+        {
+            uint _55 = _50 * 4u;
+            bool _58 = _55 >= _3._m0._m0;
+            if (_58)
+            {
+            }
+            else
+            {
+                uint _91;
+                if (_58)
+                {
+                    _91 = 0u;
+                }
+                else
+                {
+                    bool _70 = _3._m0._m4 == 0u;
+                    if (_70)
+                    {
+                        break;
+                    }
+                    if (_70)
+                    {
+                        break;
+                    }
+                    _91 = _4._m0[(_3._m0._m2 + ((_55 / _3._m0._m4) * _3._m0._m3)) + (_55 % _3._m0._m4)];
+                }
+                uint _92 = _55 + 1u;
+                uint _122;
+                if (_92 >= _3._m0._m0)
+                {
+                    _122 = 0u;
+                }
+                else
+                {
+                    bool _101 = _3._m0._m4 == 0u;
+                    if (_101)
+                    {
+                        break;
+                    }
+                    if (_101)
+                    {
+                        break;
+                    }
+                    _122 = _4._m0[(_3._m0._m2 + ((_92 / _3._m0._m4) * _3._m0._m3)) + (_92 % _3._m0._m4)];
+                }
+                uint _123 = _55 + 2u;
+                uint _153;
+                if (_123 >= _3._m0._m0)
+                {
+                    _153 = 0u;
+                }
+                else
+                {
+                    bool _132 = _3._m0._m4 == 0u;
+                    if (_132)
+                    {
+                        break;
+                    }
+                    if (_132)
+                    {
+                        break;
+                    }
+                    _153 = _4._m0[(_3._m0._m2 + ((_123 / _3._m0._m4) * _3._m0._m3)) + (_123 % _3._m0._m4)];
+                }
+                uint _154 = _55 + 3u;
+                uint _184;
+                if (_154 >= _3._m0._m0)
+                {
+                    _184 = 0u;
+                }
+                else
+                {
+                    bool _163 = _3._m0._m4 == 0u;
+                    if (_163)
+                    {
+                        break;
+                    }
+                    if (_163)
+                    {
+                        break;
+                    }
+                    _184 = _4._m0[(_3._m0._m2 + ((_154 / _3._m0._m4) * _3._m0._m3)) + (_154 % _3._m0._m4)];
+                }
+                _5._m0[_50] = (((_91 & 255u) | ((_122 & 255u) << uint(8))) | ((_153 & 255u) << uint(16))) | ((_184 & 255u) << uint(24));
+            }
+        }
+        else
+        {
+            if (_10 == 1u)
+            {
+                uint _200 = _50 * 2u;
+                bool _203 = _200 >= _3._m0._m0;
+                if (_203)
+                {
+                }
+                else
+                {
+                    uint _236;
+                    if (_203)
+                    {
+                        _236 = 0u;
+                    }
+                    else
+                    {
+                        bool _215 = _3._m0._m4 == 0u;
+                        if (_215)
+                        {
+                            break;
+                        }
+                        if (_215)
+                        {
+                            break;
+                        }
+                        _236 = _4._m0[(_3._m0._m2 + ((_200 / _3._m0._m4) * _3._m0._m3)) + (_200 % _3._m0._m4)];
+                    }
+                    uint _237 = _200 + 1u;
+                    uint _267;
+                    if (_237 >= _3._m0._m0)
+                    {
+                        _267 = 0u;
+                    }
+                    else
+                    {
+                        bool _246 = _3._m0._m4 == 0u;
+                        if (_246)
+                        {
+                            break;
+                        }
+                        if (_246)
+                        {
+                            break;
+                        }
+                        _267 = _4._m0[(_3._m0._m2 + ((_237 / _3._m0._m4) * _3._m0._m3)) + (_237 % _3._m0._m4)];
+                    }
+                    _5._m0[_50] = (_236 & 65535u) | ((_267 & 65535u) << uint(16));
+                }
+            }
+            else
+            {
+                bool _275 = _50 >= _3._m0._m0;
+                if (_275)
+                {
+                }
+                else
+                {
+                    uint _308;
+                    if (_275)
+                    {
+                        _308 = 0u;
+                    }
+                    else
+                    {
+                        bool _287 = _3._m0._m4 == 0u;
+                        if (_287)
+                        {
+                            break;
+                        }
+                        if (_287)
+                        {
+                            break;
+                        }
+                        _308 = _4._m0[(_3._m0._m2 + ((_50 / _3._m0._m4) * _3._m0._m3)) + (_50 % _3._m0._m4)];
+                    }
+                    _5._m0[_50] = _308;
+                }
+            }
+        }
+        break;
+    } while(false);
+}
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _16
+{
+    uint _m0[1];
+};
+
+constant uint _13 = AVD_SPEC_0;
+
+struct _14
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+    uint _m3;
+    uint _m4;
+    uint _m5;
+};
+
+struct _17
+{
+    _14 _m0;
+};
+
+kernel void h264_h264_pad(device _16& _4 [[buffer(0)]], device _16& _5 [[buffer(1)]], constant _17& _3 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    do
+    {
+        uint _57 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+        if (_57 >= _3._m0._m0)
+        {
+        }
+        else
+        {
+            bool _66 = _3._m0._m5 == 0u;
+            if (_66)
+            {
+                break;
+            }
+            int _71 = int(_57 % _3._m0._m5);
+            if (_66)
+            {
+                break;
+            }
+            int _79 = int(_57 / _3._m0._m5);
+            uint _119;
+            if (_3._m0._m2 <= 1u)
+            {
+                _119 = 0u;
+            }
+            else
+            {
+                uint _86 = _3._m0._m2 * 2u;
+                int _87 = int(_86);
+                if (_87 == 0)
+                {
+                    break;
+                }
+                if ((_87 == (-1)) && (_71 == int(0x80000000)))
+                {
+                    break;
+                }
+                int _98 = _71 - _87 * (_71 / _87);
+                int _110;
+                if (_98 < 0)
+                {
+                    int _108;
+                    if (_87 < 0)
+                    {
+                        _108 = 0 - _87;
+                    }
+                    else
+                    {
+                        _108 = _87;
+                    }
+                    _110 = _98 + _108;
+                }
+                else
+                {
+                    _110 = _98;
+                }
+                uint _111 = uint(_110);
+                uint _118;
+                if (_111 < _3._m0._m2)
+                {
+                    _118 = _111;
+                }
+                else
+                {
+                    _118 = (_86 - 1u) - _111;
+                }
+                _119 = _118;
+            }
+            uint _159;
+            if (_3._m0._m3 <= 1u)
+            {
+                _159 = 0u;
+            }
+            else
+            {
+                uint _126 = _3._m0._m3 * 2u;
+                int _127 = int(_126);
+                if (_127 == 0)
+                {
+                    break;
+                }
+                if ((_127 == (-1)) && (_79 == int(0x80000000)))
+                {
+                    break;
+                }
+                int _138 = _79 - _127 * (_79 / _127);
+                int _150;
+                if (_138 < 0)
+                {
+                    int _148;
+                    if (_127 < 0)
+                    {
+                        _148 = 0 - _127;
+                    }
+                    else
+                    {
+                        _148 = _127;
+                    }
+                    _150 = _138 + _148;
+                }
+                else
+                {
+                    _150 = _138;
+                }
+                uint _151 = uint(_150);
+                uint _158;
+                if (_151 < _3._m0._m3)
+                {
+                    _158 = _151;
+                }
+                else
+                {
+                    _158 = (_126 - 1u) - _151;
+                }
+                _159 = _158;
+            }
+            uint _163 = (_159 * _3._m0._m2) + _119;
+            uint _193;
+            if (_13 == 0u)
+            {
+                _193 = (_4._m0[_163 >> uint(2)] >> ((((_163 & 3u) & 3u) * 8u) & 31u)) & 255u;
+            }
+            else
+            {
+                uint _192;
+                if (_13 == 1u)
+                {
+                    _192 = (_4._m0[_163 >> uint(1)] >> ((((_163 & 1u) & 1u) * 16u) & 31u)) & 65535u;
+                }
+                else
+                {
+                    _192 = _4._m0[_163];
+                }
+                _193 = _192;
+            }
+            _5._m0[_3._m0._m4 + _57] = _193;
+        }
+        break;
+    } while(false);
+}
+
+#pragma clang diagnostic ignored "-Wunused-variable"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+#include <metal_atomic>
+
+using namespace metal;
+
+struct _20
+{
+    uint _m0[1];
+};
+
+constant uint _16 = AVD_SPEC_0;
+constant int _43 = {};
+
+struct _17
+{
+    float _m0;
+};
+
+struct _21
+{
+    _17 _m0;
+};
+
+struct _18
+{
+    uint _m0;
+    uint _m1;
+};
+
+constant _18 _54 = {};
+
+kernel void h264_h264_wavefront(device _20& _6 [[buffer(0)]], device _20& _7 [[buffer(1)]], constant _21& _5 [[buffer(2)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+{
+    do
+    {
+        uint _70 = gl_WorkGroupID.x * 7u;
+        uint _72 = _7._m0[_70];
+        uint _73 = _70 + 1u;
+        uint _75 = _7._m0[_73];
+        uint _78 = _7._m0[_70 + 2u];
+        uint _81 = _7._m0[_70 + 3u];
+        float _82 = as_type<float>(_81);
+        uint _85 = _7._m0[_70 + 4u];
+        float _86 = as_type<float>(_85);
+        uint _89 = _7._m0[_70 + 5u];
+        float _90 = as_type<float>(_89);
+        uint _93 = _7._m0[_70 + 6u];
+        float _94 = as_type<float>(_93);
+        int _96 = int(_75 / 4u);
+        int _98 = int(_78 / 4u);
+        int _111 = (_82 == _82) ? ((_82 > 2147483520.0) ? 2147483647 : ((isunordered(_82, (-2147483648.0)) || _82 < (-2147483648.0)) ? int(0x80000000) : int(_82))) : 0;
+        int _120 = (_86 == _86) ? ((_86 > 2147483520.0) ? 2147483647 : ((isunordered(_86, (-2147483648.0)) || _86 < (-2147483648.0)) ? int(0x80000000) : int(_86))) : 0;
+        int _129 = (_90 == _90) ? ((_90 > 2147483520.0) ? 2147483647 : ((isunordered(_90, (-2147483648.0)) || _90 < (-2147483648.0)) ? int(0x80000000) : int(_90))) : 0;
+        int _138 = (_94 == _94) ? ((_94 > 2147483520.0) ? 2147483647 : ((isunordered(_94, (-2147483648.0)) || _94 < (-2147483648.0)) ? int(0x80000000) : int(_94))) : 0;
+        int _149 = (_5._m0._m0 == _5._m0._m0) ? ((_5._m0._m0 > 2147483520.0) ? 2147483647 : ((isunordered(_5._m0._m0, (-2147483648.0)) || _5._m0._m0 < (-2147483648.0)) ? int(0x80000000) : int(_5._m0._m0))) : 0;
+        _18 _152;
+        bool _1042;
+        _1042 = false;
+        _152 = _18{ 0u, uint((_96 + (2 * _98)) - 2) };
+        bool _180;
+        _18 _153;
+        bool _1128;
+        bool _1129;
+        for (;;)
+        {
+            _18 _176;
+            if (_152._m0 < _152._m1)
+            {
+                _18 _173 = _152;
+                _173._m0 = _152._m0 + 1u;
+                _153 = _173;
+                _176 = _18{ 1u, _152._m0 };
+            }
+            else
+            {
+                _18 _175;
+                _175._m0 = 0u;
+                _153 = _152;
+                _176 = _175;
+            }
+            uint _178 = _176._m1;
+            _180 = int(_176._m0) != 0;
+            if (_180)
+            {
+                int _184 = int(_178);
+                int _193 = ((_184 - _96) + 2) / 2;
+                int _1132 = (0 < _193) ? _193 : 0;
+                int _205 = _184 / 2;
+                int _206 = _98 - 1;
+                int _214 = ((((_206 < _205) ? _206 : _205) - _1132) + 1) * 4;
+                int _216 = int(gl_LocalInvocationID.x);
+                bool _223;
+                int _219;
+                bool _1036;
+                int _218 = _216;
+                for (;;)
+                {
+                    _223 = _218 < _214;
+                    if (_223)
+                    {
+                        int _234 = _1132 + (_218 / 4);
+                        if (_234 > 0)
+                        {
+                            uint _255 = (_72 + (uint(_234 * 4) * _75)) + uint(((_184 - (2 * _234)) * 4) + (_218 - 4 * (_218 / 4)));
+                            if (_16 == 0u)
+                            {
+                                uint _260 = _255 - _75;
+                                uint _261 = 2u * _75;
+                                uint _262 = _255 - _261;
+                                uint _265 = _255 + _75;
+                                uint _269 = atomic_load_explicit((device atomic_uint*)&_6._m0[_260], memory_order_relaxed);
+                                int _270 = int(_269);
+                                uint _272 = atomic_load_explicit((device atomic_uint*)&_6._m0[_262], memory_order_relaxed);
+                                int _273 = int(_272);
+                                uint _275 = atomic_load_explicit((device atomic_uint*)&_6._m0[_255 - (3u * _75)], memory_order_relaxed);
+                                int _276 = int(_275);
+                                uint _278 = atomic_load_explicit((device atomic_uint*)&_6._m0[_255], memory_order_relaxed);
+                                int _279 = int(_278);
+                                uint _281 = atomic_load_explicit((device atomic_uint*)&_6._m0[_265], memory_order_relaxed);
+                                int _282 = int(_281);
+                                uint _284 = atomic_load_explicit((device atomic_uint*)&_6._m0[_255 + _261], memory_order_relaxed);
+                                int _285 = int(_284);
+                                int _286 = _270 - _279;
+                                int _292;
+                                if (_286 < 0)
+                                {
+                                    _292 = -_286;
+                                }
+                                else
+                                {
+                                    _292 = _286;
+                                }
+                                int _294 = _273 - _270;
+                                int _300;
+                                if (_294 < 0)
+                                {
+                                    _300 = -_294;
+                                }
+                                else
+                                {
+                                    _300 = _294;
+                                }
+                                if (_300 < _120)
+                                {
+                                    int _305 = _282 - _279;
+                                    int _311;
+                                    if (_305 < 0)
+                                    {
+                                        _311 = -_305;
+                                    }
+                                    else
+                                    {
+                                        _311 = _305;
+                                    }
+                                    if (_292 < _111)
+                                    {
+                                        if (_311 < _120)
+                                        {
+                                            int _319 = _276 - _270;
+                                            int _325;
+                                            if (_319 < 0)
+                                            {
+                                                _325 = -_319;
+                                            }
+                                            else
+                                            {
+                                                _325 = _319;
+                                            }
+                                            bool _326 = _325 < _120;
+                                            int _327 = _285 - _279;
+                                            int _333;
+                                            if (_327 < 0)
+                                            {
+                                                _333 = -_327;
+                                            }
+                                            else
+                                            {
+                                                _333 = _327;
+                                            }
+                                            bool _334 = _333 < _120;
+                                            int _339;
+                                            if (_326)
+                                            {
+                                                _339 = _129 + _138;
+                                            }
+                                            else
+                                            {
+                                                _339 = _129;
+                                            }
+                                            int _344;
+                                            if (_334)
+                                            {
+                                                _344 = _339 + _138;
+                                            }
+                                            else
+                                            {
+                                                _344 = _339;
+                                            }
+                                            int _347 = ((_270 + _279) + 1) >> 1;
+                                            int _353 = (((((_279 - _270) << 2) + _273) - _282) + 4) >> 3;
+                                            int _354 = -_344;
+                                            if (!(_354 <= _344))
+                                            {
+                                                _1036 = true;
+                                                break;
+                                            }
+                                            int _368;
+                                            if (_353 < _354)
+                                            {
+                                                _368 = _354;
+                                            }
+                                            else
+                                            {
+                                                _368 = (_353 > _344) ? _344 : _353;
+                                            }
+                                            int _369 = _270 + _368;
+                                            bool _370 = 0 <= _149;
+                                            if (!_370)
+                                            {
+                                                _1036 = true;
+                                                break;
+                                            }
+                                            int _383;
+                                            if (_369 < 0)
+                                            {
+                                                _383 = 0;
+                                            }
+                                            else
+                                            {
+                                                _383 = (_369 > _149) ? _149 : _369;
+                                            }
+                                            int _384 = _279 - _368;
+                                            if (!_370)
+                                            {
+                                                _1036 = true;
+                                                break;
+                                            }
+                                            int _398;
+                                            if (_384 < 0)
+                                            {
+                                                _398 = 0;
+                                            }
+                                            else
+                                            {
+                                                _398 = (_384 > _149) ? _149 : _384;
+                                            }
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_260], uint(_383), memory_order_relaxed);
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_255], uint(_398), memory_order_relaxed);
+                                            if (_326)
+                                            {
+                                                int _409 = ((_276 + _347) - (_273 << 1)) >> 1;
+                                                int _410 = -_129;
+                                                if (!(_410 <= _129))
+                                                {
+                                                    _1036 = true;
+                                                    break;
+                                                }
+                                                int _424;
+                                                if (_409 < _410)
+                                                {
+                                                    _424 = _410;
+                                                }
+                                                else
+                                                {
+                                                    _424 = (_409 > _129) ? _129 : _409;
+                                                }
+                                                int _425 = _273 + _424;
+                                                if (!_370)
+                                                {
+                                                    _1036 = true;
+                                                    break;
+                                                }
+                                                int _439;
+                                                if (_425 < 0)
+                                                {
+                                                    _439 = 0;
+                                                }
+                                                else
+                                                {
+                                                    _439 = (_425 > _149) ? _149 : _425;
+                                                }
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_262], uint(_439), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                            if (_334)
+                                            {
+                                                int _448 = ((_285 + _347) - (_282 << 1)) >> 1;
+                                                int _449 = -_129;
+                                                if (!(_449 <= _129))
+                                                {
+                                                    _1036 = true;
+                                                    break;
+                                                }
+                                                int _463;
+                                                if (_448 < _449)
+                                                {
+                                                    _463 = _449;
+                                                }
+                                                else
+                                                {
+                                                    _463 = (_448 > _129) ? _129 : _448;
+                                                }
+                                                int _464 = _282 + _463;
+                                                if (!_370)
+                                                {
+                                                    _1036 = true;
+                                                    break;
+                                                }
+                                                int _478;
+                                                if (_464 < 0)
+                                                {
+                                                    _478 = 0;
+                                                }
+                                                else
+                                                {
+                                                    _478 = (_464 > _149) ? _149 : _464;
+                                                }
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_265], uint(_478), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                        }
+                                        else
+                                        {
+                                        }
+                                    }
+                                    else
+                                    {
+                                    }
+                                }
+                                else
+                                {
+                                }
+                            }
+                            else
+                            {
+                                uint _481 = _255 - _75;
+                                uint _482 = 2u * _75;
+                                uint _483 = _255 - _482;
+                                uint _486 = _255 + _75;
+                                uint _490 = atomic_load_explicit((device atomic_uint*)&_6._m0[_481], memory_order_relaxed);
+                                float _491 = as_type<float>(_490);
+                                uint _493 = atomic_load_explicit((device atomic_uint*)&_6._m0[_483], memory_order_relaxed);
+                                float _494 = as_type<float>(_493);
+                                uint _496 = atomic_load_explicit((device atomic_uint*)&_6._m0[_255 - (3u * _75)], memory_order_relaxed);
+                                float _497 = as_type<float>(_496);
+                                uint _499 = atomic_load_explicit((device atomic_uint*)&_6._m0[_255], memory_order_relaxed);
+                                float _500 = as_type<float>(_499);
+                                uint _502 = atomic_load_explicit((device atomic_uint*)&_6._m0[_486], memory_order_relaxed);
+                                float _503 = as_type<float>(_502);
+                                uint _505 = atomic_load_explicit((device atomic_uint*)&_6._m0[_255 + _482], memory_order_relaxed);
+                                float _506 = as_type<float>(_505);
+                                if (abs(_494 - _491) < _86)
+                                {
+                                    if (abs(_491 - _500) < _82)
+                                    {
+                                        if (abs(_503 - _500) < _86)
+                                        {
+                                            bool _527 = abs(_497 - _491) < _86;
+                                            bool _530 = abs(_506 - _500) < _86;
+                                            float _535;
+                                            if (_527)
+                                            {
+                                                _535 = _90 + _94;
+                                            }
+                                            else
+                                            {
+                                                _535 = _90;
+                                            }
+                                            float _540;
+                                            if (_530)
+                                            {
+                                                _540 = _535 + _94;
+                                            }
+                                            else
+                                            {
+                                                _540 = _535;
+                                            }
+                                            float _542 = (_491 + _500) * 0.5;
+                                            float _547 = ((((_500 - _491) * 4.0) + _494) - _503) * 0.125;
+                                            float _548 = -_540;
+                                            if (!(_548 <= _540))
+                                            {
+                                                _1036 = true;
+                                                break;
+                                            }
+                                            float _1134 = (_547 < _548) ? _548 : _547;
+                                            float _1135 = (_1134 > _540) ? _540 : _1134;
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_481], as_type<uint>(_491 + _1135), memory_order_relaxed);
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_255], as_type<uint>(_500 - _1135), memory_order_relaxed);
+                                            if (_527)
+                                            {
+                                                float _575 = ((_497 + _542) - (_494 * 2.0)) * 0.5;
+                                                float _576 = -_90;
+                                                if (!(_576 <= _90))
+                                                {
+                                                    _1036 = true;
+                                                    break;
+                                                }
+                                                float _1136 = (_575 < _576) ? _576 : _575;
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_483], as_type<uint>(_494 + ((_1136 > _90) ? _90 : _1136)), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                            if (_530)
+                                            {
+                                                float _600 = ((_506 + _542) - (_503 * 2.0)) * 0.5;
+                                                float _601 = -_90;
+                                                if (!(_601 <= _90))
+                                                {
+                                                    _1036 = true;
+                                                    break;
+                                                }
+                                                float _1138 = (_600 < _601) ? _601 : _600;
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_486], as_type<uint>(_503 + ((_1138 > _90) ? _90 : _1138)), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                        }
+                                        else
+                                        {
+                                        }
+                                    }
+                                    else
+                                    {
+                                    }
+                                }
+                                else
+                                {
+                                }
+                            }
+                        }
+                        else
+                        {
+                        }
+                        _219 = _218 + 256;
+                    }
+                    else
+                    {
+                        _219 = _43;
+                    }
+                    if (_223)
+                    {
+                        _218 = _219;
+                        continue;
+                    }
+                    else
+                    {
+                        _1036 = _1042;
+                        break;
+                    }
+                }
+                if (_1036)
+                {
+                    _1128 = _1036;
+                    break;
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+                bool _628;
+                int _624;
+                bool _1084;
+                int _623 = _216;
+                for (;;)
+                {
+                    _628 = _623 < _214;
+                    if (_628)
+                    {
+                        int _639 = _1132 + (_623 / 4);
+                        int _641 = _184 - (2 * _639);
+                        if (_641 > 0)
+                        {
+                            uint _660 = (_72 + (uint((_639 * 4) + (_623 - 4 * (_623 / 4))) * _75)) + uint(_641 * 4);
+                            if (_16 == 0u)
+                            {
+                                uint _665 = _660 - 1u;
+                                uint _667 = _660 - 2u;
+                                uint _670 = _660 + 1u;
+                                uint _674 = atomic_load_explicit((device atomic_uint*)&_6._m0[_665], memory_order_relaxed);
+                                int _675 = int(_674);
+                                uint _677 = atomic_load_explicit((device atomic_uint*)&_6._m0[_667], memory_order_relaxed);
+                                int _678 = int(_677);
+                                uint _680 = atomic_load_explicit((device atomic_uint*)&_6._m0[_660 - 3u], memory_order_relaxed);
+                                int _681 = int(_680);
+                                uint _683 = atomic_load_explicit((device atomic_uint*)&_6._m0[_660], memory_order_relaxed);
+                                int _684 = int(_683);
+                                uint _686 = atomic_load_explicit((device atomic_uint*)&_6._m0[_670], memory_order_relaxed);
+                                int _687 = int(_686);
+                                uint _689 = atomic_load_explicit((device atomic_uint*)&_6._m0[_660 + 2u], memory_order_relaxed);
+                                int _690 = int(_689);
+                                int _691 = _675 - _684;
+                                int _697;
+                                if (_691 < 0)
+                                {
+                                    _697 = -_691;
+                                }
+                                else
+                                {
+                                    _697 = _691;
+                                }
+                                int _699 = _678 - _675;
+                                int _705;
+                                if (_699 < 0)
+                                {
+                                    _705 = -_699;
+                                }
+                                else
+                                {
+                                    _705 = _699;
+                                }
+                                if (_705 < _120)
+                                {
+                                    int _710 = _687 - _684;
+                                    int _716;
+                                    if (_710 < 0)
+                                    {
+                                        _716 = -_710;
+                                    }
+                                    else
+                                    {
+                                        _716 = _710;
+                                    }
+                                    if (_697 < _111)
+                                    {
+                                        if (_716 < _120)
+                                        {
+                                            int _724 = _681 - _675;
+                                            int _730;
+                                            if (_724 < 0)
+                                            {
+                                                _730 = -_724;
+                                            }
+                                            else
+                                            {
+                                                _730 = _724;
+                                            }
+                                            bool _731 = _730 < _120;
+                                            int _732 = _690 - _684;
+                                            int _738;
+                                            if (_732 < 0)
+                                            {
+                                                _738 = -_732;
+                                            }
+                                            else
+                                            {
+                                                _738 = _732;
+                                            }
+                                            bool _739 = _738 < _120;
+                                            int _744;
+                                            if (_731)
+                                            {
+                                                _744 = _129 + _138;
+                                            }
+                                            else
+                                            {
+                                                _744 = _129;
+                                            }
+                                            int _749;
+                                            if (_739)
+                                            {
+                                                _749 = _744 + _138;
+                                            }
+                                            else
+                                            {
+                                                _749 = _744;
+                                            }
+                                            int _752 = ((_675 + _684) + 1) >> 1;
+                                            int _758 = (((((_684 - _675) << 2) + _678) - _687) + 4) >> 3;
+                                            int _759 = -_749;
+                                            if (!(_759 <= _749))
+                                            {
+                                                _1084 = true;
+                                                break;
+                                            }
+                                            int _773;
+                                            if (_758 < _759)
+                                            {
+                                                _773 = _759;
+                                            }
+                                            else
+                                            {
+                                                _773 = (_758 > _749) ? _749 : _758;
+                                            }
+                                            int _774 = _675 + _773;
+                                            bool _775 = 0 <= _149;
+                                            if (!_775)
+                                            {
+                                                _1084 = true;
+                                                break;
+                                            }
+                                            int _788;
+                                            if (_774 < 0)
+                                            {
+                                                _788 = 0;
+                                            }
+                                            else
+                                            {
+                                                _788 = (_774 > _149) ? _149 : _774;
+                                            }
+                                            int _789 = _684 - _773;
+                                            if (!_775)
+                                            {
+                                                _1084 = true;
+                                                break;
+                                            }
+                                            int _803;
+                                            if (_789 < 0)
+                                            {
+                                                _803 = 0;
+                                            }
+                                            else
+                                            {
+                                                _803 = (_789 > _149) ? _149 : _789;
+                                            }
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_665], uint(_788), memory_order_relaxed);
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_660], uint(_803), memory_order_relaxed);
+                                            if (_731)
+                                            {
+                                                int _814 = ((_681 + _752) - (_678 << 1)) >> 1;
+                                                int _815 = -_129;
+                                                if (!(_815 <= _129))
+                                                {
+                                                    _1084 = true;
+                                                    break;
+                                                }
+                                                int _829;
+                                                if (_814 < _815)
+                                                {
+                                                    _829 = _815;
+                                                }
+                                                else
+                                                {
+                                                    _829 = (_814 > _129) ? _129 : _814;
+                                                }
+                                                int _830 = _678 + _829;
+                                                if (!_775)
+                                                {
+                                                    _1084 = true;
+                                                    break;
+                                                }
+                                                int _844;
+                                                if (_830 < 0)
+                                                {
+                                                    _844 = 0;
+                                                }
+                                                else
+                                                {
+                                                    _844 = (_830 > _149) ? _149 : _830;
+                                                }
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_667], uint(_844), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                            if (_739)
+                                            {
+                                                int _853 = ((_690 + _752) - (_687 << 1)) >> 1;
+                                                int _854 = -_129;
+                                                if (!(_854 <= _129))
+                                                {
+                                                    _1084 = true;
+                                                    break;
+                                                }
+                                                int _868;
+                                                if (_853 < _854)
+                                                {
+                                                    _868 = _854;
+                                                }
+                                                else
+                                                {
+                                                    _868 = (_853 > _129) ? _129 : _853;
+                                                }
+                                                int _869 = _687 + _868;
+                                                if (!_775)
+                                                {
+                                                    _1084 = true;
+                                                    break;
+                                                }
+                                                int _883;
+                                                if (_869 < 0)
+                                                {
+                                                    _883 = 0;
+                                                }
+                                                else
+                                                {
+                                                    _883 = (_869 > _149) ? _149 : _869;
+                                                }
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_670], uint(_883), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                        }
+                                        else
+                                        {
+                                        }
+                                    }
+                                    else
+                                    {
+                                    }
+                                }
+                                else
+                                {
+                                }
+                            }
+                            else
+                            {
+                                uint _886 = _660 - 1u;
+                                uint _888 = _660 - 2u;
+                                uint _891 = _660 + 1u;
+                                uint _895 = atomic_load_explicit((device atomic_uint*)&_6._m0[_886], memory_order_relaxed);
+                                float _896 = as_type<float>(_895);
+                                uint _898 = atomic_load_explicit((device atomic_uint*)&_6._m0[_888], memory_order_relaxed);
+                                float _899 = as_type<float>(_898);
+                                uint _901 = atomic_load_explicit((device atomic_uint*)&_6._m0[_660 - 3u], memory_order_relaxed);
+                                float _902 = as_type<float>(_901);
+                                uint _904 = atomic_load_explicit((device atomic_uint*)&_6._m0[_660], memory_order_relaxed);
+                                float _905 = as_type<float>(_904);
+                                uint _907 = atomic_load_explicit((device atomic_uint*)&_6._m0[_891], memory_order_relaxed);
+                                float _908 = as_type<float>(_907);
+                                uint _910 = atomic_load_explicit((device atomic_uint*)&_6._m0[_660 + 2u], memory_order_relaxed);
+                                float _911 = as_type<float>(_910);
+                                if (abs(_899 - _896) < _86)
+                                {
+                                    if (abs(_896 - _905) < _82)
+                                    {
+                                        if (abs(_908 - _905) < _86)
+                                        {
+                                            bool _932 = abs(_902 - _896) < _86;
+                                            bool _935 = abs(_911 - _905) < _86;
+                                            float _940;
+                                            if (_932)
+                                            {
+                                                _940 = _90 + _94;
+                                            }
+                                            else
+                                            {
+                                                _940 = _90;
+                                            }
+                                            float _945;
+                                            if (_935)
+                                            {
+                                                _945 = _940 + _94;
+                                            }
+                                            else
+                                            {
+                                                _945 = _940;
+                                            }
+                                            float _947 = (_896 + _905) * 0.5;
+                                            float _952 = ((((_905 - _896) * 4.0) + _899) - _908) * 0.125;
+                                            float _953 = -_945;
+                                            if (!(_953 <= _945))
+                                            {
+                                                _1084 = true;
+                                                break;
+                                            }
+                                            float _1147 = (_952 < _953) ? _953 : _952;
+                                            float _1148 = (_1147 > _945) ? _945 : _1147;
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_886], as_type<uint>(_896 + _1148), memory_order_relaxed);
+                                            atomic_store_explicit((device atomic_uint*)&_6._m0[_660], as_type<uint>(_905 - _1148), memory_order_relaxed);
+                                            if (_932)
+                                            {
+                                                float _980 = ((_902 + _947) - (_899 * 2.0)) * 0.5;
+                                                float _981 = -_90;
+                                                if (!(_981 <= _90))
+                                                {
+                                                    _1084 = true;
+                                                    break;
+                                                }
+                                                float _1149 = (_980 < _981) ? _981 : _980;
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_888], as_type<uint>(_899 + ((_1149 > _90) ? _90 : _1149)), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                            if (_935)
+                                            {
+                                                float _1005 = ((_911 + _947) - (_908 * 2.0)) * 0.5;
+                                                float _1006 = -_90;
+                                                if (!(_1006 <= _90))
+                                                {
+                                                    _1084 = true;
+                                                    break;
+                                                }
+                                                float _1151 = (_1005 < _1006) ? _1006 : _1005;
+                                                atomic_store_explicit((device atomic_uint*)&_6._m0[_891], as_type<uint>(_908 + ((_1151 > _90) ? _90 : _1151)), memory_order_relaxed);
+                                            }
+                                            else
+                                            {
+                                            }
+                                        }
+                                        else
+                                        {
+                                        }
+                                    }
+                                    else
+                                    {
+                                    }
+                                }
+                                else
+                                {
+                                }
+                            }
+                        }
+                        else
+                        {
+                        }
+                        _624 = _623 + 256;
+                    }
+                    else
+                    {
+                        _624 = _43;
+                    }
+                    if (_628)
+                    {
+                        _623 = _624;
+                        continue;
+                    }
+                    else
+                    {
+                        _1084 = _1036;
+                        break;
+                    }
+                }
+                if (_1084)
+                {
+                    _1128 = _1084;
+                    break;
+                }
+                threadgroup_barrier(mem_flags::mem_device);
+                _1129 = _1084;
+            }
+            else
+            {
+                _1129 = _1042;
+            }
+            if (_180)
+            {
+                _1042 = _1129;
+                _152 = _153;
+                continue;
+            }
+            else
+            {
+                _1128 = _1129;
+                break;
+            }
+        }
+        if (_1128)
+        {
+            break;
+        }
+        break;
+    } while(false);
+}
+
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct _21
+{
+    int _m0[1];
+};
+
+constant uint _18 = AVD_SPEC_0;
+constant uint _54 = {};
+
+struct _19
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+    uint _m3;
+    uint _m4;
+};
+
+struct _23
+{
+    _19 _m0;
+};
+
+struct _25
+{
+    float _m0[1];
+};
+
+constant float _88 = {};
+
+constant spvUnsafeArray<int, 16> _66 = spvUnsafeArray<int, 16>({ 4096, 3276, 4096, 1638, 3276, 2621, 3276, 1310, 4096, 3276, 4096, 1638, 1638, 1310, 1638, 655 });
+constant spvUnsafeArray<float, 28> _84 = spvUnsafeArray<float, 28>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+constant spvUnsafeArray<float, 7> _85 = spvUnsafeArray<float, 7>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+constant spvUnsafeArray<float, 16> _87 = spvUnsafeArray<float, 16>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+
+kernel void pp7_pp7_float(device _25& _6 [[buffer(0)]], device _25& _7 [[buffer(1)]], device _21& _8 [[buffer(2)]], constant _23& _5 [[buffer(3)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+{
+    threadgroup spvUnsafeArray<float, 484> _9;
+    do
+    {
+        uint _103 = gl_WorkGroupID.x * 16u;
+        uint _105 = gl_WorkGroupID.y * 16u;
+        uint _109 = (gl_LocalInvocationID.y * 16u) + gl_LocalInvocationID.x;
+        bool _116;
+        uint _112;
+        bool _570;
+        uint _111 = 0u;
+        for (;;)
+        {
+            _116 = _111 < 2u;
+            if (_116)
+            {
+                uint _121 = _109 + (_111 * 256u);
+                if (_121 < 484u)
+                {
+                    int _130 = int(_105 + (_121 / 22u)) - 3;
+                    int _135 = int(_103 + (_121 % 22u)) - 3;
+                    int _140 = int(_5._m0._m3);
+                    int _148;
+                    if (_130 >= _140)
+                    {
+                        _148 = ((2 * _140) - 1) - _130;
+                    }
+                    else
+                    {
+                        _148 = _130;
+                    }
+                    uint _186;
+                    if (_5._m0._m1 <= 1u)
+                    {
+                        _186 = 0u;
+                    }
+                    else
+                    {
+                        uint _153 = _5._m0._m1 * 2u;
+                        int _154 = int(_153);
+                        if (_154 == 0)
+                        {
+                            _570 = true;
+                            break;
+                        }
+                        if ((_154 == (-1)) && (_148 == int(0x80000000)))
+                        {
+                            _570 = true;
+                            break;
+                        }
+                        int _165 = _148 - _154 * (_148 / _154);
+                        int _177;
+                        if (_165 < 0)
+                        {
+                            int _175;
+                            if (_154 < 0)
+                            {
+                                _175 = 0 - _154;
+                            }
+                            else
+                            {
+                                _175 = _154;
+                            }
+                            _177 = _165 + _175;
+                        }
+                        else
+                        {
+                            _177 = _165;
+                        }
+                        uint _178 = uint(_177);
+                        uint _185;
+                        if (_178 < _5._m0._m1)
+                        {
+                            _185 = _178;
+                        }
+                        else
+                        {
+                            _185 = (_153 - 1u) - _178;
+                        }
+                        _186 = _185;
+                    }
+                    int _191 = int(_5._m0._m2);
+                    int _199;
+                    if (_135 >= _191)
+                    {
+                        _199 = ((2 * _191) - 1) - _135;
+                    }
+                    else
+                    {
+                        _199 = _135;
+                    }
+                    uint _237;
+                    if (_5._m0._m0 <= 1u)
+                    {
+                        _237 = 0u;
+                    }
+                    else
+                    {
+                        uint _204 = _5._m0._m0 * 2u;
+                        int _205 = int(_204);
+                        if (_205 == 0)
+                        {
+                            _570 = true;
+                            break;
+                        }
+                        if ((_205 == (-1)) && (_199 == int(0x80000000)))
+                        {
+                            _570 = true;
+                            break;
+                        }
+                        int _216 = _199 - _205 * (_199 / _205);
+                        int _228;
+                        if (_216 < 0)
+                        {
+                            int _226;
+                            if (_205 < 0)
+                            {
+                                _226 = 0 - _205;
+                            }
+                            else
+                            {
+                                _226 = _205;
+                            }
+                            _228 = _216 + _226;
+                        }
+                        else
+                        {
+                            _228 = _216;
+                        }
+                        uint _229 = uint(_228);
+                        uint _236;
+                        if (_229 < _5._m0._m0)
+                        {
+                            _236 = _229;
+                        }
+                        else
+                        {
+                            _236 = (_204 - 1u) - _229;
+                        }
+                        _237 = _236;
+                    }
+                    _9[_121] = _6._m0[(_186 * _5._m0._m0) + _237] * 255.0;
+                }
+                else
+                {
+                }
+                _112 = _111 + 1u;
+            }
+            else
+            {
+                _112 = _54;
+            }
+            if (_116)
+            {
+                _111 = _112;
+                continue;
+            }
+            else
+            {
+                _570 = false;
+                break;
+            }
+        }
+        if (_570)
+        {
+            break;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint _248 = _103 + gl_LocalInvocationID.x;
+        uint _250 = _105 + gl_LocalInvocationID.y;
+        if (_248 < _5._m0._m0)
+        {
+            if (_250 < _5._m0._m1)
+            {
+                spvUnsafeArray<float, 28> _91 = spvUnsafeArray<float, 28>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+                bool _587;
+                _587 = _570;
+                bool _269;
+                uint _265;
+                bool _588;
+                bool _589;
+                uint _264 = 0u;
+                for (;;)
+                {
+                    _269 = _264 < 7u;
+                    if (_269)
+                    {
+                        spvUnsafeArray<float, 7> _92 = spvUnsafeArray<float, 7>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+                        bool _279;
+                        uint _275;
+                        bool _584;
+                        uint _274 = 0u;
+                        for (;;)
+                        {
+                            _279 = _274 < 7u;
+                            if (_279)
+                            {
+                                if (!_279)
+                                {
+                                    _584 = true;
+                                    break;
+                                }
+                                _92[_274] = _9[(((gl_LocalInvocationID.y + _274) * 22u) + gl_LocalInvocationID.x) + _264];
+                                _275 = _274 + 1u;
+                            }
+                            else
+                            {
+                                _275 = _54;
+                            }
+                            if (_279)
+                            {
+                                _274 = _275;
+                                continue;
+                            }
+                            else
+                            {
+                                _584 = _587;
+                                break;
+                            }
+                        }
+                        if (_584)
+                        {
+                            _588 = _584;
+                            break;
+                        }
+                        float _309 = _92[3] + _92[3];
+                        float _312 = _92[2] + _92[4];
+                        float _315 = _92[1] + _92[5];
+                        float _318 = _92[0] + _92[6];
+                        float _319 = _309 + _318;
+                        float _320 = _309 - _318;
+                        float _321 = _312 + _315;
+                        float _322 = _312 - _315;
+                        uint _329 = _264 * 4u;
+                        if (!(_329 < 28u))
+                        {
+                            _588 = true;
+                            break;
+                        }
+                        _91[_329] = _319 + _321;
+                        uint _337 = _329 + 1u;
+                        if (!(_337 < 28u))
+                        {
+                            _588 = true;
+                            break;
+                        }
+                        _91[_337] = (_320 + _320) + _322;
+                        uint _345 = _329 + 2u;
+                        if (!(_345 < 28u))
+                        {
+                            _588 = true;
+                            break;
+                        }
+                        _91[_345] = _319 - _321;
+                        uint _353 = _329 + 3u;
+                        if (!(_353 < 28u))
+                        {
+                            _588 = true;
+                            break;
+                        }
+                        _91[_353] = _320 - (_322 + _322);
+                        _589 = _584;
+                        _265 = _264 + 1u;
+                    }
+                    else
+                    {
+                        _589 = _587;
+                        _265 = _54;
+                    }
+                    if (_269)
+                    {
+                        _587 = _589;
+                        _264 = _265;
+                        continue;
+                    }
+                    else
+                    {
+                        _588 = _589;
+                        break;
+                    }
+                }
+                if (_588)
+                {
+                    break;
+                }
+                spvUnsafeArray<float, 16> _93 = spvUnsafeArray<float, 16>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+                bool _593;
+                _593 = _588;
+                bool _367;
+                uint _363;
+                bool _594;
+                bool _595;
+                uint _362 = 0u;
+                for (;;)
+                {
+                    _367 = _362 < 4u;
+                    if (_367)
+                    {
+                        spvUnsafeArray<float, 7> _94 = spvUnsafeArray<float, 7>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+                        bool _377;
+                        uint _373;
+                        bool _590;
+                        uint _372 = 0u;
+                        for (;;)
+                        {
+                            _377 = _372 < 7u;
+                            if (_377)
+                            {
+                                uint _382 = (_372 * 4u) + _362;
+                                if (!(_382 < 28u))
+                                {
+                                    _590 = true;
+                                    break;
+                                }
+                                if (!_377)
+                                {
+                                    _590 = true;
+                                    break;
+                                }
+                                _94[_372] = _91[_382];
+                                _373 = _372 + 1u;
+                            }
+                            else
+                            {
+                                _373 = _54;
+                            }
+                            if (_377)
+                            {
+                                _372 = _373;
+                                continue;
+                            }
+                            else
+                            {
+                                _590 = _593;
+                                break;
+                            }
+                        }
+                        if (_590)
+                        {
+                            _594 = _590;
+                            break;
+                        }
+                        float _408 = _94[3] + _94[3];
+                        float _411 = _94[2] + _94[4];
+                        float _414 = _94[1] + _94[5];
+                        float _417 = _94[0] + _94[6];
+                        float _418 = _408 + _417;
+                        float _419 = _408 - _417;
+                        float _420 = _411 + _414;
+                        float _421 = _411 - _414;
+                        uint _428 = _362 * 4u;
+                        if (!(_428 < 16u))
+                        {
+                            _594 = true;
+                            break;
+                        }
+                        _93[_428] = _418 + _420;
+                        uint _436 = _428 + 1u;
+                        if (!(_436 < 16u))
+                        {
+                            _594 = true;
+                            break;
+                        }
+                        _93[_436] = (_419 + _419) + _421;
+                        uint _444 = _428 + 2u;
+                        if (!(_444 < 16u))
+                        {
+                            _594 = true;
+                            break;
+                        }
+                        _93[_444] = _418 - _420;
+                        uint _452 = _428 + 3u;
+                        if (!(_452 < 16u))
+                        {
+                            _594 = true;
+                            break;
+                        }
+                        _93[_452] = _419 - (_421 + _421);
+                        _595 = _590;
+                        _363 = _362 + 1u;
+                    }
+                    else
+                    {
+                        _595 = _593;
+                        _363 = _54;
+                    }
+                    if (_367)
+                    {
+                        _593 = _595;
+                        _362 = _363;
+                        continue;
+                    }
+                    else
+                    {
+                        _594 = _595;
+                        break;
+                    }
+                }
+                if (_594)
+                {
+                    break;
+                }
+                float _474;
+                _474 = as_type<float>(as_type<uint>(_93[0u] * 4096.0) ^ _5._m0._m4);
+                bool _478;
+                uint _472;
+                float _475;
+                bool _596;
+                uint _471 = 1u;
+                for (;;)
+                {
+                    _478 = _471 < 16u;
+                    if (_478)
+                    {
+                        float _484 = float(_8._m0[_471]);
+                        if (!_478)
+                        {
+                            _596 = true;
+                            break;
+                        }
+                        float _492 = abs(_93[_471]);
+                        float _493 = floor(_492);
+                        float _529;
+                        if (_493 > _484)
+                        {
+                            float _509;
+                            if (_18 == 1u)
+                            {
+                                float _502 = _492 - _484;
+                                float _508;
+                                if (_93[_471] < 0.0)
+                                {
+                                    _508 = -_502;
+                                }
+                                else
+                                {
+                                    _508 = _502;
+                                }
+                                _509 = _508;
+                            }
+                            else
+                            {
+                                _509 = _93[_471];
+                            }
+                            float _528;
+                            if (_18 == 2u)
+                            {
+                                float _527;
+                                if (_493 <= (_484 + _484))
+                                {
+                                    float _519 = _492 - _484;
+                                    float _520 = _519 + _519;
+                                    float _526;
+                                    if (_93[_471] < 0.0)
+                                    {
+                                        _526 = -_520;
+                                    }
+                                    else
+                                    {
+                                        _526 = _520;
+                                    }
+                                    _527 = _526;
+                                }
+                                else
+                                {
+                                    _527 = _509;
+                                }
+                                _528 = _527;
+                            }
+                            else
+                            {
+                                _528 = _509;
+                            }
+                            _529 = _528;
+                        }
+                        else
+                        {
+                            _529 = 0.0;
+                        }
+                        if (!_478)
+                        {
+                            _596 = true;
+                            break;
+                        }
+                        _472 = _471 + 1u;
+                        _475 = _474 + as_type<float>(as_type<uint>(_529 * float(_66[_471])) ^ _5._m0._m4);
+                    }
+                    else
+                    {
+                        _472 = _54;
+                        _475 = _88;
+                    }
+                    if (_478)
+                    {
+                        _471 = _472;
+                        _474 = _475;
+                        continue;
+                    }
+                    else
+                    {
+                        _596 = _594;
+                        break;
+                    }
+                }
+                if (_596)
+                {
+                    break;
+                }
+                _7._m0[(_250 * _5._m0._m0) + _248] = _474 * 1.4959598004793406289536505937576e-08;
+            }
+            else
+            {
+            }
+        }
+        else
+        {
+        }
+        break;
+    } while(false);
+}
+
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+#include <metal_atomic>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct _18
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+    uint _m3;
+    int _m4;
+};
+
+struct _21
+{
+    _18 _m0;
+};
+
+struct _23
+{
+    uint _m0[1];
+};
+
+struct _25
+{
+    int _m0[1];
+};
+
+constant uint _19 = AVD_SPEC_0;
+constant uint _71 = {};
+constant uint _20 = AVD_SPEC_1;
+constant int _87 = {};
+
+constant spvUnsafeArray<int, 28> _73 = spvUnsafeArray<int, 28>({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+constant spvUnsafeArray<int, 7> _74 = spvUnsafeArray<int, 7>({ 0, 0, 0, 0, 0, 0, 0 });
+constant spvUnsafeArray<int, 16> _77 = spvUnsafeArray<int, 16>({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+constant spvUnsafeArray<int, 16> _86 = spvUnsafeArray<int, 16>({ 4096, 3276, 4096, 1638, 3276, 2621, 3276, 1310, 4096, 3276, 4096, 1638, 1638, 1310, 1638, 655 });
+
+kernel void pp7_pp7_integer(device _23& _5 [[buffer(0)]], device _23& _6 [[buffer(1)]], device _25& _7 [[buffer(2)]], constant _21& _4 [[buffer(3)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+{
+    threadgroup spvUnsafeArray<int, 484> _8;
+    do
+    {
+        uint _107 = gl_WorkGroupID.x * 16u;
+        uint _109 = gl_WorkGroupID.y * 16u;
+        uint _113 = (gl_LocalInvocationID.y * 16u) + gl_LocalInvocationID.x;
+        bool _120;
+        uint _116;
+        bool _736;
+        uint _115 = 0u;
+        for (;;)
+        {
+            _120 = _115 < 2u;
+            if (_120)
+            {
+                uint _125 = _113 + (_115 * 256u);
+                if (_125 < 484u)
+                {
+                    int _134 = int(_109 + (_125 / 22u)) - 3;
+                    int _139 = int(_107 + (_125 % 22u)) - 3;
+                    int _144 = int(_4._m0._m3);
+                    int _152;
+                    if (_134 >= _144)
+                    {
+                        _152 = ((2 * _144) - 1) - _134;
+                    }
+                    else
+                    {
+                        _152 = _134;
+                    }
+                    uint _190;
+                    if (_4._m0._m1 <= 1u)
+                    {
+                        _190 = 0u;
+                    }
+                    else
+                    {
+                        uint _157 = _4._m0._m1 * 2u;
+                        int _158 = int(_157);
+                        if (_158 == 0)
+                        {
+                            _736 = true;
+                            break;
+                        }
+                        if ((_158 == (-1)) && (_152 == int(0x80000000)))
+                        {
+                            _736 = true;
+                            break;
+                        }
+                        int _169 = _152 - _158 * (_152 / _158);
+                        int _181;
+                        if (_169 < 0)
+                        {
+                            int _179;
+                            if (_158 < 0)
+                            {
+                                _179 = 0 - _158;
+                            }
+                            else
+                            {
+                                _179 = _158;
+                            }
+                            _181 = _169 + _179;
+                        }
+                        else
+                        {
+                            _181 = _169;
+                        }
+                        uint _182 = uint(_181);
+                        uint _189;
+                        if (_182 < _4._m0._m1)
+                        {
+                            _189 = _182;
+                        }
+                        else
+                        {
+                            _189 = (_157 - 1u) - _182;
+                        }
+                        _190 = _189;
+                    }
+                    int _195 = int(_4._m0._m2);
+                    int _203;
+                    if (_139 >= _195)
+                    {
+                        _203 = ((2 * _195) - 1) - _139;
+                    }
+                    else
+                    {
+                        _203 = _139;
+                    }
+                    uint _241;
+                    if (_4._m0._m0 <= 1u)
+                    {
+                        _241 = 0u;
+                    }
+                    else
+                    {
+                        uint _208 = _4._m0._m0 * 2u;
+                        int _209 = int(_208);
+                        if (_209 == 0)
+                        {
+                            _736 = true;
+                            break;
+                        }
+                        if ((_209 == (-1)) && (_203 == int(0x80000000)))
+                        {
+                            _736 = true;
+                            break;
+                        }
+                        int _220 = _203 - _209 * (_203 / _209);
+                        int _232;
+                        if (_220 < 0)
+                        {
+                            int _230;
+                            if (_209 < 0)
+                            {
+                                _230 = 0 - _209;
+                            }
+                            else
+                            {
+                                _230 = _209;
+                            }
+                            _232 = _220 + _230;
+                        }
+                        else
+                        {
+                            _232 = _220;
+                        }
+                        uint _233 = uint(_232);
+                        uint _240;
+                        if (_233 < _4._m0._m0)
+                        {
+                            _240 = _233;
+                        }
+                        else
+                        {
+                            _240 = (_208 - 1u) - _233;
+                        }
+                        _241 = _240;
+                    }
+                    uint _245 = (_190 * _4._m0._m0) + _241;
+                    int _270;
+                    if (_19 == 0u)
+                    {
+                        _270 = int((_5._m0[_245 >> uint(2)] >> ((((_245 & 3u) & 3u) * 8u) & 31u)) & 255u);
+                    }
+                    else
+                    {
+                        _270 = int((_5._m0[_245 >> uint(1)] >> ((((_245 & 1u) & 1u) * 16u) & 31u)) & 65535u);
+                    }
+                    _8[_125] = _270;
+                }
+                else
+                {
+                }
+                _116 = _115 + 1u;
+            }
+            else
+            {
+                _116 = _71;
+            }
+            if (_120)
+            {
+                _115 = _116;
+                continue;
+            }
+            else
+            {
+                _736 = false;
+                break;
+            }
+        }
+        if (_736)
+        {
+            break;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint _274 = _107 + gl_LocalInvocationID.x;
+        uint _276 = _109 + gl_LocalInvocationID.y;
+        if (_274 < _4._m0._m0)
+        {
+            if (_276 < _4._m0._m1)
+            {
+                spvUnsafeArray<int, 28> _96 = spvUnsafeArray<int, 28>({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+                bool _754;
+                _754 = _736;
+                bool _295;
+                uint _291;
+                bool _755;
+                bool _756;
+                uint _290 = 0u;
+                for (;;)
+                {
+                    _295 = _290 < 7u;
+                    if (_295)
+                    {
+                        spvUnsafeArray<int, 7> _97 = spvUnsafeArray<int, 7>({ 0, 0, 0, 0, 0, 0, 0 });
+                        bool _305;
+                        uint _301;
+                        bool _751;
+                        uint _300 = 0u;
+                        for (;;)
+                        {
+                            _305 = _300 < 7u;
+                            if (_305)
+                            {
+                                if (!_305)
+                                {
+                                    _751 = true;
+                                    break;
+                                }
+                                _97[_300] = _8[(((gl_LocalInvocationID.y + _300) * 22u) + gl_LocalInvocationID.x) + _290];
+                                _301 = _300 + 1u;
+                            }
+                            else
+                            {
+                                _301 = _71;
+                            }
+                            if (_305)
+                            {
+                                _300 = _301;
+                                continue;
+                            }
+                            else
+                            {
+                                _751 = _754;
+                                break;
+                            }
+                        }
+                        if (_751)
+                        {
+                            _755 = _751;
+                            break;
+                        }
+                        int _335 = _97[3] + _97[3];
+                        int _338 = _97[2] + _97[4];
+                        int _341 = _97[1] + _97[5];
+                        int _344 = _97[0] + _97[6];
+                        int _345 = _335 + _344;
+                        int _346 = _335 - _344;
+                        int _347 = _338 + _341;
+                        int _348 = _338 - _341;
+                        uint _355 = _290 * 4u;
+                        if (!(_355 < 28u))
+                        {
+                            _755 = true;
+                            break;
+                        }
+                        _96[_355] = _345 + _347;
+                        uint _363 = _355 + 1u;
+                        if (!(_363 < 28u))
+                        {
+                            _755 = true;
+                            break;
+                        }
+                        _96[_363] = (_346 + _346) + _348;
+                        uint _371 = _355 + 2u;
+                        if (!(_371 < 28u))
+                        {
+                            _755 = true;
+                            break;
+                        }
+                        _96[_371] = _345 - _347;
+                        uint _379 = _355 + 3u;
+                        if (!(_379 < 28u))
+                        {
+                            _755 = true;
+                            break;
+                        }
+                        _96[_379] = _346 - (_348 + _348);
+                        _756 = _751;
+                        _291 = _290 + 1u;
+                    }
+                    else
+                    {
+                        _756 = _754;
+                        _291 = _71;
+                    }
+                    if (_295)
+                    {
+                        _754 = _756;
+                        _290 = _291;
+                        continue;
+                    }
+                    else
+                    {
+                        _755 = _756;
+                        break;
+                    }
+                }
+                if (_755)
+                {
+                    break;
+                }
+                spvUnsafeArray<int, 16> _98 = spvUnsafeArray<int, 16>({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+                bool _760;
+                _760 = _755;
+                bool _393;
+                uint _389;
+                bool _761;
+                bool _762;
+                uint _388 = 0u;
+                for (;;)
+                {
+                    _393 = _388 < 4u;
+                    if (_393)
+                    {
+                        spvUnsafeArray<int, 7> _99 = spvUnsafeArray<int, 7>({ 0, 0, 0, 0, 0, 0, 0 });
+                        bool _403;
+                        uint _399;
+                        bool _757;
+                        uint _398 = 0u;
+                        for (;;)
+                        {
+                            _403 = _398 < 7u;
+                            if (_403)
+                            {
+                                uint _408 = (_398 * 4u) + _388;
+                                if (!(_408 < 28u))
+                                {
+                                    _757 = true;
+                                    break;
+                                }
+                                if (!_403)
+                                {
+                                    _757 = true;
+                                    break;
+                                }
+                                _99[_398] = _96[_408];
+                                _399 = _398 + 1u;
+                            }
+                            else
+                            {
+                                _399 = _71;
+                            }
+                            if (_403)
+                            {
+                                _398 = _399;
+                                continue;
+                            }
+                            else
+                            {
+                                _757 = _760;
+                                break;
+                            }
+                        }
+                        if (_757)
+                        {
+                            _761 = _757;
+                            break;
+                        }
+                        int _434 = _99[3] + _99[3];
+                        int _437 = _99[2] + _99[4];
+                        int _440 = _99[1] + _99[5];
+                        int _443 = _99[0] + _99[6];
+                        int _444 = _434 + _443;
+                        int _445 = _434 - _443;
+                        int _446 = _437 + _440;
+                        int _447 = _437 - _440;
+                        uint _454 = _388 * 4u;
+                        if (!(_454 < 16u))
+                        {
+                            _761 = true;
+                            break;
+                        }
+                        _98[_454] = _444 + _446;
+                        uint _462 = _454 + 1u;
+                        if (!(_462 < 16u))
+                        {
+                            _761 = true;
+                            break;
+                        }
+                        _98[_462] = (_445 + _445) + _447;
+                        uint _470 = _454 + 2u;
+                        if (!(_470 < 16u))
+                        {
+                            _761 = true;
+                            break;
+                        }
+                        _98[_470] = _444 - _446;
+                        uint _478 = _454 + 3u;
+                        if (!(_478 < 16u))
+                        {
+                            _761 = true;
+                            break;
+                        }
+                        _98[_478] = _445 - (_447 + _447);
+                        _762 = _757;
+                        _389 = _388 + 1u;
+                    }
+                    else
+                    {
+                        _762 = _760;
+                        _389 = _71;
+                    }
+                    if (_393)
+                    {
+                        _760 = _762;
+                        _388 = _389;
+                        continue;
+                    }
+                    else
+                    {
+                        _761 = _762;
+                        break;
+                    }
+                }
+                if (_761)
+                {
+                    break;
+                }
+                bool _486 = _19 == 0u;
+                int _666;
+                if (_486)
+                {
+                    int _498;
+                    _498 = _98[0u] * 4096;
+                    bool _502;
+                    uint _496;
+                    int _499;
+                    bool _774;
+                    uint _495 = 1u;
+                    for (;;)
+                    {
+                        _502 = _495 < 16u;
+                        if (_502)
+                        {
+                            if (!_502)
+                            {
+                                _774 = true;
+                                break;
+                            }
+                            bool _515 = _98[_495] < 0;
+                            int _520;
+                            if (_515)
+                            {
+                                _520 = -_98[_495];
+                            }
+                            else
+                            {
+                                _520 = _98[_495];
+                            }
+                            int _556;
+                            if (_520 > _7._m0[_495])
+                            {
+                                int _536;
+                                if (_20 == 1u)
+                                {
+                                    int _529 = _520 - _7._m0[_495];
+                                    int _535;
+                                    if (_515)
+                                    {
+                                        _535 = -_529;
+                                    }
+                                    else
+                                    {
+                                        _535 = _529;
+                                    }
+                                    _536 = _535;
+                                }
+                                else
+                                {
+                                    _536 = _98[_495];
+                                }
+                                int _555;
+                                if (_20 == 2u)
+                                {
+                                    int _554;
+                                    if (_520 <= (2 * _7._m0[_495]))
+                                    {
+                                        int _546 = _520 - _7._m0[_495];
+                                        int _553;
+                                        if (_515)
+                                        {
+                                            _553 = _546 * (-2);
+                                        }
+                                        else
+                                        {
+                                            _553 = 2 * _546;
+                                        }
+                                        _554 = _553;
+                                    }
+                                    else
+                                    {
+                                        _554 = _536;
+                                    }
+                                    _555 = _554;
+                                }
+                                else
+                                {
+                                    _555 = _536;
+                                }
+                                _556 = _555;
+                            }
+                            else
+                            {
+                                _556 = 0;
+                            }
+                            if (!_502)
+                            {
+                                _774 = true;
+                                break;
+                            }
+                            _496 = _495 + 1u;
+                            _499 = _498 + (_556 * _86[_495]);
+                        }
+                        else
+                        {
+                            _496 = _71;
+                            _499 = _87;
+                        }
+                        if (_502)
+                        {
+                            _495 = _496;
+                            _498 = _499;
+                            continue;
+                        }
+                        else
+                        {
+                            _774 = _761;
+                            break;
+                        }
+                    }
+                    if (_774)
+                    {
+                        break;
+                    }
+                    _666 = (_498 + 131072) >> 18;
+                }
+                else
+                {
+                    int _573;
+                    uint _575;
+                    _573 = 0;
+                    _575 = 0u;
+                    bool _579;
+                    uint _571;
+                    int _574;
+                    uint _576;
+                    bool _763;
+                    uint _570 = 0u;
+                    for (;;)
+                    {
+                        _579 = _570 < 16u;
+                        if (_579)
+                        {
+                            int _640;
+                            if (_570 == 0u)
+                            {
+                                _640 = _98[0u];
+                            }
+                            else
+                            {
+                                if (!_579)
+                                {
+                                    _763 = true;
+                                    break;
+                                }
+                                bool _598 = _98[_570] < 0;
+                                int _603;
+                                if (_598)
+                                {
+                                    _603 = -_98[_570];
+                                }
+                                else
+                                {
+                                    _603 = _98[_570];
+                                }
+                                int _639;
+                                if (_603 > _7._m0[_570])
+                                {
+                                    int _619;
+                                    if (_20 == 1u)
+                                    {
+                                        int _612 = _603 - _7._m0[_570];
+                                        int _618;
+                                        if (_598)
+                                        {
+                                            _618 = -_612;
+                                        }
+                                        else
+                                        {
+                                            _618 = _612;
+                                        }
+                                        _619 = _618;
+                                    }
+                                    else
+                                    {
+                                        _619 = _98[_570];
+                                    }
+                                    int _638;
+                                    if (_20 == 2u)
+                                    {
+                                        int _637;
+                                        if (_603 <= (2 * _7._m0[_570]))
+                                        {
+                                            int _629 = _603 - _7._m0[_570];
+                                            int _636;
+                                            if (_598)
+                                            {
+                                                _636 = _629 * (-2);
+                                            }
+                                            else
+                                            {
+                                                _636 = 2 * _629;
+                                            }
+                                            _637 = _636;
+                                        }
+                                        else
+                                        {
+                                            _637 = _619;
+                                        }
+                                        _638 = _637;
+                                    }
+                                    else
+                                    {
+                                        _638 = _619;
+                                    }
+                                    _639 = _638;
+                                }
+                                else
+                                {
+                                    _639 = 0;
+                                }
+                                _640 = _639;
+                            }
+                            if (!_579)
+                            {
+                                _763 = true;
+                                break;
+                            }
+                            uint _652 = uint(_640 & 65535) * uint(_86[_570]);
+                            _571 = _570 + 1u;
+                            _574 = _573 + (((_640 >> 16) * _86[_570]) + int(_652 >> uint(16)));
+                            _576 = _575 + (_652 & 65535u);
+                        }
+                        else
+                        {
+                            _571 = _71;
+                            _574 = _87;
+                            _576 = _71;
+                        }
+                        if (_579)
+                        {
+                            _570 = _571;
+                            _573 = _574;
+                            _575 = _576;
+                            continue;
+                        }
+                        else
+                        {
+                            _763 = _761;
+                            break;
+                        }
+                    }
+                    if (_763)
+                    {
+                        break;
+                    }
+                    _666 = ((_573 + 2) + int(_575 >> uint(16))) >> 2;
+                }
+                if (!(0 <= _4._m0._m4))
+                {
+                    break;
+                }
+                int _682;
+                if (_666 < 0)
+                {
+                    _682 = 0;
+                }
+                else
+                {
+                    _682 = (_666 > _4._m0._m4) ? _4._m0._m4 : _666;
+                }
+                uint _683 = uint(_682);
+                uint _687 = (_276 * _4._m0._m0) + _274;
+                if (_486)
+                {
+                    uint _692 = _687 >> uint(2);
+                    uint _695 = ((_687 & 3u) * 8u) & 31u;
+                    uint _702 = atomic_fetch_and_explicit((device atomic_uint*)&_6._m0[_692], ~(255u << _695), memory_order_relaxed);
+                    uint _703 = atomic_fetch_or_explicit((device atomic_uint*)&_6._m0[_692], (_683 & 255u) << _695, memory_order_relaxed);
+                }
+                else
+                {
+                    uint _704 = _687 >> uint(1);
+                    uint _707 = ((_687 & 1u) * 16u) & 31u;
+                    uint _714 = atomic_fetch_and_explicit((device atomic_uint*)&_6._m0[_704], ~(65535u << _707), memory_order_relaxed);
+                    uint _715 = atomic_fetch_or_explicit((device atomic_uint*)&_6._m0[_704], (_683 & 65535u) << _707, memory_order_relaxed);
+                }
+            }
+            else
+            {
+            }
+        }
+        else
+        {
+        }
+        break;
+    } while(false);
+}
+
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+#include <metal_atomic>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct _22
+{
+    uint _m0[1];
+};
+
+constant uint _19 = AVD_SPEC_0;
+constant uint _51 = {};
+
+struct _24
+{
+    float _m0[1];
+};
+
+constant float _59 = {};
+
+struct _20
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+    uint _m3;
+    uint _m4;
+    float _m5;
+    float _m6;
+    uint _m7;
+};
+
+struct _25
+{
+    _20 _m0;
+};
+
+constant bool _69 = {};
+
+constant spvUnsafeArray<float, 64> _68 = spvUnsafeArray<float, 64>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+constant spvUnsafeArray<float, 8> _77 = spvUnsafeArray<float, 8>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+constant spvUnsafeArray<float, 8> _86 = spvUnsafeArray<float, 8>({ 0.98078525066375732421875, 0.831469595432281494140625, 0.55557024478912353515625, 0.1950903236865997314453125, -0.1950903236865997314453125, -0.55557024478912353515625, -0.831469595432281494140625, -0.98078525066375732421875 });
+
+kernel void qed_qed_interiors(device _22& _5 [[buffer(0)]], device _22& _6 [[buffer(1)]], device _22& _7 [[buffer(2)]], device _24& _8 [[buffer(3)]], constant _25& _4 [[buffer(4)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    do
+    {
+        uint _113 = (gl_GlobalInvocationID.y * _4._m0._m4) + gl_GlobalInvocationID.x;
+        if (_113 >= _4._m0._m3)
+        {
+        }
+        else
+        {
+            bool _122 = _4._m0._m2 == 0u;
+            if (_122)
+            {
+                break;
+            }
+            uint _127 = (_113 % _4._m0._m2) * 8u;
+            if (_122)
+            {
+                break;
+            }
+            uint _135 = (_113 / _4._m0._m2) * 8u;
+            if ((_127 + 1u) >= _4._m0._m0)
+            {
+            }
+            else
+            {
+                if ((_135 + 1u) >= _4._m0._m1)
+                {
+                }
+                else
+                {
+                    spvUnsafeArray<float, 64> _99 = spvUnsafeArray<float, 64>({ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+                    bool _807;
+                    _807 = false;
+                    bool _156;
+                    uint _152;
+                    bool _816;
+                    bool _817;
+                    uint _151 = 0u;
+                    for (;;)
+                    {
+                        _156 = _151 < 8u;
+                        if (_156)
+                        {
+                            uint _160 = _135 + _151;
+                            uint _176;
+                            if (_160 < _4._m0._m1)
+                            {
+                                _176 = _160;
+                            }
+                            else
+                            {
+                                uint _167 = 2u * _4._m0._m1;
+                                uint _175;
+                                if (_160 < _167)
+                                {
+                                    _175 = (_167 - 1u) - _160;
+                                }
+                                else
+                                {
+                                    _175 = 0u;
+                                }
+                                _176 = _175;
+                            }
+                            bool _183;
+                            uint _179;
+                            bool _798;
+                            uint _178 = 0u;
+                            for (;;)
+                            {
+                                _183 = _178 < 8u;
+                                if (_183)
+                                {
+                                    uint _187 = _127 + _178;
+                                    uint _203;
+                                    if (_187 < _4._m0._m0)
+                                    {
+                                        _203 = _187;
+                                    }
+                                    else
+                                    {
+                                        uint _194 = 2u * _4._m0._m0;
+                                        uint _202;
+                                        if (_187 < _194)
+                                        {
+                                            _202 = (_194 - 1u) - _187;
+                                        }
+                                        else
+                                        {
+                                            _202 = 0u;
+                                        }
+                                        _203 = _202;
+                                    }
+                                    uint _204 = _203 % 8u;
+                                    uint _205 = _176 % 8u;
+                                    bool _222;
+                                    bool _223;
+                                    if (_204 == 0u)
+                                    {
+                                        _222 = _69;
+                                        _223 = true;
+                                    }
+                                    else
+                                    {
+                                        bool _220;
+                                        bool _221;
+                                        if (_204 == 7u)
+                                        {
+                                            _220 = _69;
+                                            _221 = true;
+                                        }
+                                        else
+                                        {
+                                            bool _214 = _205 == 0u;
+                                            bool _219;
+                                            if (_214)
+                                            {
+                                                _219 = _69;
+                                            }
+                                            else
+                                            {
+                                                _219 = _205 == 7u;
+                                            }
+                                            _220 = _219;
+                                            _221 = _214;
+                                        }
+                                        _222 = _220;
+                                        _223 = _221;
+                                    }
+                                    float _336;
+                                    if (_223 ? true : _222)
+                                    {
+                                        uint _234 = (_176 * _4._m0._m0) + _203;
+                                        float _333;
+                                        if (_19 == 2u)
+                                        {
+                                            _333 = as_type<float>(as_type<uint>((as_type<float>(_5._m0[_234]) - as_type<float>(_6._m0[_234])) * 1.0099999904632568359375) ^ _4._m0._m7);
+                                        }
+                                        else
+                                        {
+                                            bool _252 = _19 == 0u;
+                                            int _276;
+                                            if (_252)
+                                            {
+                                                _276 = int((_5._m0[_234 >> uint(2)] >> ((((_234 & 3u) & 3u) * 8u) & 31u)) & 255u);
+                                            }
+                                            else
+                                            {
+                                                _276 = int((_5._m0[_234 >> uint(1)] >> ((((_234 & 1u) & 1u) * 16u) & 31u)) & 65535u);
+                                            }
+                                            int _301;
+                                            if (_252)
+                                            {
+                                                _301 = int((_6._m0[_234 >> uint(2)] >> ((((_234 & 3u) & 3u) * 8u) & 31u)) & 255u);
+                                            }
+                                            else
+                                            {
+                                                _301 = int((_6._m0[_234 >> uint(1)] >> ((((_234 & 1u) & 1u) * 16u) & 31u)) & 65535u);
+                                            }
+                                            int _312 = (_4._m0._m5 == _4._m0._m5) ? ((_4._m0._m5 > 2147483520.0) ? 2147483647 : ((isunordered(_4._m0._m5, (-2147483648.0)) || _4._m0._m5 < (-2147483648.0)) ? int(0x80000000) : int(_4._m0._m5))) : 0;
+                                            int _313 = _276 - _301;
+                                            int _314 = -_312;
+                                            if (!(_314 <= _312))
+                                            {
+                                                _798 = true;
+                                                break;
+                                            }
+                                            int _328;
+                                            if (_313 < _314)
+                                            {
+                                                _328 = _314;
+                                            }
+                                            else
+                                            {
+                          

@@ -12,9 +12,17 @@ pub(crate) mod core_ops;
 // pub(crate) mod neighbourhood;
 
 // Slice 1E: deband + deblock
-//
-// pub(crate) mod deband;
-// pub(crate) mod deblock;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod deband;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod deblock;
 
 // Slice 1H: motion + degrain
 //
@@ -78,10 +86,8 @@ mod tests {
             // super::neighbourhood::ALL,
 
             // Slice 1E: deband + deblock
-            //
-            // super::deband::ALL,
-            // super::deblock::ALL,
-
+            super::deband::ALL,
+            super::deblock::ALL,
             // Slice 1H: motion + degrain
             //
             // super::degrain::ALL,

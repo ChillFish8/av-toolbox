@@ -19,13 +19,9 @@ mod rgvs;
 
 // Slice 1E: deband + deblock
 
-#[cfg(any())]
 mod deband;
-#[cfg(any())]
 mod h264;
-#[cfg(any())]
 mod pp7;
-#[cfg(any())]
 mod qed;
 
 // Slice 1H: motion + degrain
@@ -136,7 +132,6 @@ pub use self::bwdif::{BWDIF_FIXTURES, BwdifFixture, BwdifReferencePlanes, refere
 #[cfg(any())]
 pub use self::cnn::{SyntheticLayer, reference_layer, reference_relu, synthetic_layer};
 // Re-exports for Slice 1E: deband + deblock
-#[cfg(any())]
 pub use self::deband::{reference_deband, reference_deband_codes};
 // Re-exports for Slice 1H: motion + degrain
 #[cfg(any())]
@@ -193,7 +188,6 @@ pub use self::eedi3::{
     reference_eedi3_field_variant,
     worked_edge_plane,
 };
-#[cfg(any())]
 pub use self::h264::{
     H264_FIXTURES,
     H264_FLOAT_TOLERANCE,
@@ -310,7 +304,6 @@ pub use self::neighbourhood::{
 #[cfg(any())]
 pub use self::normalise::reference_normalise;
 pub use self::padding::{reference_crop, reference_pad};
-#[cfg(any())]
 pub use self::pp7::{
     PP7_FIXTURES,
     PP7_FLIP_BOUND,
@@ -330,7 +323,6 @@ pub use self::pp7::{
     reference_pp7_plane,
     reference_transform,
 };
-#[cfg(any())]
 pub use self::qed::{
     FixtureLayout,
     QED_FIXTURES,

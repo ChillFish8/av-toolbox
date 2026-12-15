@@ -1,17 +1,8 @@
 use av_toolbox_cubek::deband::{DebandParams, DebandPlanes, deband};
 use av_toolbox_cubek::depth::{Element, Source};
 use av_toolbox_cubek::testing::{reference_deband, reference_deband_codes};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, to_bytes, upload_u8};
-
-struct Deband {
-    input: Vec<u16>,
-    width: u32,
-    height: u32,
-    params: DebandParams,
-    salt: u32,
-}
+use crate::support::{backend, empty, plane, read_f32, to_bytes, upload_u8};
 
 /// `values` laid out as `source` samples.
 fn source_bytes(values: &[u16], source: Source) -> Vec<u8> {
@@ -22,30 +13,6 @@ fn source_bytes(values: &[u16], source: Source) -> Vec<u8> {
             .iter()
             .flat_map(|value| f32::from(*value).to_le_bytes())
             .collect(),
-    }
-}
-
-impl BuildTask for Deband {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = source_bytes(&self.input, self.params.element);
-
-        let input = upload_u8(client, &bytes);
-        let output_bytes = self.input.len() * size_of::<f32>();
-        let output = empty(client, output_bytes);
-        let input_plane = plane(&input, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-        let planes = DebandPlanes {
-            input: input_plane,
-            output: output_plane,
-        };
-        deband(client, &sizing, planes, &self.params, self.salt);
-
-        read_f32(client, &output)
     }
 }
 
@@ -62,13 +29,22 @@ fn params(element: Source, peak: f32) -> DebandParams {
 }
 
 fn on_device(input: &[u16], width: u32, height: u32, params: DebandParams, salt: u32) -> Vec<f32> {
-    backend().build(Deband {
-        input: input.to_vec(),
-        width,
-        height,
-        params,
-        salt,
-    })
+    let backend = backend();
+    let client = backend.client();
+    let bytes = source_bytes(input, params.element);
+
+    let input_buffer = upload_u8(client, &bytes);
+    let output_bytes = input.len() * size_of::<f32>();
+    let output_buffer = empty(client, output_bytes);
+    let input_plane = plane(&input_buffer, width, height);
+    let output_plane = plane(&output_buffer, width, height);
+    let planes = DebandPlanes {
+        input: input_plane,
+        output: output_plane,
+    };
+    deband(client, planes, &params, salt).expect("deband should succeed");
+
+    read_f32(client, &output_buffer)
 }
 
 /// A smooth diagonal ramp, wrapped at `peak`.

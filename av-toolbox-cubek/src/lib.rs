@@ -36,9 +36,7 @@ pub mod rgvs;
 
 // Slice 1E: deband + deblock
 
-#[cfg(any())]
 pub mod deband;
-#[cfg(any())]
 pub mod deblock;
 
 // Slice 1H: motion + degrain
