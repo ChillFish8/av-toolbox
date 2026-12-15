@@ -13,7 +13,7 @@ use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::ranged_plane;
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 struct Contrasharpen {
     dehaloed: Vec<f32>,
@@ -30,8 +30,6 @@ impl BuildTask for Contrasharpen {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.dehaloed.len() * size_of::<f32>();
 
         let dehaloed = upload_f32(client, &self.dehaloed);
@@ -47,7 +45,7 @@ impl BuildTask for Contrasharpen {
             output: plane(&output, self.width, self.height),
         };
 
-        contrasharpen(client, &sizing, planes, self.level);
+        contrasharpen(client, planes, self.level).expect("contrasharpen should dispatch");
 
         read_f32(client, &output)
     }
@@ -136,8 +134,6 @@ impl BuildTask for Ramp {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.input.len() * size_of::<f32>();
 
         let input = upload_f32(client, &self.input);
@@ -147,7 +143,7 @@ impl BuildTask for Ramp {
             output: plane(&output, self.width, self.height),
         };
 
-        ramp(client, &sizing, planes, self.low, self.range, self.peak);
+        ramp(client, planes, self.low, self.range, self.peak).expect("ramp should dispatch");
 
         read_f32(client, &output)
     }
@@ -193,8 +189,6 @@ impl BuildTask for Scale {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.input.len() * size_of::<f32>();
 
         let input = upload_f32(client, &self.input);
@@ -204,7 +198,7 @@ impl BuildTask for Scale {
             output: plane(&output, self.width, self.height),
         };
 
-        scale_values(client, &sizing, planes, self.factor, self.peak);
+        scale_values(client, planes, self.factor, self.peak).expect("scale_values should dispatch");
 
         read_f32(client, &output)
     }
@@ -250,8 +244,6 @@ impl BuildTask for Outside {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.large.len() * size_of::<f32>();
 
         let large = upload_f32(client, &self.large);
@@ -265,7 +257,8 @@ impl BuildTask for Outside {
             output: plane(&output, self.width, self.height),
         };
 
-        outside_mask(client, &sizing, planes, self.excl, self.edgeproc, self.peak);
+        outside_mask(client, planes, self.excl, self.edgeproc, self.peak)
+            .expect("outside_mask should dispatch");
 
         read_f32(client, &output)
     }

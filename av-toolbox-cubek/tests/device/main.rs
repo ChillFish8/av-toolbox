@@ -48,9 +48,6 @@ mod lineart;
 #[cfg(any())]
 mod sobel;
 
-// Slice 1F: dehalo
-
-#[cfg(any())]
 mod dehalo;
 
 // Slice 1G: deinterlace + ivtc

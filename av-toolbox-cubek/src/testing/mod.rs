@@ -43,11 +43,7 @@ mod labels;
 #[cfg(any())]
 mod lineart;
 
-// Slice 1F: dehalo
-
-#[cfg(any())]
 mod dehalo;
-#[cfg(any())]
 mod dering;
 
 // Slice 1G: deinterlace + ivtc
@@ -124,8 +120,6 @@ pub use self::cnn::{SyntheticLayer, reference_layer, reference_relu, synthetic_l
 pub use self::deband::{reference_deband, reference_deband_codes};
 // Re-exports for Slice 1H: motion + degrain
 pub use self::degrain::{ReferenceNeighbour, reference_degrain, reference_scene_changed};
-// Re-exports for Slice 1F: dehalo
-#[cfg(any())]
 pub use self::dehalo::{
     reference_dehalo_alpha,
     reference_edge_clean,
@@ -135,7 +129,6 @@ pub use self::dehalo::{
 };
 // Re-exports for Slice 1A: core-ops
 pub use self::depth::{reference_depth, reference_float_depth};
-#[cfg(any())]
 pub use self::dering::{reference_hq_dering, reference_ring_mask};
 // Re-exports for Slice 1B: analysis
 #[cfg(any())]

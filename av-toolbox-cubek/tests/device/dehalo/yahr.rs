@@ -3,7 +3,7 @@ use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::signed_planes;
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 struct YahrCombine {
     clip: Vec<f32>,
@@ -18,8 +18,6 @@ impl BuildTask for YahrCombine {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.clip.len() * size_of::<f32>();
 
         let clip = upload_f32(client, &self.clip);
@@ -33,7 +31,7 @@ impl BuildTask for YahrCombine {
             output: plane(&output, self.width, self.height),
         };
 
-        yahr_combine(client, &sizing, planes);
+        yahr_combine(client, planes).expect("yahr_combine should dispatch");
 
         read_f32(client, &output)
     }

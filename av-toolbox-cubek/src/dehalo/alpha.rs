@@ -1,8 +1,10 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use super::LinearPush;
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::dehalo as dehalo_shaders;
 
 /// Everything `dehalo/alpha` runs with, on one plane of `bits`-bit samples.
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -152,6 +154,29 @@ pub fn strength_sample(clip: f32, remove: f32, params: &AlphaParams) -> f32 {
     pulled.clamp(0.0, params.peak())
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct HaloMaskPush {
+    samples: u32,
+    row_stride: u32,
+    full: f32,
+    low: f32,
+    offset: f32,
+    span: f32,
+    high: f32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct StrengthPush {
+    samples: u32,
+    row_stride: u32,
+    darkstr: f32,
+    brightstr: f32,
+    peak: f32,
+}
+
 /// The planes one halo mask blend reads and writes, all f32 and one size.
 #[derive(Debug, Clone, Copy)]
 pub struct HaloPlanes<'a> {
@@ -164,77 +189,38 @@ pub struct HaloPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn halo_mask_kernel(
-    clip: &[f32],
-    halos: &[f32],
-    clip_max: &[f32],
-    clip_min: &[f32],
-    halo_max: &[f32],
-    halo_min: &[f32],
-    output: &mut [f32],
-    full: f32,
-    low: f32,
-    offset: f32,
-    span: f32,
-    high: f32,
-    peak: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let clip_range = clip_max[ABSOLUTE_POS] - clip_min[ABSOLUTE_POS];
-    let halo_range = halo_max[ABSOLUTE_POS] - halo_min[ABSOLUTE_POS];
-    let contrast = (clip_range - halo_range) / (clip_range + 0.000001);
-    let sensitivity = contrast * full - low;
-    let weight = (clip_range + offset) / span + high;
-    let mask = f32::clamp(sensitivity * weight, 0.0, peak);
-    let estimate = halos[ABSOLUTE_POS];
-
-    output[ABSOLUTE_POS] = estimate + (clip[ABSOLUTE_POS] - estimate) * mask / peak;
-}
-
 /// Writes `lets`, the halo-free estimate moved toward the clip where the clip holds real detail.
 pub fn blend_halo_mask(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: HaloPlanes<'_>,
     params: &AlphaParams,
-) {
+) -> Result<(), GpuError> {
     let constants = HaloConstants::new(params);
     let samples = planes.output.samples();
-    let clip = planes.clip.array();
-    let halos = planes.halos.array();
-    let clip_max = planes.clip_max.array();
-    let clip_min = planes.clip_min.array();
-    let halo_max = planes.halo_max.array();
-    let halo_min = planes.halo_min.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::HALO_MASK;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = HaloMaskPush {
+        samples: samples as u32,
+        row_stride,
+        full: constants.full,
+        low: constants.low,
+        offset: constants.offset,
+        span: constants.span,
+        high: constants.high,
+        peak: constants.peak,
+    };
+    let bindings = [
+        planes.clip.range(),
+        planes.halos.range(),
+        planes.clip_max.range(),
+        planes.clip_min.range(),
+        planes.halo_max.range(),
+        planes.halo_min.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        halo_mask_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            clip,
-            halos,
-            clip_max,
-            clip_min,
-            halo_max,
-            halo_min,
-            output,
-            constants.full,
-            constants.low,
-            constants.offset,
-            constants.span,
-            constants.high,
-            constants.peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The planes one clamp reads and writes, all f32 and one size.
@@ -246,31 +232,24 @@ pub struct ClampPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn clamp_kernel(clip: &[f32], highest: &[f32], lowest: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let capped = f32::min(clip[ABSOLUTE_POS], highest[ABSOLUTE_POS]);
-
-    output[ABSOLUTE_POS] = f32::max(capped, lowest[ABSOLUTE_POS]);
-}
-
 /// Writes `max(min(clip, highest), lowest)` at each sample.
-pub fn clamp_between(client: &Client, dispatch: &impl Dispatch, planes: ClampPlanes<'_>) {
+pub fn clamp_between(client: &GpuClient, planes: ClampPlanes<'_>) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let clip = planes.clip.array();
-    let highest = planes.highest.array();
-    let lowest = planes.lowest.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::CLAMP_BETWEEN;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LinearPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [
+        planes.clip.range(),
+        planes.highest.range(),
+        planes.lowest.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        clamp_kernel::launch_unchecked(client, cubes, unit, clip, highest, lowest, output);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The planes one strength step reads and writes, all f32 and one size.
@@ -281,59 +260,25 @@ pub struct StrengthPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn strength_kernel(
-    clip: &[f32],
-    remove: &[f32],
-    output: &mut [f32],
-    darkstr: f32,
-    brightstr: f32,
-    peak: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let value = clip[ABSOLUTE_POS];
-    let target = remove[ABSOLUTE_POS];
-
-    let mut strength = brightstr;
-    if value < target {
-        strength = darkstr;
-    }
-
-    let pulled = value - (value - target) * strength;
-
-    output[ABSOLUTE_POS] = f32::clamp(pulled, 0.0, peak);
-}
-
 /// Pulls the clip toward `remove` by `darkstr` or `brightstr`, clamped to `0..=peak`.
 pub fn apply_strength(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: StrengthPlanes<'_>,
     params: &AlphaParams,
-) {
+) -> Result<(), GpuError> {
     let peak = params.peak();
     let samples = planes.output.samples();
-    let clip = planes.clip.array();
-    let remove = planes.remove.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::APPLY_STRENGTH;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = StrengthPush {
+        samples: samples as u32,
+        row_stride,
+        darkstr: params.darkstr,
+        brightstr: params.brightstr,
+        peak,
+    };
+    let bindings = [planes.clip.range(), planes.remove.range(), planes.output.range()];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        strength_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            clip,
-            remove,
-            output,
-            params.darkstr,
-            params.brightstr,
-            peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

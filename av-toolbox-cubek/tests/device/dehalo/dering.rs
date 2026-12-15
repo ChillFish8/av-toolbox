@@ -13,7 +13,7 @@ use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{ranged_plane, signed_planes};
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 struct ContraLimit {
     smoothed: Vec<f32>,
@@ -28,8 +28,6 @@ impl BuildTask for ContraLimit {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.smoothed.len() * size_of::<f32>();
 
         let smoothed = upload_f32(client, &self.smoothed);
@@ -43,7 +41,7 @@ impl BuildTask for ContraLimit {
             output: plane(&output, self.width, self.height),
         };
 
-        contra_limit(client, &sizing, planes);
+        contra_limit(client, planes).expect("contra_limit should dispatch");
 
         read_f32(client, &output)
     }
@@ -96,8 +94,6 @@ impl BuildTask for LimitFilter {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.plane.len() * size_of::<f32>();
 
         let plane_handle = upload_f32(client, &self.plane);
@@ -109,7 +105,8 @@ impl BuildTask for LimitFilter {
             output: plane(&output, self.width, self.height),
         };
 
-        limit_filter(client, &sizing, planes, self.thr, self.darkthr, self.elast);
+        limit_filter(client, planes, self.thr, self.darkthr, self.elast)
+            .expect("limit_filter should dispatch");
 
         read_f32(client, &output)
     }
@@ -209,8 +206,6 @@ impl BuildTask for RingMask {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.outer.len() * size_of::<f32>();
 
         let outer = upload_f32(client, &self.outer);
@@ -222,7 +217,7 @@ impl BuildTask for RingMask {
             output: plane(&output, self.width, self.height),
         };
 
-        ring_mask(client, &sizing, planes, self.incedge, self.peak);
+        ring_mask(client, planes, self.incedge, self.peak).expect("ring_mask should dispatch");
 
         read_f32(client, &output)
     }

@@ -1,10 +1,11 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
 
+use super::LinearPush;
+use crate::DevicePlane;
 use crate::depth::Element;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::dehalo as dehalo_shaders;
 use crate::warp::{BlurKind, WarpParams};
-use crate::{DevicePlane, Dispatch};
 
 /// Everything havsfunc's YAHR runs its warp with.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -42,29 +43,22 @@ pub struct YahrPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn yahr_combine_kernel(clip: &[f32], detail: &[f32], limited: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let change = detail[ABSOLUTE_POS] - limited[ABSOLUTE_POS];
-
-    output[ABSOLUTE_POS] = clip[ABSOLUTE_POS] - change;
-}
-
 /// Writes `clip - (detail - limited)` at each sample.
-pub fn yahr_combine(client: &Client, dispatch: &impl Dispatch, planes: YahrPlanes<'_>) {
+pub fn yahr_combine(client: &GpuClient, planes: YahrPlanes<'_>) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let clip = planes.clip.array();
-    let detail = planes.detail.array();
-    let limited = planes.limited.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::YAHR_COMBINE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LinearPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [
+        planes.clip.range(),
+        planes.detail.range(),
+        planes.limited.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        yahr_combine_kernel::launch_unchecked(client, cubes, unit, clip, detail, limited, output);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

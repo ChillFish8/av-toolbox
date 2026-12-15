@@ -6,14 +6,30 @@ pub mod fine;
 mod tests;
 pub mod yahr;
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::dehalo as dehalo_shaders;
 
 /// The amount the dehalo filters pad a plane by before warping it, as havsfunc does.
 pub const PADDING: u32 = 6;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub(crate) struct LinearPush {
+    pub(crate) samples: u32,
+    pub(crate) row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MergeMaskedPush {
+    samples: u32,
+    row_stride: u32,
+    peak: f32,
+}
 
 /// The planes one masked merge reads and writes, all f32 and one size.
 #[derive(Debug, Clone, Copy)]
@@ -24,32 +40,25 @@ pub struct MergePlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn merge_masked_kernel(clip: &[f32], filtered: &[f32], mask: &[f32], output: &mut [f32], peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let value = clip[ABSOLUTE_POS];
-    let change = filtered[ABSOLUTE_POS] - value;
-
-    output[ABSOLUTE_POS] = value + change * mask[ABSOLUTE_POS] / peak;
-}
-
 /// Moves `clip` toward `filtered` by `mask / peak` at each sample.
-pub fn merge_masked(client: &Client, dispatch: &impl Dispatch, planes: MergePlanes<'_>, peak: f32) {
+pub fn merge_masked(client: &GpuClient, planes: MergePlanes<'_>, peak: f32) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let clip = planes.clip.array();
-    let filtered = planes.filtered.array();
-    let mask = planes.mask.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::MERGE_MASKED;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = MergeMaskedPush {
+        samples: samples as u32,
+        row_stride,
+        peak,
+    };
+    let bindings = [
+        planes.clip.range(),
+        planes.filtered.range(),
+        planes.mask.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        merge_masked_kernel::launch_unchecked(client, cubes, unit, clip, filtered, mask, output, peak);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The planes one difference reads and writes, all f32 and one size.
@@ -60,26 +69,17 @@ pub struct DifferencePlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn difference_kernel(first: &[f32], second: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = first[ABSOLUTE_POS] - second[ABSOLUTE_POS];
-}
-
 /// Writes `first - second` at each sample, which may be negative.
-pub fn difference(client: &Client, dispatch: &impl Dispatch, planes: DifferencePlanes<'_>) {
+pub fn difference(client: &GpuClient, planes: DifferencePlanes<'_>) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let first = planes.first.array();
-    let second = planes.second.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::DIFFERENCE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LinearPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [planes.first.range(), planes.second.range(), planes.output.range()];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        difference_kernel::launch_unchecked(client, cubes, unit, first, second, output);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

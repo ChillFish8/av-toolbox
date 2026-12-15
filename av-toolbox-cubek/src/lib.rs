@@ -59,9 +59,6 @@ pub mod lineart;
 #[cfg(any())]
 pub mod sobel;
 
-// Slice 1F: dehalo
-
-#[cfg(any())]
 pub mod dehalo;
 
 // Slice 1G: deinterlace + ivtc

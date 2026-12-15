@@ -1,9 +1,11 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
+use super::LinearPush;
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::rgvs::RepairMode;
-use crate::{DevicePlane, Dispatch};
+use crate::shaders::dehalo as dehalo_shaders;
 
 /// Everything havsfunc's HQDeringmod runs with.
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -87,6 +89,25 @@ pub fn ring_mask_sample(outer: f32, inner: f32, incedge: bool, peak: f32) -> f32
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LimitPush {
+    samples: u32,
+    row_stride: u32,
+    thr: f32,
+    darkthr: f32,
+    elast: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct RingMaskPush {
+    samples: u32,
+    row_stride: u32,
+    incedge: u32,
+    peak: f32,
+}
+
 /// The planes one contra-limit reads and writes, all f32 and one size.
 #[derive(Debug, Clone, Copy)]
 pub struct ContraPlanes<'a> {
@@ -112,125 +133,72 @@ pub struct RingPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn contra_limit_kernel(smoothed: &[f32], sharpened: &[f32], repaired: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let sharp_value = sharpened[ABSOLUTE_POS];
-    let repair_value = repaired[ABSOLUTE_POS];
-
-    let mut chosen = repair_value;
-    if f32::abs(repair_value) > f32::abs(sharp_value) {
-        chosen = sharp_value;
-    }
-
-    output[ABSOLUTE_POS] = smoothed[ABSOLUTE_POS] + chosen;
-}
-
-#[cube(launch_unchecked)]
-fn limit_kernel(plane: &[f32], filtered: &[f32], output: &mut [f32], thr: f32, darkthr: f32, elast: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let plane_value = plane[ABSOLUTE_POS];
-    let filtered_value = filtered[ABSOLUTE_POS];
-    let difference = filtered_value - plane_value;
-
-    let mut threshold = thr;
-    if difference > 0.0 {
-        threshold = darkthr;
-    }
-
-    let size = f32::abs(difference);
-    let elastic_threshold = threshold * elast;
-
-    let mut result = filtered_value;
-    if size > threshold {
-        result = plane_value;
-        if size < elastic_threshold {
-            result = plane_value + difference * (elastic_threshold - size) / (elastic_threshold - threshold);
-        }
-    }
-
-    output[ABSOLUTE_POS] = result;
-}
-
-#[cube(launch_unchecked)]
-fn ring_mask_kernel(outer: &[f32], inner: &[f32], output: &mut [f32], incedge: u32, peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let outer_value = outer[ABSOLUTE_POS];
-    let inner_value = inner[ABSOLUTE_POS];
-
-    let mut result = outer_value * (peak - inner_value) / peak;
-    if incedge == 1u32 {
-        result = outer_value;
-    }
-
-    output[ABSOLUTE_POS] = result;
-}
-
 /// Writes `contra_limit_sample` at each sample.
-pub fn contra_limit(client: &Client, dispatch: &impl Dispatch, planes: ContraPlanes<'_>) {
+pub fn contra_limit(client: &GpuClient, planes: ContraPlanes<'_>) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let smoothed = planes.smoothed.array();
-    let sharpened = planes.sharpened.array();
-    let repaired = planes.repaired.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::CONTRA_LIMIT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LinearPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [
+        planes.smoothed.range(),
+        planes.sharpened.range(),
+        planes.repaired.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        contra_limit_kernel::launch_unchecked(client, cubes, unit, smoothed, sharpened, repaired, output);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes `limit_sample` at each sample.
 pub fn limit_filter(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: LimitPlanes<'_>,
     thr: f32,
     darkthr: f32,
     elast: f32,
-) {
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let plane = planes.plane.array();
-    let filtered = planes.filtered.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::LIMIT_FILTER;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LimitPush {
+        samples: samples as u32,
+        row_stride,
+        thr,
+        darkthr,
+        elast,
+    };
+    let bindings = [
+        planes.plane.range(),
+        planes.filtered.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        limit_kernel::launch_unchecked(client, cubes, unit, plane, filtered, output, thr, darkthr, elast);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes `ring_mask_sample` at each sample.
 pub fn ring_mask(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: RingPlanes<'_>,
     incedge: bool,
     peak: f32,
-) {
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let outer = planes.outer.array();
-    let inner = planes.inner.array();
-    let output = planes.output.array();
-    let incedge_flag = u32::from(incedge);
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::RING_MASK;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = RingMaskPush {
+        samples: samples as u32,
+        row_stride,
+        incedge: u32::from(incedge),
+        peak,
+    };
+    let bindings = [planes.outer.range(), planes.inner.range(), planes.output.range()];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        ring_mask_kernel::launch_unchecked(client, cubes, unit, outer, inner, output, incedge_flag, peak);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

@@ -11,7 +11,7 @@ use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::signed_planes;
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 struct ThresholdMask {
     input: Vec<f32>,
@@ -28,8 +28,6 @@ impl BuildTask for ThresholdMask {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.input.len() * size_of::<f32>();
 
         let input = upload_f32(client, &self.input);
@@ -39,15 +37,8 @@ impl BuildTask for ThresholdMask {
             output: plane(&output, self.width, self.height),
         };
 
-        threshold_mask(
-            client,
-            &sizing,
-            planes,
-            self.low,
-            self.high,
-            self.peak,
-            self.invert,
-        );
+        threshold_mask(client, planes, self.low, self.high, self.peak, self.invert)
+            .expect("threshold_mask should dispatch");
 
         read_f32(client, &output)
     }
@@ -109,8 +100,6 @@ impl BuildTask for Levels {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.input.len() * size_of::<f32>();
 
         let input = upload_f32(client, &self.input);
@@ -120,15 +109,8 @@ impl BuildTask for Levels {
             output: plane(&output, self.width, self.height),
         };
 
-        levels(
-            client,
-            &sizing,
-            planes,
-            self.low,
-            self.span,
-            self.exponent,
-            self.peak,
-        );
+        levels(client, planes, self.low, self.span, self.exponent, self.peak)
+            .expect("levels should dispatch");
 
         read_f32(client, &output)
     }
@@ -188,8 +170,6 @@ impl BuildTask for OffsetDifference {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.first.len() * size_of::<f32>();
 
         let first = upload_f32(client, &self.first);
@@ -201,7 +181,7 @@ impl BuildTask for OffsetDifference {
             output: plane(&output, self.width, self.height),
         };
 
-        offset_difference(client, &sizing, planes, self.offset);
+        offset_difference(client, planes, self.offset).expect("offset_difference should dispatch");
 
         read_f32(client, &output)
     }

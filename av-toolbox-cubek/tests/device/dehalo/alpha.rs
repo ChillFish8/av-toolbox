@@ -13,7 +13,7 @@ use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{pairwise_max, pairwise_min, ranged_plane, share_unsaturated, six_planes};
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 fn defaults(bits: u32) -> AlphaParams {
     AlphaParams {
@@ -45,8 +45,6 @@ impl BuildTask for HaloMask {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.clip.len() * size_of::<f32>();
 
         let clip = upload_f32(client, &self.clip);
@@ -66,7 +64,7 @@ impl BuildTask for HaloMask {
             output: plane(&output, self.width, self.height),
         };
 
-        blend_halo_mask(client, &sizing, planes, &self.params);
+        blend_halo_mask(client, planes, &self.params).expect("blend_halo_mask should dispatch");
 
         read_f32(client, &output)
     }
@@ -141,8 +139,6 @@ impl BuildTask for Clamp {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.clip.len() * size_of::<f32>();
 
         let clip = upload_f32(client, &self.clip);
@@ -156,7 +152,7 @@ impl BuildTask for Clamp {
             output: plane(&output, self.width, self.height),
         };
 
-        clamp_between(client, &sizing, planes);
+        clamp_between(client, planes).expect("clamp_between should dispatch");
 
         read_f32(client, &output)
     }
@@ -196,8 +192,6 @@ impl BuildTask for Strength {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.clip.len() * size_of::<f32>();
 
         let clip = upload_f32(client, &self.clip);
@@ -209,7 +203,7 @@ impl BuildTask for Strength {
             output: plane(&output, self.width, self.height),
         };
 
-        apply_strength(client, &sizing, planes, &self.params);
+        apply_strength(client, planes, &self.params).expect("apply_strength should dispatch");
 
         read_f32(client, &output)
     }
