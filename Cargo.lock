@@ -392,11 +392,7 @@ dependencies = [
  "av-toolbox-cubek",
  "av-toolbox-gpu",
  "av-toolbox-models",
- "cubecl",
- "cubecl-environment",
- "cubek-convolution",
- "cubek-matmul",
- "cubek-std",
+ "bytemuck",
  "half",
  "serde",
  "thiserror 2.0.21",
@@ -1853,70 +1849,6 @@ dependencies = [
  "derive-new",
  "serde",
  "smallvec",
-]
-
-[[package]]
-name = "cubek-convolution"
-version = "0.4.0-pre.1"
-source = "git+https://github.com/tracel-ai/cubek?rev=a60992c47e51970602efdaa473ec83d76233ea47#a60992c47e51970602efdaa473ec83d76233ea47"
-dependencies = [
- "bytemuck",
- "cubecl",
- "cubecl-common",
- "cubecl-ir",
- "cubek-matmul",
- "cubek-std",
- "half",
- "serde",
-]
-
-[[package]]
-name = "cubek-matmul"
-version = "0.4.0-pre.1"
-source = "git+https://github.com/tracel-ai/cubek?rev=a60992c47e51970602efdaa473ec83d76233ea47#a60992c47e51970602efdaa473ec83d76233ea47"
-dependencies = [
- "bytemuck",
- "cubecl",
- "cubecl-common",
- "cubecl-environment",
- "cubek-microkernel",
- "cubek-quant",
- "cubek-std",
- "half",
- "serde",
-]
-
-[[package]]
-name = "cubek-microkernel"
-version = "0.4.0-pre.1"
-source = "git+https://github.com/tracel-ai/cubek?rev=a60992c47e51970602efdaa473ec83d76233ea47#a60992c47e51970602efdaa473ec83d76233ea47"
-dependencies = [
- "cubecl",
- "cubek-std",
- "serde",
-]
-
-[[package]]
-name = "cubek-quant"
-version = "0.4.0-pre.1"
-source = "git+https://github.com/tracel-ai/cubek?rev=a60992c47e51970602efdaa473ec83d76233ea47#a60992c47e51970602efdaa473ec83d76233ea47"
-dependencies = [
- "cubecl",
- "cubecl-common",
- "cubek-std",
- "half",
- "serde",
-]
-
-[[package]]
-name = "cubek-std"
-version = "0.4.0-pre.1"
-source = "git+https://github.com/tracel-ai/cubek?rev=a60992c47e51970602efdaa473ec83d76233ea47#a60992c47e51970602efdaa473ec83d76233ea47"
-dependencies = [
- "cubecl",
- "cubecl-common",
- "cubecl-environment",
- "serde",
 ]
 
 [[package]]

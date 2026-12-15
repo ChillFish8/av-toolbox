@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use av_gpu_client::{BufferRange, GpuBuffer, GpuClient, GpuError, PendingBatchRead};
@@ -209,9 +210,27 @@ impl fmt::Debug for ClientAllocator {
     }
 }
 
+/// Rounds `bytes` up to a non-zero multiple of 4 so SPIR-V `&[u32]` / `&mut [u32]` bindings never
+/// touch out-of-bounds memory on odd-sized byte or 16-bit planes.
+fn word_aligned_len(bytes: usize) -> usize {
+    bytes.max(1).div_ceil(4) * 4
+}
+
+fn pad_to_words(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let aligned = word_aligned_len(bytes.len());
+    if aligned == bytes.len() {
+        return Cow::Borrowed(bytes);
+    }
+
+    let mut padded = Vec::with_capacity(aligned);
+    padded.extend_from_slice(bytes);
+    padded.resize(aligned, 0);
+    Cow::Owned(padded)
+}
+
 impl DeviceAllocator for ClientAllocator {
     fn empty(&self, bytes: usize) -> DeviceBuffer {
-        let alloc_bytes = bytes.max(4) as u64;
+        let alloc_bytes = word_aligned_len(bytes) as u64;
         let buffer = self
             .client
             .alloc(alloc_bytes)
@@ -220,15 +239,20 @@ impl DeviceAllocator for ClientAllocator {
     }
 
     fn upload(&self, bytes: &[u8]) -> Result<DeviceBuffer, RuntimeError> {
+        let padded = pad_to_words(bytes);
         let buffer = self
             .client
-            .upload_read_only(bytes)
+            .upload_read_only(padded.as_ref())
             .map_err(RuntimeError::Upload)?;
         Ok(DeviceBuffer::from_gpu(buffer))
     }
 
     fn upload_writable(&self, bytes: &[u8]) -> Result<DeviceBuffer, RuntimeError> {
-        let buffer = self.client.upload(bytes).map_err(RuntimeError::Upload)?;
+        let padded = pad_to_words(bytes);
+        let buffer = self
+            .client
+            .upload(padded.as_ref())
+            .map_err(RuntimeError::Upload)?;
         Ok(DeviceBuffer::from_gpu(buffer))
     }
 
@@ -335,6 +359,26 @@ mod tests {
         assert!(buffers[1].iter().all(|&byte| byte == 1));
     }
 
+    #[test]
+    fn word_alignment_rounds_up_odd_and_zero_sizes() {
+        assert_eq!(word_aligned_len(0), 4);
+        assert_eq!(word_aligned_len(1), 4);
+        assert_eq!(word_aligned_len(3), 4);
+        assert_eq!(word_aligned_len(4), 4);
+        assert_eq!(word_aligned_len(5), 8);
+        assert_eq!(word_aligned_len(35), 36);
+        assert_eq!(word_aligned_len(36), 36);
+
+        let aligned = pad_to_words(&[1, 2, 3, 4]);
+        assert!(matches!(aligned, Cow::Borrowed(_)));
+
+        let odd = pad_to_words(&[7, 8, 9]);
+        assert_eq!(odd.as_ref(), &[7, 8, 9, 0]);
+
+        let empty = pad_to_words(&[]);
+        assert_eq!(empty.as_ref(), &[0, 0, 0, 0]);
+    }
+
     #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
     #[test]
     fn a_real_client_reports_a_power_of_two_alignment() {
@@ -346,5 +390,85 @@ mod tests {
         let alignment = ClientAllocator::new(client).alignment();
 
         assert!(alignment.is_power_of_two(), "{alignment}");
+    }
+
+    #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
+    #[test]
+    fn a_real_allocator_pads_odd_and_zero_buffers_to_four_byte_words() {
+        use crate::probe::probe_client;
+        use crate::testing::TEST_ACCELERATOR;
+        use crate::{
+            Backend,
+            FrameMeta,
+            HostPlanes,
+            LoadItem,
+            MaskFormat,
+            SampleFormat,
+            StreamFormat,
+            test_device,
+        };
+
+        let client = probe_client(TEST_ACCELERATOR, test_device()).expect("the backend should open");
+        let allocator = ClientAllocator::new(client);
+
+        let zero = allocator.empty(0);
+        assert_eq!(zero.gpu_buffer().bytes(), 4);
+
+        let odd_empty = allocator.empty(35);
+        assert_eq!(odd_empty.gpu_buffer().bytes(), 36);
+
+        let payload: Vec<u8> = (0..35).map(|index| (index as u8).wrapping_mul(7)).collect();
+        let read_only = allocator.upload(&payload).expect("upload succeeds");
+        let writable = allocator
+            .upload_writable(&payload)
+            .expect("writable upload succeeds");
+        assert_eq!(read_only.gpu_buffer().bytes(), 36);
+        assert_eq!(writable.gpu_buffer().bytes(), 36);
+
+        let read = allocator
+            .read(&[(read_only, 0, 35), (writable, 0, 35)])
+            .expect("read starts");
+        let back = read
+            .finish_with(|slices| Ok(slices.iter().map(|slice| slice.to_vec()).collect::<Vec<_>>()))
+            .expect("read finishes");
+        assert_eq!(back[0], payload);
+        assert_eq!(back[1], payload);
+
+        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let context = backend.frame_context();
+        let mask_format = MaskFormat {
+            frame_rate: None,
+            width: 7,
+            height: 5,
+            sample: SampleFormat::U8,
+            chroma: None,
+        };
+        let allocated = context.alloc_mask(&mask_format, FrameMeta::at(0));
+        let allocated_plane = allocated.plane();
+        assert_eq!(allocated_plane.bytes(), 35);
+        assert_eq!(allocated_plane.gpu_buffer().bytes(), 36);
+        assert_eq!(allocated_plane.as_range().bytes, 36);
+        assert_eq!(allocated_plane.as_read_range().bytes, 35);
+
+        let mut host = HostPlanes::zeroed(&StreamFormat::Mask(mask_format));
+        host.plane_mut(Channel::Y)
+            .expect("mask has luma")
+            .copy_from_slice(&payload);
+        let item = LoadItem::new(&host, FrameMeta::at(1));
+        let loaded = context.load_one(&item).expect("mask loads");
+        let loaded_mask = loaded.as_mask().expect("loaded mask");
+        let loaded_plane = loaded_mask.plane();
+        assert_eq!(loaded_plane.bytes(), 35);
+        assert_eq!(loaded_plane.gpu_buffer().bytes(), 36);
+        assert_eq!(loaded_plane.as_range().bytes, 36);
+        assert_eq!(loaded_plane.as_read_range().bytes, 35);
+
+        let landed = context
+            .unload_one(loaded)
+            .expect("unload starts")
+            .wait()
+            .expect("unload finishes");
+        let returned = landed[0].plane(Channel::Y).expect("mask carries plane");
+        assert_eq!(returned, payload.as_slice());
     }
 }

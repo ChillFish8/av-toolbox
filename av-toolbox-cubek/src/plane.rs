@@ -1,25 +1,40 @@
-use cubecl::prelude::BufferArg;
-use cubecl::server::Handle;
+use std::fmt;
+
+use av_toolbox_gpu::{BufferRange, GpuBuffer, Plane};
 
 /// A plane on the device, `width` samples across and `height` down, in row order.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct DevicePlane<'a> {
-    handle: &'a Handle,
+    range: BufferRange<'a>,
     width: u32,
     height: u32,
 }
 
+impl fmt::Debug for DevicePlane<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DevicePlane")
+            .field("buffer_id", &self.range.buffer.id())
+            .field("offset", &self.range.offset)
+            .field("bytes", &self.range.bytes)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
 impl<'a> DevicePlane<'a> {
-    /// # Safety
-    ///
-    /// The buffer behind `handle` must hold at least `width * height` elements of the type every
-    /// kernel given this plane declares.
-    pub const unsafe fn new(handle: &'a Handle, width: u32, height: u32) -> Self {
-        Self {
-            handle,
-            width,
-            height,
-        }
+    pub const fn new(range: BufferRange<'a>, width: u32, height: u32) -> Self {
+        Self { range, width, height }
+    }
+
+    pub fn whole(buffer: &'a GpuBuffer, width: u32, height: u32) -> Self {
+        Self::new(buffer.whole(), width, height)
+    }
+
+    pub fn from_plane(plane: &'a Plane) -> Self {
+        let (width, height) = plane.dimensions();
+        Self::new(plane.as_range(), width, height)
     }
 
     pub const fn width(&self) -> u32 {
@@ -34,23 +49,18 @@ impl<'a> DevicePlane<'a> {
         self.width as usize * self.height as usize
     }
 
-    pub const fn handle(&self) -> &'a Handle {
-        self.handle
+    pub const fn range(&self) -> BufferRange<'a> {
+        self.range
     }
 
-    /// This plane as a kernel argument.
-    pub fn array(&self) -> BufferArg {
-        let handle = self.handle.clone();
-        let samples = self.samples();
-
-        // Safety: `new` requires the buffer to hold `samples` elements of the type the kernel declares.
-        unsafe { BufferArg::from_raw_parts(handle, samples) }
+    pub const fn bytes(&self) -> u64 {
+        self.range.bytes
     }
 }
 
-/// Asserts that `handle` holds at least `bytes`, naming the buffer `name`.
-pub(crate) fn assert_holds(handle: &Handle, bytes: usize, name: &str) {
-    let held = handle.size_in_used();
+/// Asserts that `range` holds at least `bytes`, naming the buffer `name`.
+pub(crate) fn assert_holds(range: BufferRange<'_>, bytes: usize, name: &str) {
+    let held = range.bytes;
 
     assert!(
         held >= bytes as u64,
@@ -58,12 +68,22 @@ pub(crate) fn assert_holds(handle: &Handle, bytes: usize, name: &str) {
     );
 }
 
-/// Whether no handle in `handles` is passed twice.
-pub(crate) fn are_distinct(handles: &[&Handle]) -> bool {
-    for (index, handle) in handles.iter().enumerate() {
-        let later = &handles[index + 1..];
+fn ranges_overlap(first: BufferRange<'_>, second: BufferRange<'_>) -> bool {
+    if first.buffer.id() != second.buffer.id() {
+        return false;
+    }
 
-        if later.iter().any(|other| std::ptr::eq(*other, *handle)) {
+    let first_end = first.offset.saturating_add(first.bytes);
+    let second_end = second.offset.saturating_add(second.bytes);
+    first.offset < second_end && second.offset < first_end
+}
+
+/// Whether no pair of ranges in `ranges` overlaps within the same backing buffer.
+pub fn are_distinct(ranges: &[BufferRange<'_>]) -> bool {
+    for (index, range) in ranges.iter().enumerate() {
+        let later = &ranges[index + 1..];
+
+        if later.iter().any(|other| ranges_overlap(*range, *other)) {
             return false;
         }
     }
@@ -76,8 +96,8 @@ pub fn assert_plane(plane: &DevicePlane<'_>, width: u32, height: u32, name: &str
     assert_plane_sized(plane, width, height, size_of::<f32>(), name);
 }
 
-/// Asserts that `plane` is `width` by `height` and its buffer holds it at `bytes_per_sample`, naming it
-/// `name`.
+/// Asserts that `plane` is `width` by `height` and its buffer holds the 4-byte word-backed storage
+/// for `bytes_per_sample`, naming it `name`.
 pub fn assert_plane_sized(
     plane: &DevicePlane<'_>,
     width: u32,
@@ -92,7 +112,8 @@ pub fn assert_plane_sized(
         plane.height(),
     );
 
-    let bytes = plane.samples() * bytes_per_sample;
+    let logical_bytes = plane.samples() * bytes_per_sample;
+    let required_bytes = logical_bytes.div_ceil(4) * 4;
     let label = format!("{name} plane");
-    assert_holds(plane.handle(), bytes, &label);
+    assert_holds(plane.range(), required_bytes, &label);
 }

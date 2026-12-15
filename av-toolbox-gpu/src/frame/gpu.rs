@@ -117,7 +117,7 @@ impl PlaneBuffer {
         }
 
         let remaining = total.saturating_sub(self.offset);
-        let aligned = (self.bytes as u64).div_ceil(4) * 4;
+        let aligned = (self.bytes as u64).max(1).div_ceil(4) * 4;
         let bytes = aligned.min(remaining);
 
         BufferRange {

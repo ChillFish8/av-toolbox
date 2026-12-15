@@ -37,6 +37,10 @@ mod testing;
 mod tests;
 mod tuning;
 
+#[cfg(feature = "metal")]
+pub use av_gpu_client::msl_source;
+#[cfg(feature = "vulkan")]
+pub use av_gpu_client::spirv_words;
 pub use av_gpu_client::{
     BufferRange,
     CooperativeMatrixProperties,
@@ -49,6 +53,7 @@ pub use av_gpu_client::{
     KernelEntry,
     Launch,
     SubgroupSizes,
+    tune,
 };
 
 pub use self::accelerator::{Accelerator, default_accelerators};

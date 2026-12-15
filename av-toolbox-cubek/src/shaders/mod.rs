@@ -1,0 +1,116 @@
+// Slice 1A: core-ops
+//
+// pub(crate) mod core_ops;
+
+// Slice 1C: blur + neighbourhood
+//
+// pub(crate) mod blur;
+// pub(crate) mod neighbourhood;
+
+// Slice 1E: deband + deblock
+//
+// pub(crate) mod deband;
+// pub(crate) mod deblock;
+
+// Slice 1H: motion + degrain
+//
+// pub(crate) mod degrain;
+// pub(crate) mod motion;
+
+// Slice 1D: resize + retinex + warp
+//
+// pub(crate) mod resize;
+// pub(crate) mod retinex;
+// pub(crate) mod warp;
+
+// Slice 1B: analysis
+//
+// pub(crate) mod analysis;
+
+// Slice 1F: dehalo
+//
+// pub(crate) mod dehalo;
+
+// Slice 1G: deinterlace + ivtc
+//
+// pub(crate) mod deinterlace;
+// pub(crate) mod ivtc;
+
+// Slice 1I: aa
+//
+// pub(crate) mod aa;
+
+#[cfg(test)]
+mod tests {
+    use av_toolbox_gpu::KernelEntry;
+
+    fn verify_group(entries: &[&KernelEntry]) {
+        for entry in entries {
+            #[cfg(feature = "vulkan")]
+            {
+                let words = av_toolbox_gpu::spirv_words(entry)
+                    .unwrap_or_else(|error| panic!("failed to decode SPIR-V for {}: {error}", entry.name));
+                assert!(!words.is_empty(), "empty SPIR-V for {}", entry.name);
+            }
+
+            #[cfg(feature = "metal")]
+            {
+                let zeros = vec![0u32; entry.spec_ids.len()];
+                let source = av_toolbox_gpu::msl_source(entry, &zeros)
+                    .unwrap_or_else(|error| panic!("failed to decode MSL for {}: {error}", entry.name));
+                assert!(!source.is_empty(), "empty MSL for {}", entry.name);
+            }
+        }
+    }
+
+    #[test]
+    fn all_packed_shaders_decode() {
+        let groups: &[&[&KernelEntry]] = &[
+            // Slice 1A: core-ops
+            //
+            // super::core_ops::ALL,
+
+            // Slice 1C: blur + neighbourhood
+            //
+            // super::blur::ALL,
+            // super::neighbourhood::ALL,
+
+            // Slice 1E: deband + deblock
+            //
+            // super::deband::ALL,
+            // super::deblock::ALL,
+
+            // Slice 1H: motion + degrain
+            //
+            // super::degrain::ALL,
+            // super::motion::ALL,
+
+            // Slice 1D: resize + retinex + warp
+            //
+            // super::resize::ALL,
+            // super::retinex::ALL,
+            // super::warp::ALL,
+
+            // Slice 1B: analysis
+            //
+            // super::analysis::ALL,
+
+            // Slice 1F: dehalo
+            //
+            // super::dehalo::ALL,
+
+            // Slice 1G: deinterlace + ivtc
+            //
+            // super::deinterlace::ALL,
+            // super::ivtc::ALL,
+
+            // Slice 1I: aa
+            //
+            // super::aa::ALL,
+        ];
+
+        for group in groups {
+            verify_group(group);
+        }
+    }
+}

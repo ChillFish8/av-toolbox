@@ -1,70 +1,84 @@
+use av_toolbox_cubek::DevicePlane;
+#[cfg(any())]
 use av_toolbox_cubek::depth::Element;
-use av_toolbox_cubek::{DevicePlane, Dispatch};
-use av_toolbox_gpu::{Backend, FrameContext, test_device};
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{Backend, GpuBuffer, GpuClient, test_device};
 
 pub fn backend() -> Backend {
     Backend::open_default(test_device()).expect("a backend should open")
 }
 
-/// Sizes launches the way a stage would, from a frame context.
-pub struct Sizing(pub FrameContext);
-
-impl Dispatch for Sizing {
-    fn cube_count(&self, samples: usize) -> CubeCount {
-        self.0.cube_count(samples)
+pub fn upload_f32(client: &GpuClient, values: &[f32]) -> GpuBuffer {
+    if values.is_empty() {
+        return empty(client, 0);
     }
 
-    fn cube_dim(&self) -> CubeDim {
-        self.0.cube_dim()
+    client
+        .upload(values)
+        .expect("the device should upload f32 values")
+}
+
+pub fn upload_f16(client: &GpuClient, values: &[f32]) -> GpuBuffer {
+    if values.is_empty() {
+        return empty(client, 0);
     }
-}
 
-pub fn upload_f32(client: &Client, values: &[f32]) -> Handle {
-    let bytes = f32::as_bytes(values);
-
-    client.create_from_slice(bytes)
-}
-
-pub fn upload_f16(client: &Client, values: &[f32]) -> Handle {
-    let bytes: Vec<u8> = values
+    let mut bytes: Vec<u8> = values
         .iter()
         .flat_map(|value| half::f16::from_f32(*value).to_le_bytes())
         .collect();
+    let aligned = bytes.len().div_ceil(4) * 4;
+    bytes.resize(aligned, 0);
 
-    client.create_from_slice(&bytes)
+    client
+        .upload(&bytes)
+        .expect("the device should upload f16 values")
 }
 
-pub fn upload_u32(client: &Client, values: &[u32]) -> Handle {
-    let bytes = u32::as_bytes(values);
+pub fn upload_u32(client: &GpuClient, values: &[u32]) -> GpuBuffer {
+    if values.is_empty() {
+        return empty(client, 0);
+    }
 
-    client.create_from_slice(bytes)
+    client
+        .upload(values)
+        .expect("the device should upload u32 values")
 }
 
-pub fn upload_u8(client: &Client, values: &[u8]) -> Handle {
-    client.create_from_slice(values)
+pub fn upload_u8(client: &GpuClient, values: &[u8]) -> GpuBuffer {
+    let aligned = values.len().max(1).div_ceil(4) * 4;
+    if aligned == values.len() {
+        return client.upload(values).expect("the device should upload u8 values");
+    }
+
+    let mut padded = Vec::with_capacity(aligned);
+    padded.extend_from_slice(values);
+    padded.resize(aligned, 0);
+
+    client
+        .upload(&padded)
+        .expect("the device should upload padded u8 values")
 }
 
-pub fn empty(client: &Client, bytes: usize) -> Handle {
-    client.empty(bytes)
+pub fn empty(client: &GpuClient, bytes: usize) -> GpuBuffer {
+    let alloc_bytes = bytes.max(1).div_ceil(4) as u64 * 4;
+
+    client
+        .alloc(alloc_bytes)
+        .expect("the device should allocate a buffer")
 }
 
-pub fn read_f32(client: &Client, handle: &Handle) -> Vec<f32> {
-    let owned = handle.clone();
+pub fn read_f32(client: &GpuClient, buffer: &GpuBuffer) -> Vec<f32> {
+    client
+        .read::<f32>(buffer)
+        .expect("the device should hand back the f32 buffer")
+}
+
+pub fn read_f16(client: &GpuClient, buffer: &GpuBuffer, samples: usize) -> Vec<f32> {
     let bytes = client
-        .read_one(owned)
-        .expect("the device should hand back the buffer");
-
-    f32::from_bytes(&bytes).to_vec()
-}
-
-pub fn read_f16(client: &Client, handle: &Handle) -> Vec<f32> {
-    let owned = handle.clone();
-    let bytes = client
-        .read_one(owned)
-        .expect("the device should hand back the buffer");
-    let (pairs, _) = bytes.as_chunks::<2>();
+        .read::<u8>(buffer)
+        .expect("the device should hand back the f16 buffer");
+    let exact = &bytes[..samples * 2];
+    let (pairs, _) = exact.as_chunks::<2>();
 
     pairs
         .iter()
@@ -72,31 +86,28 @@ pub fn read_f16(client: &Client, handle: &Handle) -> Vec<f32> {
         .collect()
 }
 
-pub fn read_u32(client: &Client, handle: &Handle) -> Vec<u32> {
-    let owned = handle.clone();
+pub fn read_u32(client: &GpuClient, buffer: &GpuBuffer) -> Vec<u32> {
+    client
+        .read::<u32>(buffer)
+        .expect("the device should hand back the u32 buffer")
+}
+
+pub fn read_u8(client: &GpuClient, buffer: &GpuBuffer, exact_bytes: usize) -> Vec<u8> {
     let bytes = client
-        .read_one(owned)
-        .expect("the device should hand back the buffer");
+        .read::<u8>(buffer)
+        .expect("the device should hand back the u8 buffer");
 
-    u32::from_bytes(&bytes).to_vec()
+    bytes[..exact_bytes].to_vec()
 }
 
-pub fn read_u8(client: &Client, handle: &Handle) -> Vec<u8> {
-    let owned = handle.clone();
-    let bytes = client
-        .read_one(owned)
-        .expect("the device should hand back the buffer");
-
-    bytes.to_vec()
+/// A plane over `buffer`, which the caller made large enough.
+pub fn plane(buffer: &GpuBuffer, width: u32, height: u32) -> DevicePlane<'_> {
+    DevicePlane::whole(buffer, width, height)
 }
 
-/// A plane over `handle`, which the caller made large enough.
-pub fn plane(handle: &Handle, width: u32, height: u32) -> DevicePlane<'_> {
-    // Safety: every caller in these tests sizes `handle` for `width * height` elements of the type
-    // the kernel reads it as.
-    unsafe { DevicePlane::new(handle, width, height) }
-}
+// Slice 1A: core-ops
 
+#[cfg(any())]
 pub fn to_bytes(values: &[u16], element: Element) -> Vec<u8> {
     match element {
         Element::U8 => values.iter().map(|value| *value as u8).collect(),
@@ -104,6 +115,7 @@ pub fn to_bytes(values: &[u16], element: Element) -> Vec<u8> {
     }
 }
 
+#[cfg(any())]
 pub fn from_bytes(bytes: &[u8], element: Element) -> Vec<u16> {
     match element {
         Element::U8 => bytes.iter().map(|value| u16::from(*value)).collect(),
