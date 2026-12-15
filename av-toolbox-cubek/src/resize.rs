@@ -1,11 +1,11 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{BufferRange, GpuBuffer, GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use crate::depth::Element;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::resize as shader;
 use crate::values::FloatCodes;
-use crate::{DevicePlane, Dispatch, assert_plane, assert_plane_sized, reflect};
+use crate::{DevicePlane, assert_plane, assert_plane_sized};
 
 /// How much an input sample weighs by its distance from where an output sample lands.
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -216,24 +216,22 @@ pub fn centred_taps(input_len: u32, output_len: u32, kernel: &Kernel) -> Taps {
 /// One axis's taps on the device.
 #[derive(Debug)]
 pub struct Weights {
-    starts: Handle,
-    weights: Handle,
+    starts: GpuBuffer,
+    weights: GpuBuffer,
     count: u32,
     outputs: u32,
 }
 
-pub fn upload(client: &Client, taps: &Taps) -> Weights {
-    let start_bytes = i32::as_bytes(&taps.starts);
-    let starts = client.create_from_slice(start_bytes);
-    let weight_bytes = f32::as_bytes(&taps.weights);
-    let weights = client.create_from_slice(weight_bytes);
+pub fn upload(client: &GpuClient, taps: &Taps) -> Result<Weights, GpuError> {
+    let starts = client.upload_read_only(&taps.starts)?;
+    let weights = client.upload_read_only(&taps.weights)?;
 
-    Weights {
+    Ok(Weights {
         starts,
         weights,
         count: taps.count,
         outputs: taps.starts.len() as u32,
-    }
+    })
 }
 
 impl Weights {
@@ -247,20 +245,12 @@ impl Weights {
         self.count
     }
 
-    pub(crate) fn starts(&self) -> BufferArg {
-        let handle = self.starts.clone();
-        let len = self.outputs as usize;
-
-        // Safety: the buffer was made from exactly `outputs` i32 values.
-        unsafe { BufferArg::from_raw_parts(handle, len) }
+    pub(crate) fn starts(&self) -> BufferRange<'_> {
+        self.starts.whole()
     }
 
-    pub(crate) fn weights(&self) -> BufferArg {
-        let handle = self.weights.clone();
-        let len = (self.outputs * self.count) as usize;
-
-        // Safety: the buffer was made from exactly `outputs * count` f32 values.
-        unsafe { BufferArg::from_raw_parts(handle, len) }
+    pub(crate) fn weights(&self) -> BufferRange<'_> {
+        self.weights.whole()
     }
 }
 
@@ -290,341 +280,241 @@ pub enum Samples {
     },
 }
 
-#[cube(launch_unchecked)]
-fn resize_rows<E: Int>(
-    input: &[E],
-    starts: &[i32],
-    weights: &[f32],
-    output: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ResizeRowsPush {
+    samples: u32,
     in_width: u32,
     out_width: u32,
     count: u32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % out_width;
-    let row = position / out_width;
-    let start = starts[column as usize];
-
-    let mut total = 0.0f32;
-    for step in 0..count {
-        let source = reflect(start + step as i32, in_width as i32);
-        let sample = f32::cast_from(input[(row * in_width + source as u32) as usize]);
-        let weight = weights[(column * count + step) as usize];
-        total += sample * weight;
-    }
-
-    output[ABSOLUTE_POS] = total;
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn resize_columns<E: Int>(
-    input: &[f32],
-    starts: &[i32],
-    weights: &[f32],
-    output: &mut [E],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ResizeColsIntPush {
+    samples: u32,
     width: u32,
     in_height: u32,
     count: u32,
+    row_stride: u32,
     largest: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % width;
-    let row = position / width;
-    let start = starts[row as usize];
-
-    let mut total = 0.0f32;
-    for step in 0..count {
-        let source = reflect(start + step as i32, in_height as i32);
-        let sample = input[(source as u32 * width + column) as usize];
-        let weight = weights[(row * count + step) as usize];
-        total += sample * weight;
-    }
-
-    let rounded = f32::round(total);
-    output[ABSOLUTE_POS] = E::cast_from(f32::clamp(rounded, 0.0, largest));
 }
 
-/// The column pass over code values, writing each total as a full range sample `(code - offset) / scale`.
-#[cube(launch_unchecked)]
-fn resize_columns_to_float(
-    input: &[f32],
-    starts: &[i32],
-    weights: &[f32],
-    output: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ResizeColsToFloatPush {
+    samples: u32,
     width: u32,
     in_height: u32,
     count: u32,
+    row_stride: u32,
     offset: f32,
     scale: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ResizeColsFloatPush {
+    samples: u32,
+    width: u32,
+    in_height: u32,
+    count: u32,
+    row_stride: u32,
+}
+
+fn element_spec(element: Element) -> u32 {
+    match element {
+        Element::U8 => 0,
+        Element::U16 => 1,
     }
+}
 
-    let position = ABSOLUTE_POS as u32;
-    let column = position % width;
-    let row = position / width;
-    let start = starts[row as usize];
-
-    let mut total = 0.0f32;
-    for step in 0..count {
-        let source = reflect(start + step as i32, in_height as i32);
-        let sample = input[(source as u32 * width + column) as usize];
-        let weight = weights[(row * count + step) as usize];
-        total += sample * weight;
+fn element_bytes(element: Element) -> usize {
+    match element {
+        Element::U8 => 1,
+        Element::U16 => 2,
     }
+}
 
-    output[ABSOLUTE_POS] = (total - offset) / scale;
+fn samples_per_word(element: Element) -> usize {
+    match element {
+        Element::U8 => 4,
+        Element::U16 => 2,
+    }
 }
 
 /// Resizes a plane through one table per axis.
 pub fn apply(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: ResizePlanes<'_>,
     across: &Weights,
     down: &Weights,
     samples: Samples,
-) {
+) -> Result<(), GpuError> {
     match samples {
         Samples::U8 => {
             let largest = f32::from(u8::MAX);
-            launch::<u8>(client, dispatch, planes, across, down, largest);
+            launch_int(client, planes, across, down, Element::U8, largest)
         },
         Samples::U16 { largest } => {
             let largest = f32::from(largest);
-            launch::<u16>(client, dispatch, planes, across, down, largest);
+            launch_int(client, planes, across, down, Element::U16, largest)
         },
-        Samples::F32 => launch_float::<f32>(client, dispatch, planes, across, down),
-        Samples::IntegerToFloat {
-            element: Element::U8,
-            codes,
-        } => launch_to_float::<u8>(client, dispatch, planes, across, down, codes),
-        Samples::IntegerToFloat {
-            element: Element::U16,
-            codes,
-        } => launch_to_float::<u16>(client, dispatch, planes, across, down, codes),
+        Samples::F32 => apply_float(client, planes, across, down),
+        Samples::IntegerToFloat { element, codes } => {
+            launch_to_float(client, planes, across, down, element, codes)
+        },
     }
 }
 
-fn launch<E: Int>(
-    client: &Client,
-    dispatch: &impl Dispatch,
+fn launch_int(
+    client: &GpuClient,
     planes: ResizePlanes<'_>,
     across: &Weights,
     down: &Weights,
+    element: Element,
     largest: f32,
-) {
-    launch_rows::<E>(client, dispatch, planes, across);
+) -> Result<(), GpuError> {
+    let out_width = planes.output.width();
+    let out_height = planes.output.height();
+    let bytes = element_bytes(element);
+    assert_plane_sized(&planes.output, out_width, out_height, bytes, "output");
+    assert_eq!(
+        down.outputs(),
+        out_height,
+        "the down table has {} outputs, expected {out_height}",
+        down.outputs()
+    );
+
+    launch_rows_int(client, planes, across, element)?;
 
     let in_height = planes.input.height();
-    let out_width = planes.output.width();
-    let rows = planes.scratch.array();
-    let starts = down.starts();
-    let weights = down.weights();
-    let output = planes.output.array();
     let output_samples = planes.output.samples();
-    let cubes = dispatch.cube_count(output_samples);
-    let unit = dispatch.cube_dim();
+    let words = output_samples.div_ceil(samples_per_word(element));
+    let kernel = &shader::RESIZE_COLUMNS_INT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+    let push = ResizeColsIntPush {
+        samples: output_samples as u32,
+        width: out_width,
+        in_height,
+        count: down.count(),
+        row_stride,
+        largest,
+    };
+    let bindings = [
+        planes.scratch.range(),
+        down.starts(),
+        down.weights(),
+        planes.output.range(),
+    ];
+    let spec = [element_spec(element)];
 
-    // Safety: the scratch holds `out_width * in_height` f32 values, the output
-    // `out_width * out_height` samples of `E`, the tables `out_height` starts and
-    // `out_height * count` weights, and every tap is folded back inside its column before it is
-    // read.
-    unsafe {
-        resize_columns::launch_unchecked::<E>(
-            client,
-            cubes,
-            unit,
-            rows,
-            starts,
-            weights,
-            output,
-            out_width,
-            in_height,
-            down.count(),
-            largest,
-        );
-    }
+    launch_groups(client, kernel, &spec, &push, &bindings, groups)
 }
 
-/// Resizes integer samples `E` into full range f32 samples through `codes`.
-fn launch_to_float<E: Int>(
-    client: &Client,
-    dispatch: &impl Dispatch,
+/// Resizes integer samples of `element` into full range f32 samples through `codes`.
+fn launch_to_float(
+    client: &GpuClient,
     planes: ResizePlanes<'_>,
     across: &Weights,
     down: &Weights,
+    element: Element,
     codes: FloatCodes,
-) {
+) -> Result<(), GpuError> {
     let out_width = planes.output.width();
     let out_height = planes.output.height();
     assert_plane_sized(&planes.output, out_width, out_height, size_of::<f32>(), "output");
+    assert_eq!(
+        down.outputs(),
+        out_height,
+        "the down table has {} outputs, expected {out_height}",
+        down.outputs()
+    );
 
-    launch_rows::<E>(client, dispatch, planes, across);
+    launch_rows_int(client, planes, across, element)?;
 
     let in_height = planes.input.height();
-    let rows = planes.scratch.array();
-    let starts = down.starts();
-    let weights = down.weights();
-    let output = planes.output.array();
     let output_samples = planes.output.samples();
-    let cubes = dispatch.cube_count(output_samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &shader::RESIZE_COLUMNS_TO_FLOAT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(output_samples, kernel.workgroup[0], max_workgroups);
+    let push = ResizeColsToFloatPush {
+        samples: output_samples as u32,
+        width: out_width,
+        in_height,
+        count: down.count(),
+        row_stride,
+        offset: codes.offset,
+        scale: codes.scale,
+    };
+    let bindings = [
+        planes.scratch.range(),
+        down.starts(),
+        down.weights(),
+        planes.output.range(),
+    ];
 
-    // Safety: the scratch holds `out_width * in_height` f32 values, the output
-    // `out_width * out_height` f32 values, the tables `out_height` starts and `out_height * count`
-    // weights, and every tap is folded back inside its column before it is read.
-    unsafe {
-        resize_columns_to_float::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            rows,
-            starts,
-            weights,
-            output,
-            out_width,
-            in_height,
-            down.count(),
-            codes.offset,
-            codes.scale,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
-/// The row pass over integer samples `E`, writing f32 code values into the scratch.
-fn launch_rows<E: Int>(
-    client: &Client,
-    dispatch: &impl Dispatch,
+/// The row pass over integer samples of `element`, writing f32 code values into the scratch.
+fn launch_rows_int(
+    client: &GpuClient,
     planes: ResizePlanes<'_>,
     across: &Weights,
-) {
+    element: Element,
+) -> Result<(), GpuError> {
     let in_width = planes.input.width();
+    let in_height = planes.input.height();
     let out_width = planes.output.width();
+    let bytes = element_bytes(element);
+    assert_plane_sized(&planes.input, in_width, in_height, bytes, "input");
+    assert_plane(&planes.scratch, out_width, in_height, "scratch");
+    assert_eq!(
+        across.outputs(),
+        out_width,
+        "the across table has {} outputs, expected {out_width}",
+        across.outputs()
+    );
 
-    let input = planes.input.array();
-    let starts = across.starts();
-    let weights = across.weights();
-    let rows = planes.scratch.array();
     let row_samples = planes.scratch.samples();
-    let cubes = dispatch.cube_count(row_samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &shader::RESIZE_ROWS_INT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(row_samples, kernel.workgroup[0], max_workgroups);
+    let push = ResizeRowsPush {
+        samples: row_samples as u32,
+        in_width,
+        out_width,
+        count: across.count(),
+        row_stride,
+    };
+    let bindings = [
+        planes.input.range(),
+        across.starts(),
+        across.weights(),
+        planes.scratch.range(),
+    ];
+    let spec = [element_spec(element)];
 
-    // Safety: the input holds `in_width * in_height` samples of `E`, the scratch
-    // `out_width * in_height` f32 values, the tables `out_width` starts and `out_width * count`
-    // weights, and every tap is folded back inside its row before it is read.
-    unsafe {
-        resize_rows::launch_unchecked::<E>(
-            client,
-            cubes,
-            unit,
-            input,
-            starts,
-            weights,
-            rows,
-            in_width,
-            out_width,
-            across.count(),
-        );
-    }
-}
-
-#[cube(launch_unchecked)]
-fn resize_rows_float<F: Float>(
-    input: &[F],
-    starts: &[i32],
-    weights: &[f32],
-    output: &mut [f32],
-    in_width: u32,
-    out_width: u32,
-    count: u32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % out_width;
-    let row = position / out_width;
-    let start = starts[column as usize];
-
-    let mut total = 0.0f32;
-    for step in 0..count {
-        let source = reflect(start + step as i32, in_width as i32);
-        let sample = f32::cast_from(input[(row * in_width + source as u32) as usize]);
-        let weight = weights[(column * count + step) as usize];
-        total += sample * weight;
-    }
-
-    output[ABSOLUTE_POS] = total;
-}
-
-#[cube(launch_unchecked)]
-fn resize_columns_float<F: Float>(
-    input: &[f32],
-    starts: &[i32],
-    weights: &[f32],
-    output: &mut [F],
-    width: u32,
-    in_height: u32,
-    count: u32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % width;
-    let row = position / width;
-    let start = starts[row as usize];
-
-    let mut total = 0.0f32;
-    for step in 0..count {
-        let source = reflect(start + step as i32, in_height as i32);
-        let sample = input[(source as u32 * width + column) as usize];
-        let weight = weights[(row * count + step) as usize];
-        total += sample * weight;
-    }
-
-    output[ABSOLUTE_POS] = F::cast_from(total);
+    launch_groups(client, kernel, &spec, &push, &bindings, groups)
 }
 
 /// Resizes an f32 plane through one table per axis, keeping f32 throughout.
 pub fn apply_float(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: ResizePlanes<'_>,
     across: &Weights,
     down: &Weights,
-) {
-    launch_float::<f32>(client, dispatch, planes, across, down);
-}
-
-/// Resizes a plane of float samples `F`, adding up taps and holding the scratch in f32.
-fn launch_float<F: Float>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    planes: ResizePlanes<'_>,
-    across: &Weights,
-    down: &Weights,
-) {
+) -> Result<(), GpuError> {
     let in_width = planes.input.width();
     let in_height = planes.input.height();
     let out_width = planes.output.width();
     let out_height = planes.output.height();
-    let bytes = size_of::<F>();
-    assert_plane_sized(&planes.input, in_width, in_height, bytes, "input");
+    assert_plane(&planes.input, in_width, in_height, "input");
     assert_plane(&planes.scratch, out_width, in_height, "scratch");
-    assert_plane_sized(&planes.output, out_width, out_height, bytes, "output");
+    assert_plane(&planes.output, out_width, out_height, "output");
     assert_eq!(
         across.outputs(),
         out_width,
@@ -638,58 +528,44 @@ fn launch_float<F: Float>(
         down.outputs()
     );
 
-    let input = planes.input.array();
-    let starts = across.starts();
-    let weights = across.weights();
-    let rows = planes.scratch.array();
+    let max_workgroups = client.properties().max_workgroups;
+
     let row_samples = planes.scratch.samples();
-    let cubes = dispatch.cube_count(row_samples);
-    let unit = dispatch.cube_dim();
+    let row_kernel = &shader::RESIZE_ROWS_FLOAT;
+    let (row_groups, row_stride) = row_stride_1d(row_samples, row_kernel.workgroup[0], max_workgroups);
+    let row_push = ResizeRowsPush {
+        samples: row_samples as u32,
+        in_width,
+        out_width,
+        count: across.count(),
+        row_stride,
+    };
+    let row_bindings = [
+        planes.input.range(),
+        across.starts(),
+        across.weights(),
+        planes.scratch.range(),
+    ];
+    launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)?;
 
-    // Safety: the input holds `in_width * in_height` samples of `F`, the scratch
-    // `out_width * in_height` f32 values, the tables `out_width` starts and `out_width * count`
-    // weights, and every tap is folded back inside its row before it is read.
-    unsafe {
-        resize_rows_float::launch_unchecked::<F>(
-            client,
-            cubes,
-            unit,
-            input,
-            starts,
-            weights,
-            rows,
-            in_width,
-            out_width,
-            across.count(),
-        );
-    }
+    let output_samples = planes.output.samples();
+    let col_kernel = &shader::RESIZE_COLUMNS_FLOAT;
+    let (col_groups, col_stride) = row_stride_1d(output_samples, col_kernel.workgroup[0], max_workgroups);
+    let col_push = ResizeColsFloatPush {
+        samples: output_samples as u32,
+        width: out_width,
+        in_height,
+        count: down.count(),
+        row_stride: col_stride,
+    };
+    let col_bindings = [
+        planes.scratch.range(),
+        down.starts(),
+        down.weights(),
+        planes.output.range(),
+    ];
 
-    let rows = planes.scratch.array();
-    let starts = down.starts();
-    let weights = down.weights();
-    let output = planes.output.array();
-    let samples = planes.output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-
-    // Safety: the scratch holds `out_width * in_height` f32 values, the output
-    // `out_width * out_height` samples of `F`, the tables `out_height` starts and
-    // `out_height * count` weights, and every tap is folded back inside its column before it is
-    // read.
-    unsafe {
-        resize_columns_float::launch_unchecked::<F>(
-            client,
-            cubes,
-            unit,
-            rows,
-            starts,
-            weights,
-            output,
-            out_width,
-            in_height,
-            down.count(),
-        );
-    }
+    launch_groups(client, col_kernel, &[], &col_push, &col_bindings, col_groups)
 }
 
 #[cfg(test)]

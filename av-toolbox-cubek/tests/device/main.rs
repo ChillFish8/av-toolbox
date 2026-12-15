@@ -29,13 +29,8 @@ mod deblock;
 mod degrain;
 mod motion;
 
-// Slice 1D: resize + retinex + warp
-
-#[cfg(any())]
 mod resize;
-#[cfg(any())]
 mod retinex;
-#[cfg(any())]
 mod warp;
 
 // Slice 1B: analysis

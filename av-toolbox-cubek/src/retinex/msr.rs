@@ -1,12 +1,13 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use super::recursive::{RecursiveGaussian, RecursivePlanes, recursive_gaussian};
 use crate::blur::{BlurPlanes, Gaussian, MAX_SIGMA, Storage};
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::histogram::{PercentilePlanes, percentile};
 use crate::reduce::{ReducePlanes, extremes};
-use crate::{DevicePlane, Dispatch, Edge};
+use crate::shaders::retinex as shader;
+use crate::{DevicePlane, Edge};
 
 /// The widest sigma retinex blurs with the shared [Gaussian](crate::blur::Gaussian).
 ///
@@ -72,27 +73,27 @@ pub struct RetinexBlurs {
 }
 
 impl RetinexBlurs {
-    pub fn new(client: &Client, settings: &RetinexSettings) -> Self {
-        let blurs = settings
-            .sigmas
-            .iter()
-            .map(|sigma| scale_blur(client, *sigma))
-            .collect();
+    pub fn new(client: &GpuClient, settings: &RetinexSettings) -> Result<Self, GpuError> {
+        let mut blurs = Vec::with_capacity(settings.sigmas.len());
+        for sigma in &settings.sigmas {
+            let blur = scale_blur(client, *sigma)?;
+            blurs.push(blur);
+        }
         let sigmas = settings.sigmas.clone();
 
-        Self { sigmas, blurs }
+        Ok(Self { sigmas, blurs })
     }
 }
 
-fn scale_blur(client: &Client, sigma: f32) -> ScaleBlur {
+fn scale_blur(client: &GpuClient, sigma: f32) -> Result<ScaleBlur, GpuError> {
     if uses_gaussian(sigma) {
-        let gaussian = Gaussian::new(client, sigma);
-        return ScaleBlur::Gaussian(gaussian);
+        let gaussian = Gaussian::new(client, sigma)?;
+        return Ok(ScaleBlur::Gaussian(gaussian));
     }
 
     let recursive = RecursiveGaussian::new(sigma);
 
-    ScaleBlur::Recursive(recursive)
+    Ok(ScaleBlur::Recursive(recursive))
 }
 
 /// Every plane the retinex works through. Plane-sized planes are f32 and the input's size.
@@ -115,80 +116,25 @@ pub struct RetinexPlanes<'a> {
     pub high: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn normalise(input: &[f32], range: &[f32], normalised: &mut [f32]) {
-    if ABSOLUTE_POS >= normalised.len() {
-        terminate!();
-    }
-
-    let low = range[0];
-    let high = range[1];
-
-    let mut value = 0.0f32;
-    if high > low {
-        value = (input[ABSOLUTE_POS] - low) / (high - low);
-    }
-
-    normalised[ABSOLUTE_POS] = value;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LinearPush {
+    samples: u32,
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn fill(msr: &mut [f32], value: f32) {
-    if ABSOLUTE_POS >= msr.len() {
-        terminate!();
-    }
-
-    msr[ABSOLUTE_POS] = value;
-}
-
-#[cube(launch_unchecked)]
-fn accumulate(normalised: &[f32], blurred: &[f32], msr: &mut [f32]) {
-    if ABSOLUTE_POS >= msr.len() {
-        terminate!();
-    }
-
-    let intensity = normalised[ABSOLUTE_POS];
-    let gaussian = blurred[ABSOLUTE_POS];
-
-    let mut factor = 1.0f32;
-    if gaussian > 0.0 {
-        factor = intensity / gaussian + 1.0;
-    }
-
-    msr[ABSOLUTE_POS] += f32::ln(factor);
-}
-
-#[cube(launch_unchecked)]
-fn finish(msr: &mut [f32], count: f32) {
-    if ABSOLUTE_POS >= msr.len() {
-        terminate!();
-    }
-
-    msr[ABSOLUTE_POS] /= count;
-}
-
-#[cube(launch_unchecked)]
-fn stretch(msr: &[f32], low: &[f32], high: &[f32], output: &mut [f32], scale: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let low_value = low[0];
-    let high_value = high[0];
-
-    let mut stretched = 0.0f32;
-    if high_value > low_value {
-        let fraction = (msr[ABSOLUTE_POS] - low_value) / (high_value - low_value);
-        stretched = f32::clamp(fraction, 0.0, 1.0);
-    }
-
-    output[ABSOLUTE_POS] = stretched * scale;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ScalarPush {
+    samples: u32,
+    row_stride: u32,
+    value: f32,
 }
 
 /// Blurs `planes.normalised` into `planes.blurred` with `blur`.
 ///
 /// The gaussian passes through `planes.output`, which is free until the response is stretched.
-fn blur_scale(client: &Client, dispatch: &impl Dispatch, planes: RetinexPlanes<'_>, blur: &ScaleBlur) {
+fn blur_scale(client: &GpuClient, planes: RetinexPlanes<'_>, blur: &ScaleBlur) -> Result<(), GpuError> {
     match blur {
         ScaleBlur::Gaussian(gaussian) => {
             let blur_planes = BlurPlanes {
@@ -196,14 +142,14 @@ fn blur_scale(client: &Client, dispatch: &impl Dispatch, planes: RetinexPlanes<'
                 scratch: planes.output,
                 output: planes.blurred,
             };
-            gaussian.apply_with_edge(client, dispatch, blur_planes, Edge::Clamp, Storage::F32);
+            gaussian.apply_with_edge(client, blur_planes, Edge::Clamp, Storage::F32)
         },
         ScaleBlur::Recursive(filter) => {
             let recursive_planes = RecursivePlanes {
                 input: planes.normalised,
                 output: planes.blurred,
             };
-            recursive_gaussian(client, dispatch, recursive_planes, *filter);
+            recursive_gaussian(client, recursive_planes, *filter)
         },
     }
 }
@@ -215,12 +161,11 @@ fn blur_scale(client: &Client, dispatch: &impl Dispatch, planes: RetinexPlanes<'
 /// percentiles and scaled by `settings.scale`. A flat input or crossed percentiles give 0
 /// everywhere. `blurs` must be built from `settings`.
 pub fn retinex(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: RetinexPlanes<'_>,
     settings: &RetinexSettings,
     blurs: &RetinexBlurs,
-) {
+) -> Result<(), GpuError> {
     debug_assert!(!settings.sigmas.is_empty(), "sigmas must not be empty");
     assert_eq!(
         settings.sigmas, blurs.sigmas,
@@ -228,6 +173,7 @@ pub fn retinex(
     );
 
     let samples = planes.input.samples();
+    let max_workgroups = client.properties().max_workgroups;
 
     let input_range_planes = ReducePlanes {
         input: planes.input,
@@ -235,52 +181,60 @@ pub fn retinex(
         second: planes.second,
         result: planes.range,
     };
-    extremes(client, dispatch, input_range_planes);
+    extremes(client, input_range_planes)?;
 
-    let input = planes.input.array();
-    let range = planes.range.array();
-    let normalised = planes.normalised.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let (groups, row_stride) = row_stride_1d(samples, shader::NORMALISE.workgroup[0], max_workgroups);
+    let linear_push = LinearPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let normalise_bindings = [
+        planes.input.range(),
+        planes.range.range(),
+        planes.normalised.range(),
+    ];
+    launch_groups(
+        client,
+        &shader::NORMALISE,
+        &[],
+        &linear_push,
+        &normalise_bindings,
+        groups,
+    )?;
 
-    // Safety: the input and normalised planes hold `samples` f32 values, and the range plane 2.
-    unsafe {
-        normalise::launch_unchecked(client, cubes, unit, input, range, normalised);
-    }
-
-    let msr = planes.msr.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-
-    // Safety: the msr plane holds `samples` f32 values.
-    unsafe {
-        fill::launch_unchecked(client, cubes, unit, msr, 0.0);
-    }
+    let fill_push = ScalarPush {
+        samples: samples as u32,
+        row_stride,
+        value: 0.0,
+    };
+    let msr_binding = [planes.msr.range()];
+    launch_groups(client, &shader::FILL, &[], &fill_push, &msr_binding, groups)?;
 
     for blur in &blurs.blurs {
-        blur_scale(client, dispatch, planes, blur);
+        blur_scale(client, planes, blur)?;
 
-        let normalised = planes.normalised.array();
-        let blurred = planes.blurred.array();
-        let msr = planes.msr.array();
-        let cubes = dispatch.cube_count(samples);
-        let unit = dispatch.cube_dim();
-
-        // Safety: the normalised, blurred and msr planes each hold `samples` f32 values.
-        unsafe {
-            accumulate::launch_unchecked(client, cubes, unit, normalised, blurred, msr);
-        }
+        let accumulate_bindings = [
+            planes.normalised.range(),
+            planes.blurred.range(),
+            planes.msr.range(),
+        ];
+        launch_groups(
+            client,
+            &shader::ACCUMULATE,
+            &[],
+            &linear_push,
+            &accumulate_bindings,
+            groups,
+        )?;
     }
 
     let count = settings.sigmas.len() as f32;
-    let msr = planes.msr.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-
-    // Safety: the msr plane holds `samples` f32 values.
-    unsafe {
-        finish::launch_unchecked(client, cubes, unit, msr, count);
-    }
+    let finish_push = ScalarPush {
+        samples: samples as u32,
+        row_stride,
+        value: count,
+    };
+    launch_groups(client, &shader::FINISH, &[], &finish_push, &msr_binding, groups)?;
 
     let msr_range_planes = ReducePlanes {
         input: planes.msr,
@@ -288,7 +242,7 @@ pub fn retinex(
         second: planes.second,
         result: planes.range,
     };
-    extremes(client, dispatch, msr_range_planes);
+    extremes(client, msr_range_planes)?;
 
     let lower_percentile = settings.lower * 100.0;
     let low_planes = PercentilePlanes {
@@ -297,7 +251,7 @@ pub fn retinex(
         bins: planes.bins,
         result: planes.low,
     };
-    percentile(client, dispatch, low_planes, lower_percentile);
+    percentile(client, low_planes, lower_percentile)?;
 
     let upper_percentile = (1.0 - settings.upper) * 100.0;
     let high_planes = PercentilePlanes {
@@ -306,17 +260,25 @@ pub fn retinex(
         bins: planes.bins,
         result: planes.high,
     };
-    percentile(client, dispatch, high_planes, upper_percentile);
+    percentile(client, high_planes, upper_percentile)?;
 
-    let msr = planes.msr.array();
-    let low = planes.low.array();
-    let high = planes.high.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-
-    // Safety: the msr and output planes hold `samples` f32 values, and low and high each hold 1.
-    unsafe {
-        stretch::launch_unchecked(client, cubes, unit, msr, low, high, output, settings.scale);
-    }
+    let stretch_push = ScalarPush {
+        samples: samples as u32,
+        row_stride,
+        value: settings.scale,
+    };
+    let stretch_bindings = [
+        planes.msr.range(),
+        planes.low.range(),
+        planes.high.range(),
+        planes.output.range(),
+    ];
+    launch_groups(
+        client,
+        &shader::STRETCH,
+        &[],
+        &stretch_push,
+        &stretch_bindings,
+        groups,
+    )
 }

@@ -145,6 +145,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-toolbox-shaders-resize"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
+name = "av-toolbox-shaders-retinex"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
+name = "av-toolbox-shaders-warp"
+version = "0.1.0"
+dependencies = [
+ "av-toolbox-shader-common",
+ "spirv-std",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

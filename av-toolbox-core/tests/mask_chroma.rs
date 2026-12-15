@@ -17,6 +17,8 @@ use av_toolbox_core::{
     StageInstance,
     StageKind,
 };
+use av_toolbox_cubek::resize::{Kernel, taps};
+use av_toolbox_cubek::testing::reference_resize;
 use av_toolbox_gpu::{
     Backend,
     BuildContext,
@@ -46,6 +48,8 @@ use serde::Deserialize;
 
 const WIDTH: u32 = 7;
 const HEIGHT: u32 = 5;
+const CHROMA_WIDTH: u32 = 4;
+const CHROMA_HEIGHT: u32 = 3;
 
 /// The samples the fixture writes, varied enough that every tap position matters.
 fn pattern() -> Vec<u8> {
@@ -312,28 +316,67 @@ fn read_plane(build: &BuildContext, plane: &av_toolbox_gpu::Plane) -> Vec<u8> {
     bytes[..samples].to_vec()
 }
 
-#[test]
-#[ignore = "enabled when Wave 1 resize lands"]
-fn a_left_sited_420_mask_gets_a_downscaled_chroma_plane() {
+/// The 4:2:0 chroma plane of [pattern], with each chroma sample `offset_x` and `offset_y` luma
+/// samples past the first it covers.
+fn reference_chroma(offset_x: f32, offset_y: f32) -> Vec<u8> {
+    let input = pattern();
+    let across = taps(CHROMA_WIDTH, 2.0, offset_x, &Kernel::Bilinear);
+    let down = taps(CHROMA_HEIGHT, 2.0, offset_y, &Kernel::Bilinear);
+
+    reference_resize(&input, WIDTH, HEIGHT, &across, &down)
+}
+
+fn largest_difference(found: &[u8], expected: &[u8]) -> u8 {
+    found
+        .iter()
+        .zip(expected)
+        .map(|(got, want)| got.abs_diff(*want))
+        .max()
+        .unwrap_or(0)
+}
+
+fn run_with_chroma(location: ChromaLocation) -> Selected {
     let backend = backend();
     let chroma = MaskChroma {
         subsampling: Subsampling::Yuv420,
-        location: ChromaLocation::Left,
+        location,
     };
     let mask = device_mask(&backend, Some(chroma));
-    let _ = backend.build(RunMask { mask });
+
+    backend.build(RunMask { mask })
+}
+
+fn assert_chroma_matches(selected: &Selected, expected: &[u8]) {
+    let chroma = selected
+        .chroma
+        .as_ref()
+        .expect("the mask should carry a chroma plane");
+    let largest = largest_difference(chroma, expected);
+    let written = pattern();
+
+    assert_eq!(selected.full, written, "the full plane was changed");
+    assert_eq!(chroma.len(), (CHROMA_WIDTH * CHROMA_HEIGHT) as usize);
+    assert!(largest <= 1, "the chroma plane differed by {largest}");
 }
 
 #[test]
-#[ignore = "enabled when Wave 1 resize lands"]
+fn a_left_sited_420_mask_gets_a_downscaled_chroma_plane() {
+    let selected = run_with_chroma(ChromaLocation::Left);
+    let expected = reference_chroma(0.0, 0.5);
+
+    assert_chroma_matches(&selected, &expected);
+}
+
+#[test]
 fn a_centred_420_mask_gets_a_chroma_plane_sited_between_samples() {
-    let backend = backend();
-    let chroma = MaskChroma {
-        subsampling: Subsampling::Yuv420,
-        location: ChromaLocation::Center,
-    };
-    let mask = device_mask(&backend, Some(chroma));
-    let _ = backend.build(RunMask { mask });
+    let left = reference_chroma(0.0, 0.5);
+    let expected = reference_chroma(0.5, 0.5);
+    let apart = largest_difference(&left, &expected);
+    assert!(apart > 1, "the pattern should tell the two locations apart");
+
+    let selected = run_with_chroma(ChromaLocation::Center);
+
+    assert_chroma_matches(&selected, &expected);
 }
 
 #[test]

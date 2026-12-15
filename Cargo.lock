@@ -377,6 +377,7 @@ dependencies = [
 name = "av-toolbox-core"
 version = "0.2.1"
 dependencies = [
+ "av-toolbox-cubek",
  "av-toolbox-gpu",
  "jsonschema",
  "schemars",

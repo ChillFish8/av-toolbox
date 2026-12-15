@@ -45,11 +45,21 @@ pub(crate) mod degrain;
 )]
 pub(crate) mod motion;
 
-// Slice 1D: resize + retinex + warp
-//
-// pub(crate) mod resize;
-// pub(crate) mod retinex;
-// pub(crate) mod warp;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod resize;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod retinex;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "generated ALL slice is exercised by shader decode tests")
+)]
+pub(crate) mod warp;
 
 // Slice 1B: analysis
 //
@@ -105,12 +115,9 @@ mod tests {
             // Slice 1H: motion + degrain
             super::degrain::ALL,
             super::motion::ALL,
-            // Slice 1D: resize + retinex + warp
-            //
-            // super::resize::ALL,
-            // super::retinex::ALL,
-            // super::warp::ALL,
-
+            super::resize::ALL,
+            super::retinex::ALL,
+            super::warp::ALL,
             // Slice 1B: analysis
             //
             // super::analysis::ALL,

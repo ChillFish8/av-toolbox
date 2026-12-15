@@ -3,7 +3,7 @@ use av_toolbox_cubek::testing::{reference_recursive_gaussian, reference_recursiv
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 /// The largest value `busy` ever produces.
 const BUSY_RANGE: f32 = 255.0;
@@ -20,8 +20,6 @@ impl BuildTask for Recursive {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.input.len() * size_of::<f32>();
 
         let input = upload_f32(client, &self.input);
@@ -33,7 +31,7 @@ impl BuildTask for Recursive {
             output: output_plane,
         };
 
-        recursive_gaussian(client, &sizing, planes, self.filter);
+        recursive_gaussian(client, planes, self.filter).expect("recursive gaussian should dispatch");
 
         read_f32(client, &output)
     }

@@ -28,13 +28,8 @@ mod motion;
 mod normalise;
 mod qtgmc_fixtures;
 
-// Slice 1D: resize + retinex + warp
-
-#[cfg(any())]
 mod resize;
-#[cfg(any())]
 mod retinex;
-#[cfg(any())]
 mod warp;
 
 // Slice 1B: analysis
@@ -369,15 +364,12 @@ pub use self::qtgmc::{
     write_qtgmc_inputs,
 };
 pub use self::qtgmc_fixtures::{FixturePlane, QtgmcFixture, qtgmc_fixture, write_qtgmc_inputs};
-// Re-exports for Slice 1D: resize + retinex + warp
-#[cfg(any())]
 pub use self::resize::{
     reference_resize,
     reference_resize_float,
     reference_resize_float_with_edge,
     reference_resize_wide,
 };
-#[cfg(any())]
 pub use self::retinex::{
     reference_log_response,
     reference_percentile,
@@ -395,7 +387,6 @@ pub use self::sangnom::{
 };
 #[cfg(any())]
 pub use self::tuning::{failing_kernels, fresh_tune_label};
-#[cfg(any())]
 pub use self::warp::{
     reference_blur_mask,
     reference_edge_mask,

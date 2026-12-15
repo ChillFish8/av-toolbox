@@ -40,13 +40,8 @@ pub mod deblock;
 pub mod degrain;
 pub mod motion;
 
-// Slice 1D: resize + retinex + warp
-
-#[cfg(any())]
 pub mod resize;
-#[cfg(any())]
 pub mod retinex;
-#[cfg(any())]
 pub mod warp;
 
 // Slice 1B: analysis

@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::retinex as shader;
 
 /// The real base pole of the recursive Gaussian, optimised for a sigma of 2.
 const REAL_POLE: f64 = 1.86543;
@@ -204,25 +205,12 @@ pub struct RecursivePlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-/// One row of the edge matrix applied to the forward state's deviation from the line's edge.
-#[cube]
-fn edge_offset(
-    weight_first: f32,
-    weight_last: f32,
-    weight_difference: f32,
-    deviation_first: f32,
-    deviation_last: f32,
-    deviation_difference: f32,
-) -> f32 {
-    weight_first * deviation_first + weight_last * deviation_last + weight_difference * deviation_difference
-}
-
-#[cube(launch_unchecked)]
-fn recursive_rows(
-    input: &[f32],
-    output: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct RecursivePush {
     width: u32,
     height: u32,
+    row_stride: u32,
     real_gain: f32,
     pair_gain: f32,
     pair_b: f32,
@@ -235,195 +223,6 @@ fn recursive_rows(
     edge_20: f32,
     edge_21: f32,
     edge_22: f32,
-) {
-    let row = ABSOLUTE_POS as u32;
-    if row >= height {
-        terminate!();
-    }
-
-    let base = row * width;
-    let start = input[base as usize];
-    let edge = input[(base + width - 1) as usize];
-
-    // First-order section, forward. Writes into `output`.
-    let mut forward_first = start;
-    for column in 0..width {
-        let index = base + column;
-        let value = input[index as usize];
-
-        forward_first += real_gain * (value - forward_first);
-        output[index as usize] = forward_first;
-    }
-
-    // Second-order section, forward. Reads and overwrites `output` in place.
-    let mut forward_last = start;
-    let mut forward_difference = 0.0f32;
-    for column in 0..width {
-        let index = base + column;
-        let value = output[index as usize];
-        let step = pair_gain * (value - forward_last) - pair_b * forward_difference;
-
-        forward_last += step;
-        forward_difference = step;
-        output[index as usize] = forward_last;
-    }
-
-    // The backward pass starts where a row carried on by copies of `edge` would leave it.
-    let deviation_first = forward_first - edge;
-    let deviation_last = forward_last - edge;
-    let offset_first = edge_offset(
-        edge_00,
-        edge_01,
-        edge_02,
-        deviation_first,
-        deviation_last,
-        forward_difference,
-    );
-    let offset_last = edge_offset(
-        edge_10,
-        edge_11,
-        edge_12,
-        deviation_first,
-        deviation_last,
-        forward_difference,
-    );
-    let seed_difference = edge_offset(
-        edge_20,
-        edge_21,
-        edge_22,
-        deviation_first,
-        deviation_last,
-        forward_difference,
-    );
-
-    // First-order section, backward, walking from the end.
-    let mut backward_first = edge + offset_first;
-    for step in 0..width {
-        let column = width - 1 - step;
-        let index = base + column;
-        let value = output[index as usize];
-
-        backward_first += real_gain * (value - backward_first);
-        output[index as usize] = backward_first;
-    }
-
-    // Second-order section, backward, walking from the end.
-    let mut backward_last = edge + offset_last;
-    let mut backward_difference = seed_difference;
-    for step in 0..width {
-        let column = width - 1 - step;
-        let index = base + column;
-        let value = output[index as usize];
-        let update = pair_gain * (value - backward_last) - pair_b * backward_difference;
-
-        backward_last += update;
-        backward_difference = update;
-        output[index as usize] = backward_last;
-    }
-}
-
-#[cube(launch_unchecked)]
-fn recursive_columns(
-    output: &mut [f32],
-    width: u32,
-    height: u32,
-    real_gain: f32,
-    pair_gain: f32,
-    pair_b: f32,
-    edge_00: f32,
-    edge_01: f32,
-    edge_02: f32,
-    edge_10: f32,
-    edge_11: f32,
-    edge_12: f32,
-    edge_20: f32,
-    edge_21: f32,
-    edge_22: f32,
-) {
-    let column = ABSOLUTE_POS as u32;
-    if column >= width {
-        terminate!();
-    }
-
-    // The forward pass overwrites the column, so both ends are read first.
-    let start = output[column as usize];
-    let edge = output[((height - 1) * width + column) as usize];
-
-    // First-order section, forward.
-    let mut forward_first = start;
-    for row in 0..height {
-        let index = row * width + column;
-        let value = output[index as usize];
-
-        forward_first += real_gain * (value - forward_first);
-        output[index as usize] = forward_first;
-    }
-
-    // Second-order section, forward.
-    let mut forward_last = start;
-    let mut forward_difference = 0.0f32;
-    for row in 0..height {
-        let index = row * width + column;
-        let value = output[index as usize];
-        let step = pair_gain * (value - forward_last) - pair_b * forward_difference;
-
-        forward_last += step;
-        forward_difference = step;
-        output[index as usize] = forward_last;
-    }
-
-    // The backward pass starts where a column carried on by copies of `edge` would leave it.
-    let deviation_first = forward_first - edge;
-    let deviation_last = forward_last - edge;
-    let offset_first = edge_offset(
-        edge_00,
-        edge_01,
-        edge_02,
-        deviation_first,
-        deviation_last,
-        forward_difference,
-    );
-    let offset_last = edge_offset(
-        edge_10,
-        edge_11,
-        edge_12,
-        deviation_first,
-        deviation_last,
-        forward_difference,
-    );
-    let seed_difference = edge_offset(
-        edge_20,
-        edge_21,
-        edge_22,
-        deviation_first,
-        deviation_last,
-        forward_difference,
-    );
-
-    // First-order section, backward, walking from the end.
-    let mut backward_first = edge + offset_first;
-    for step in 0..height {
-        let row = height - 1 - step;
-        let index = row * width + column;
-        let value = output[index as usize];
-
-        backward_first += real_gain * (value - backward_first);
-        output[index as usize] = backward_first;
-    }
-
-    // Second-order section, backward, walking from the end.
-    let mut backward_last = edge + offset_last;
-    let mut backward_difference = seed_difference;
-    for step in 0..height {
-        let row = height - 1 - step;
-        let index = row * width + column;
-        let value = output[index as usize];
-        let update = pair_gain * (value - backward_last) - pair_b * backward_difference;
-
-        backward_last += update;
-        backward_difference = update;
-        output[index as usize] = backward_last;
-    }
 }
 
 /// Runs the recursive Gaussian `filter` over `planes`, rows forward and backward, then columns
@@ -434,70 +233,44 @@ fn recursive_columns(
 /// extended by copies of its last sample would reach, found from the forward pass's end state
 /// through the filter's edge matrix.
 pub fn recursive_gaussian(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: RecursivePlanes<'_>,
     filter: RecursiveGaussian,
-) {
+) -> Result<(), GpuError> {
     let width = planes.input.width();
     let height = planes.input.height();
-    let input = planes.input.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(height as usize);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
     let [first_row, last_row, difference_row] = filter.edge;
 
-    // Safety: both planes hold `width * height` f32 values, and each thread walks only its own row.
-    unsafe {
-        recursive_rows::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            output,
-            width,
-            height,
-            filter.real_gain,
-            filter.pair_gain,
-            filter.pair[1],
-            first_row[0],
-            first_row[1],
-            first_row[2],
-            last_row[0],
-            last_row[1],
-            last_row[2],
-            difference_row[0],
-            difference_row[1],
-            difference_row[2],
-        );
-    }
+    let row_kernel = &shader::RECURSIVE_ROWS;
+    let (row_groups, row_stride) = row_stride_1d(height as usize, row_kernel.workgroup[0], max_workgroups);
+    let row_push = RecursivePush {
+        width,
+        height,
+        row_stride,
+        real_gain: filter.real_gain,
+        pair_gain: filter.pair_gain,
+        pair_b: filter.pair[1],
+        edge_00: first_row[0],
+        edge_01: first_row[1],
+        edge_02: first_row[2],
+        edge_10: last_row[0],
+        edge_11: last_row[1],
+        edge_12: last_row[2],
+        edge_20: difference_row[0],
+        edge_21: difference_row[1],
+        edge_22: difference_row[2],
+    };
+    let row_bindings = [planes.input.range(), planes.output.range()];
+    launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)?;
 
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(width as usize);
-    let unit = dispatch.cube_dim();
+    let col_kernel = &shader::RECURSIVE_COLUMNS;
+    let (col_groups, col_stride) = row_stride_1d(width as usize, col_kernel.workgroup[0], max_workgroups);
+    let col_push = RecursivePush {
+        row_stride: col_stride,
+        ..row_push
+    };
+    let col_bindings = [planes.output.range()];
 
-    // Safety: the output plane holds `width * height` f32 values, and each thread walks only its
-    // own column.
-    unsafe {
-        recursive_columns::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            output,
-            width,
-            height,
-            filter.real_gain,
-            filter.pair_gain,
-            filter.pair[1],
-            first_row[0],
-            first_row[1],
-            first_row[2],
-            last_row[0],
-            last_row[1],
-            last_row[2],
-            difference_row[0],
-            difference_row[1],
-            difference_row[2],
-        );
-    }
+    launch_groups(client, col_kernel, &[], &col_push, &col_bindings, col_groups)
 }

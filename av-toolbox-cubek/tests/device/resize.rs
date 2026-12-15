@@ -16,7 +16,7 @@ use av_toolbox_cubek::values::FloatCodes;
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, read_u8, upload_f32, upload_u8};
+use crate::support::{assert_close, backend, empty, plane, read_f32, read_u8, upload_f32, upload_u8};
 
 const EVERY: [Kernel; 8] = [
     Kernel::Point,
@@ -47,8 +47,6 @@ impl BuildTask for Resize {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let sample_bytes = match self.samples {
             Samples::U8 => 1,
             Samples::U16 { .. } => 2,
@@ -62,8 +60,8 @@ impl BuildTask for Resize {
         let input = upload_u8(client, &self.input);
         let scratch = empty(client, scratch_bytes);
         let output = empty(client, output_bytes);
-        let across = upload(client, &self.across);
-        let down = upload(client, &self.down);
+        let across = upload(client, &self.across).expect("across weights should upload");
+        let down = upload(client, &self.down).expect("down weights should upload");
         let input_plane = plane(&input, self.width, self.height);
         let scratch_plane = plane(&scratch, out_width, self.height);
         let output_plane = plane(&output, out_width, out_height);
@@ -72,9 +70,9 @@ impl BuildTask for Resize {
             scratch: scratch_plane,
             output: output_plane,
         };
-        apply(client, &sizing, planes, &across, &down, self.samples);
+        apply(client, planes, &across, &down, self.samples).expect("resize should dispatch");
 
-        read_u8(client, &output)
+        read_u8(client, &output, output_bytes)
     }
 }
 
@@ -283,8 +281,6 @@ impl BuildTask for ResizeFloat {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let out_width = self.across.starts.len() as u32;
         let out_height = self.down.starts.len() as u32;
         let scratch_bytes = (out_width * self.height) as usize * size_of::<f32>();
@@ -293,8 +289,8 @@ impl BuildTask for ResizeFloat {
         let input = upload_f32(client, &self.input);
         let scratch = empty(client, scratch_bytes);
         let output = empty(client, output_bytes);
-        let across = upload(client, &self.across);
-        let down = upload(client, &self.down);
+        let across = upload(client, &self.across).expect("across weights should upload");
+        let down = upload(client, &self.down).expect("down weights should upload");
         let input_plane = plane(&input, self.width, self.height);
         let scratch_plane = plane(&scratch, out_width, self.height);
         let output_plane = plane(&output, out_width, out_height);
@@ -303,7 +299,7 @@ impl BuildTask for ResizeFloat {
             scratch: scratch_plane,
             output: output_plane,
         };
-        apply_float(client, &sizing, planes, &across, &down);
+        apply_float(client, planes, &across, &down).expect("float resize should dispatch");
 
         read_f32(client, &output)
     }
