@@ -74,7 +74,6 @@ struct ChunkPiece {
     frame_sigma: Vec<f32>,
     frame_noise_map: Vec<f32>,
     frame_noise: Vec<f32>,
-    frame_colour: Vec<f32>,
 }
 
 impl From<&GrainChunk> for ChunkPiece {
@@ -86,7 +85,6 @@ impl From<&GrainChunk> for ChunkPiece {
             frame_sigma: chunk.frame_sigma.clone(),
             frame_noise_map: chunk.frame_noise_map.clone(),
             frame_noise: chunk.frame_noise.clone(),
-            frame_colour: chunk.frame_colour.clone(),
         }
     }
 }
@@ -100,7 +98,6 @@ impl From<ChunkPiece> for GrainChunk {
             frame_sigma: piece.frame_sigma,
             frame_noise_map: piece.frame_noise_map,
             frame_noise: piece.frame_noise,
-            frame_colour: piece.frame_colour,
         }
     }
 }
@@ -147,9 +144,8 @@ impl ChunkPiece {
         let sigma_finite = self.frame_sigma.iter().all(|value| value.is_finite());
         let noise_map_finite = self.frame_noise_map.iter().all(|value| value.is_finite());
         let noise_finite = self.frame_noise.iter().all(|value| value.is_finite());
-        let colour_finite = self.frame_colour.iter().all(|value| value.is_finite());
 
-        tables_finite && records_finite && sigma_finite && noise_map_finite && noise_finite && colour_finite
+        tables_finite && records_finite && sigma_finite && noise_map_finite && noise_finite
     }
 }
 
