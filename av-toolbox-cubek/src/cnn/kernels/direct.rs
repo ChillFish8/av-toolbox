@@ -116,6 +116,34 @@ pub(crate) fn coop_igemm_entry(client: &GpuClient) -> Option<&'static KernelEntr
     }
 }
 
+/// Selects the cooperative-matrix 64x64 implicit-GEMM shader entry for `client`, if supported.
+#[cfg(feature = "vulkan")]
+pub(crate) fn coop_igemm_64x64_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
+    if !supports_coop_mat_16(client) {
+        return None;
+    }
+
+    match coop_mat_subgroup_width(client) {
+        Some(32) => Some(&shaders::CNN_COOP_IGEMM_64X64_W32_F16),
+        Some(64) => Some(&shaders::CNN_COOP_IGEMM_64X64_W64_F16),
+        _ => None,
+    }
+}
+
+/// Selects the cooperative-matrix Winograd shader entry for `client`, if supported.
+#[cfg(feature = "vulkan")]
+pub(crate) fn winograd_coop_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
+    if !supports_coop_mat_16(client) {
+        return None;
+    }
+
+    match coop_mat_subgroup_width(client) {
+        Some(32) => Some(&shaders::CNN_WINOGRAD_COOP_W32_F16),
+        Some(64) => Some(&shaders::CNN_WINOGRAD_COOP_W64_F16),
+        _ => None,
+    }
+}
+
 /// Selects the cooperative-matrix general GEMM shader entry for `client`, if supported.
 #[cfg(feature = "vulkan")]
 fn coop_gemm_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
@@ -218,7 +246,7 @@ pub fn run_gemm(
         && columns >= 16
         && let Some(kernel) = coop_gemm_entry(client)
     {
-        let groups = [push.columns.div_ceil(16), push.rows.div_ceil(16), 1];
+        let groups = [push.rows.div_ceil(16), push.columns.div_ceil(16), 1];
         return launch_groups(client, kernel, &[], &push, &bindings, groups).map_err(CnnError::from);
     }
 
@@ -226,6 +254,6 @@ pub fn run_gemm(
         Precision::F16 => &shaders::CNN_GEMM_F16,
         Precision::F32 => &shaders::CNN_GEMM_F32,
     };
-    let groups = [push.columns.div_ceil(32), push.rows.div_ceil(32), 1];
+    let groups = [push.rows.div_ceil(32), push.columns.div_ceil(32), 1];
     launch_groups(client, kernel, &[], &push, &bindings, groups).map_err(CnnError::from)
 }

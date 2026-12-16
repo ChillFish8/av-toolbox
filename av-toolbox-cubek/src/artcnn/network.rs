@@ -2,16 +2,7 @@ use av_toolbox_gpu::{GpuBuffer, GpuClient};
 use half::f16;
 
 use crate::DevicePlane;
-use crate::artcnn::{
-    Layer,
-    Model,
-    Weights,
-    WeightsError,
-    first_layer,
-    padded_last_layer,
-    shuffle,
-    winograd_allowed,
-};
+use crate::artcnn::{Layer, Model, Weights, WeightsError, first_layer, last_layer, winograd_allowed};
 use crate::cnn::{
     Activation,
     BodyConvolution,
@@ -379,8 +370,7 @@ fn run_region_on(
     )?;
     runs.push(join_run);
 
-    padded_last_layer(client, network, joined, region, maps.conv0)?;
-    shuffle(client, maps.conv0, region, core, peak, rounded, output)?;
+    last_layer(client, network, joined, region, core, peak, rounded, output)?;
 
     Ok(runs)
 }

@@ -159,7 +159,6 @@ pub(super) fn run_winograd(client: &GpuClient, convolution: &BodyConvolution<'_>
 
     let tiles_x = convolution.width.div_ceil(2);
     let tiles_y = convolution.height.div_ceil(2);
-    let num_tiles = tiles_x * tiles_y;
     let flags = epilogue_flags(
         convolution.bias.is_some(),
         convolution.activation,
@@ -184,7 +183,11 @@ pub(super) fn run_winograd(client: &GpuClient, convolution: &BodyConvolution<'_>
         convolution.skip.unwrap_or(dummy).whole(),
         convolution.output.whole(),
     ];
-    let groups = [num_tiles.div_ceil(16), convolution.features.div_ceil(16), 1];
+    let groups = [
+        tiles_x.div_ceil(4),
+        tiles_y.div_ceil(4),
+        convolution.features.div_ceil(16),
+    ];
 
     launch_groups(
         client,
@@ -195,4 +198,62 @@ pub(super) fn run_winograd(client: &GpuClient, convolution: &BodyConvolution<'_>
         groups,
     )
     .map_err(CnnError::from)
+}
+
+/// Runs cooperative-matrix fused Winograd F(2x2, 3x3) for an f16 body convolution.
+pub(super) fn run_winograd_coop(
+    client: &GpuClient,
+    convolution: &BodyConvolution<'_>,
+) -> Result<(), CnnError> {
+    #[cfg(feature = "vulkan")]
+    {
+        let kernel = super::direct::winograd_coop_entry(client).ok_or_else(|| {
+            CnnError::Unsupported("cooperative-matrix Winograd is not supported on this device".to_string())
+        })?;
+        let transformed = convolution.transformed.ok_or_else(|| {
+            CnnError::Unsupported("Winograd requires pre-transformed f16 weights".to_string())
+        })?;
+
+        let tiles_x = convolution.width.div_ceil(2);
+        let tiles_y = convolution.height.div_ceil(2);
+        let flags = epilogue_flags(
+            convolution.bias.is_some(),
+            convolution.activation,
+            convolution.residual.is_some(),
+            convolution.skip.is_some(),
+        );
+
+        let push = WinogradConvPush {
+            width: convolution.width,
+            height: convolution.height,
+            features: convolution.features,
+            tiles_x,
+            tiles_y,
+            flags,
+        };
+        let dummy = client.dummy_buffer();
+        let bindings = [
+            convolution.input.whole(),
+            transformed.whole(),
+            convolution.bias.unwrap_or(dummy).whole(),
+            convolution.residual.unwrap_or(dummy).whole(),
+            convolution.skip.unwrap_or(dummy).whole(),
+            convolution.output.whole(),
+        ];
+        let groups = [
+            tiles_x.div_ceil(4),
+            tiles_y.div_ceil(4),
+            convolution.features.div_ceil(64),
+        ];
+
+        launch_groups(client, kernel, &[], &push, &bindings, groups).map_err(CnnError::from)
+    }
+
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (client, convolution);
+        Err(CnnError::Unsupported(
+            "cooperative-matrix Winograd requires Vulkan".to_string(),
+        ))
+    }
 }

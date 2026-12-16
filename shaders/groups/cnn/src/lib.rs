@@ -23,6 +23,8 @@ pub mod strided;
 pub mod taps;
 #[cfg(feature = "winograd")]
 pub mod winograd;
+#[cfg(feature = "coop-mat")]
+pub mod winograd_coop;
 
 #[cfg(target_arch = "spirv")]
 use spirv_std::num_traits::Float;

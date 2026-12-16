@@ -24,30 +24,6 @@ pub struct GemmPush {
 }
 
 #[inline(always)]
-fn load_im2col<S: Sample>(input: &[S], m: u32, k: u32, width: u32, height: u32, features: u32) -> f32 {
-    let m_total = width * height;
-    let k_total = 9 * features;
-    if m >= m_total || k >= k_total {
-        return 0.0f32;
-    }
-
-    let tap = k / features;
-    let in_ch = k % features;
-    let out_r = (m / width) as i32;
-    let out_c = (m % width) as i32;
-    let src_r = out_r + (tap / 3) as i32 - 1;
-    let src_c = out_c + (tap % 3) as i32 - 1;
-    let inside = src_r >= 0 && src_c >= 0 && src_r < height as i32 && src_c < width as i32;
-
-    if inside {
-        let offset = ((src_r as u32 * width + src_c as u32) * features + in_ch) as usize;
-        unsafe { input.index_unchecked(offset).to_f32() }
-    } else {
-        0.0f32
-    }
-}
-
-#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "epilogue store takes output buffers, coordinates and accumulator"
@@ -107,71 +83,98 @@ fn igemm_tiled_impl<S: Sample, const TM: usize, const TN: usize, const SA: usize
     output: &mut [S],
     shared_a: &mut [f32; SA],
     shared_b: &mut [f32; SB],
+    shared_coords: &mut [i32; 128],
 ) {
     let tile_m = 16 * TM;
     let tile_n = 16 * TN;
     let m_total = push.width * push.height;
     let features = push.features;
-    let k_total = 9 * features;
 
-    let tile_m_base = wg_id.y * (tile_m as u32);
-    let tile_n_base = wg_id.x * (tile_n as u32);
+    let tile_m_base = wg_id.x * (tile_m as u32);
+    let tile_n_base = wg_id.y * (tile_n as u32);
     let tid = lid.y * 16 + lid.x;
 
+    if (tid as usize) < tile_m {
+        let m = tile_m_base + tid;
+        shared_coords[tid as usize] = (m / push.width) as i32;
+        shared_coords[64 + tid as usize] = (m % push.width) as i32;
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
     let mut acc = [[0.0f32; TN]; TM];
-    let mut k_base = 0u32;
 
-    while k_base < k_total {
-        let mut a_idx = tid;
-        while a_idx < (tile_m * K_TILE) as u32 {
-            let m_local = a_idx / (K_TILE as u32);
-            let k_local = a_idx % (K_TILE as u32);
-            let m = tile_m_base + m_local;
-            let k = k_base + k_local;
-            shared_a[a_idx as usize] = load_im2col(input, m, k, push.width, push.height, features);
-            a_idx += 256;
-        }
+    for tap in 0..9u32 {
+        let tap_row = (tap / 3) as i32 - 1;
+        let tap_col = (tap % 3) as i32 - 1;
+        let mut in_ch_base = 0u32;
 
-        let mut b_idx = tid;
-        while b_idx < (tile_n * K_TILE) as u32 {
-            let n_local = b_idx / (K_TILE as u32);
-            let k_local = b_idx % (K_TILE as u32);
-            let n = tile_n_base + n_local;
-            let k = k_base + k_local;
-            let value = if n < features && k < k_total {
-                let offset = (n * k_total + k) as usize;
-                unsafe { weights.index_unchecked(offset).to_f32() }
-            } else {
-                0.0f32
-            };
-            shared_b[(k_local as usize) * tile_n + (n_local as usize)] = value;
-            b_idx += 256;
-        }
-
-        workgroup_memory_barrier_with_group_sync();
-
-        let row_base = (lid.y as usize) * TM;
-        let col_base = (lid.x as usize) * TN;
-        for k in 0..K_TILE {
-            let mut a_reg = [0.0f32; TM];
-            for dm in 0..TM {
-                a_reg[dm] = shared_a[(row_base + dm) * K_TILE + k];
+        while in_ch_base < features {
+            let mut a_idx = tid;
+            while a_idx < (tile_m * K_TILE) as u32 {
+                let m_local = a_idx / (K_TILE as u32);
+                let k_local = a_idx % (K_TILE as u32);
+                let m = tile_m_base + m_local;
+                let in_ch = in_ch_base + k_local;
+                let src_row = shared_coords[m_local as usize] + tap_row;
+                let src_col = shared_coords[64 + m_local as usize] + tap_col;
+                let inside = m < m_total
+                    && in_ch < features
+                    && src_row >= 0
+                    && src_col >= 0
+                    && src_row < push.height as i32
+                    && src_col < push.width as i32;
+                let value = if inside {
+                    let offset = ((src_row as u32 * push.width + src_col as u32) * features + in_ch) as usize;
+                    unsafe { input.index_unchecked(offset).to_f32() }
+                } else {
+                    0.0f32
+                };
+                shared_a[a_idx as usize] = value;
+                a_idx += 256;
             }
 
-            let mut b_reg = [0.0f32; TN];
-            for dn in 0..TN {
-                b_reg[dn] = shared_b[k * tile_n + col_base + dn];
+            let mut b_idx = tid;
+            while b_idx < (tile_n * K_TILE) as u32 {
+                let n_local = b_idx / (K_TILE as u32);
+                let k_local = b_idx % (K_TILE as u32);
+                let n = tile_n_base + n_local;
+                let in_ch = in_ch_base + k_local;
+                let value = if n < features && in_ch < features {
+                    let offset = ((n * 9 + tap) * features + in_ch) as usize;
+                    unsafe { weights.index_unchecked(offset).to_f32() }
+                } else {
+                    0.0f32
+                };
+                shared_b[(k_local as usize) * tile_n + (n_local as usize)] = value;
+                b_idx += 256;
             }
 
-            for dm in 0..TM {
+            workgroup_memory_barrier_with_group_sync();
+
+            let row_base = (lid.y as usize) * TM;
+            let col_base = (lid.x as usize) * TN;
+            for k in 0..K_TILE {
+                let mut a_reg = [0.0f32; TM];
+                for dm in 0..TM {
+                    a_reg[dm] = shared_a[(row_base + dm) * K_TILE + k];
+                }
+
+                let mut b_reg = [0.0f32; TN];
                 for dn in 0..TN {
-                    acc[dm][dn] += a_reg[dm] * b_reg[dn];
+                    b_reg[dn] = shared_b[k * tile_n + col_base + dn];
+                }
+
+                for dm in 0..TM {
+                    for dn in 0..TN {
+                        acc[dm][dn] += a_reg[dm] * b_reg[dn];
+                    }
                 }
             }
-        }
 
-        workgroup_memory_barrier_with_group_sync();
-        k_base += K_TILE as u32;
+            workgroup_memory_barrier_with_group_sync();
+            in_ch_base += K_TILE as u32;
+        }
     }
 
     #[expect(
@@ -213,8 +216,8 @@ fn gemm_32x32_impl<S: Sample>(
     shared_a: &mut [f32; 32 * K_TILE],
     shared_b: &mut [f32; K_TILE * 32],
 ) {
-    let tile_m_base = wg_id.y * 32;
-    let tile_n_base = wg_id.x * 32;
+    let tile_m_base = wg_id.x * 32;
+    let tile_n_base = wg_id.y * 32;
     let tid = lid.y * 16 + lid.x;
 
     let mut acc = [[0.0f32; 2]; 2];
@@ -302,9 +305,21 @@ pub fn cnn_igemm_32x32_f32(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
     #[spirv(workgroup)] shared_a: &mut [f32; 32 * K_TILE],
     #[spirv(workgroup)] shared_b: &mut [f32; K_TILE * 32],
+    #[spirv(workgroup)] shared_coords: &mut [i32; 128],
 ) {
     igemm_tiled_impl::<f32, 2, 2, { 32 * K_TILE }, { K_TILE * 32 }>(
-        lid, wg_id, push, input, weights, bias, residual, skip, output, shared_a, shared_b,
+        lid,
+        wg_id,
+        push,
+        input,
+        weights,
+        bias,
+        residual,
+        skip,
+        output,
+        shared_a,
+        shared_b,
+        shared_coords,
     );
 }
 
@@ -325,9 +340,21 @@ pub fn cnn_igemm_32x32_f16(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f16],
     #[spirv(workgroup)] shared_a: &mut [f32; 32 * K_TILE],
     #[spirv(workgroup)] shared_b: &mut [f32; K_TILE * 32],
+    #[spirv(workgroup)] shared_coords: &mut [i32; 128],
 ) {
     igemm_tiled_impl::<f16, 2, 2, { 32 * K_TILE }, { K_TILE * 32 }>(
-        lid, wg_id, push, input, weights, bias, residual, skip, output, shared_a, shared_b,
+        lid,
+        wg_id,
+        push,
+        input,
+        weights,
+        bias,
+        residual,
+        skip,
+        output,
+        shared_a,
+        shared_b,
+        shared_coords,
     );
 }
 
@@ -348,9 +375,21 @@ pub fn cnn_igemm_32x64_f32(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
     #[spirv(workgroup)] shared_a: &mut [f32; 32 * K_TILE],
     #[spirv(workgroup)] shared_b: &mut [f32; K_TILE * 64],
+    #[spirv(workgroup)] shared_coords: &mut [i32; 128],
 ) {
     igemm_tiled_impl::<f32, 2, 4, { 32 * K_TILE }, { K_TILE * 64 }>(
-        lid, wg_id, push, input, weights, bias, residual, skip, output, shared_a, shared_b,
+        lid,
+        wg_id,
+        push,
+        input,
+        weights,
+        bias,
+        residual,
+        skip,
+        output,
+        shared_a,
+        shared_b,
+        shared_coords,
     );
 }
 
@@ -371,9 +410,21 @@ pub fn cnn_igemm_32x64_f16(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f16],
     #[spirv(workgroup)] shared_a: &mut [f32; 32 * K_TILE],
     #[spirv(workgroup)] shared_b: &mut [f32; K_TILE * 64],
+    #[spirv(workgroup)] shared_coords: &mut [i32; 128],
 ) {
     igemm_tiled_impl::<f16, 2, 4, { 32 * K_TILE }, { K_TILE * 64 }>(
-        lid, wg_id, push, input, weights, bias, residual, skip, output, shared_a, shared_b,
+        lid,
+        wg_id,
+        push,
+        input,
+        weights,
+        bias,
+        residual,
+        skip,
+        output,
+        shared_a,
+        shared_b,
+        shared_coords,
     );
 }
 
@@ -394,9 +445,21 @@ pub fn cnn_igemm_64x64_f32(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
     #[spirv(workgroup)] shared_a: &mut [f32; 64 * K_TILE],
     #[spirv(workgroup)] shared_b: &mut [f32; K_TILE * 64],
+    #[spirv(workgroup)] shared_coords: &mut [i32; 128],
 ) {
     igemm_tiled_impl::<f32, 4, 4, { 64 * K_TILE }, { K_TILE * 64 }>(
-        lid, wg_id, push, input, weights, bias, residual, skip, output, shared_a, shared_b,
+        lid,
+        wg_id,
+        push,
+        input,
+        weights,
+        bias,
+        residual,
+        skip,
+        output,
+        shared_a,
+        shared_b,
+        shared_coords,
     );
 }
 
@@ -417,9 +480,21 @@ pub fn cnn_igemm_64x64_f16(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f16],
     #[spirv(workgroup)] shared_a: &mut [f32; 64 * K_TILE],
     #[spirv(workgroup)] shared_b: &mut [f32; K_TILE * 64],
+    #[spirv(workgroup)] shared_coords: &mut [i32; 128],
 ) {
     igemm_tiled_impl::<f16, 4, 4, { 64 * K_TILE }, { K_TILE * 64 }>(
-        lid, wg_id, push, input, weights, bias, residual, skip, output, shared_a, shared_b,
+        lid,
+        wg_id,
+        push,
+        input,
+        weights,
+        bias,
+        residual,
+        skip,
+        output,
+        shared_a,
+        shared_b,
+        shared_coords,
     );
 }
 

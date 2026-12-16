@@ -159,6 +159,53 @@ pub fn cnn_winograd_input_transform_f16(
     }
 }
 
+const HALO_SIDE: usize = 10;
+const HALO_PIXELS: usize = HALO_SIDE * HALO_SIDE;
+
+/// Computes `B^T d B` at position `(pr, pc)` from a `10x10 x 16` LDS halo tile.
+#[inline(always)]
+fn transform_window_from_lds(
+    shared_in: &[f32; HALO_PIXELS * TILE_K],
+    base_r: usize,
+    base_c: usize,
+    k_local: usize,
+    pr: u32,
+    pc: u32,
+) -> f32 {
+    let mut row_vals = [0.0f32; 4];
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "rust-gpu cannot unsize fixed arrays into slice iterators"
+    )]
+    for c in 0..4usize {
+        let col = base_c + c;
+        let idx0 = (base_r * HALO_SIDE + col) * TILE_K + k_local;
+        let idx1 = ((base_r + 1) * HALO_SIDE + col) * TILE_K + k_local;
+        let idx2 = ((base_r + 2) * HALO_SIDE + col) * TILE_K + k_local;
+        let idx3 = ((base_r + 3) * HALO_SIDE + col) * TILE_K + k_local;
+        let val = if pr == 0 {
+            shared_in[idx0] - shared_in[idx2]
+        } else if pr == 1 {
+            shared_in[idx1] + shared_in[idx2]
+        } else if pr == 2 {
+            shared_in[idx2] - shared_in[idx1]
+        } else {
+            shared_in[idx1] - shared_in[idx3]
+        };
+        row_vals[c] = val;
+    }
+
+    if pc == 0 {
+        row_vals[0] - row_vals[2]
+    } else if pc == 1 {
+        row_vals[1] + row_vals[2]
+    } else if pc == 2 {
+        row_vals[2] - row_vals[1]
+    } else {
+        row_vals[1] - row_vals[3]
+    }
+}
+
 #[spirv(compute(threads(16, 16, 1)))]
 #[expect(
     clippy::too_many_arguments,
@@ -174,43 +221,57 @@ pub fn cnn_winograd_fused_f16(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] residual: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] skip: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f16],
+    #[spirv(workgroup)] shared_in: &mut [f32; HALO_PIXELS * TILE_K],
     #[spirv(workgroup)] shared_v: &mut [f32; TILE_T * TILE_K],
     #[spirv(workgroup)] shared_w: &mut [f32; TILE_C * TILE_K],
 ) {
-    let num_tiles = push.tiles_x * push.tiles_y;
-    let tile_base = wg_id.x * (TILE_T as u32);
-    let out_c_base = wg_id.y * (TILE_C as u32);
     let features = push.features;
+    let local_tx = lid.x % 4;
+    let local_ty = lid.x / 4;
+    let tile_x = wg_id.x * 4 + local_tx;
+    let tile_y = wg_id.y * 4 + local_ty;
+    let tile_valid = tile_x < push.tiles_x && tile_y < push.tiles_y;
 
-    let tile_idx = tile_base + lid.x;
+    let out_c_base = wg_id.z * (TILE_C as u32);
     let out_ch = out_c_base + lid.y;
-    let tile_y = tile_idx / push.tiles_x;
-    let tile_x = tile_idx % push.tiles_x;
-    let base_r = (tile_y * 2) as i32 - 1;
-    let base_c = (tile_x * 2) as i32 - 1;
+    let block_base_r = (wg_id.y * 8) as i32 - 1;
+    let block_base_c = (wg_id.x * 8) as i32 - 1;
+    let tid = lid.y * 16 + lid.x;
 
     let mut y00 = 0.0f32;
     let mut y01 = 0.0f32;
     let mut y10 = 0.0f32;
     let mut y11 = 0.0f32;
 
-    for pos in 0..16u32 {
-        let pr = pos / 4;
-        let pc = pos % 4;
-        let mut m_val = 0.0f32;
+    let mut k_base = 0u32;
+    while k_base < features {
+        let mut load_idx = tid;
+        while load_idx < (HALO_PIXELS * TILE_K) as u32 {
+            let pixel_idx = load_idx / (TILE_K as u32);
+            let k_local = load_idx % (TILE_K as u32);
+            let halo_y = pixel_idx / (HALO_SIDE as u32);
+            let halo_x = pixel_idx % (HALO_SIDE as u32);
+            let src_r = block_base_r + halo_y as i32;
+            let src_c = block_base_c + halo_x as i32;
+            let in_ch = k_base + k_local;
+            shared_in[load_idx as usize] =
+                load_clamped_zero(input, src_r, src_c, push.width, push.height, features, in_ch);
+            load_idx += 256;
+        }
 
-        let mut k_base = 0u32;
-        while k_base < features {
+        workgroup_memory_barrier_with_group_sync();
+
+        for pos in 0..16u32 {
+            let pr = pos / 4;
+            let pc = pos % 4;
+
             let in_ch_v = k_base + lid.y;
-            let v_val = if tile_idx < num_tiles && in_ch_v < features {
-                let raw = transform_window_at(
-                    input,
-                    base_r,
-                    base_c,
-                    push.width,
-                    push.height,
-                    features,
-                    in_ch_v,
+            let v_val = if tile_valid && in_ch_v < features {
+                let raw = transform_window_from_lds(
+                    shared_in,
+                    (local_ty * 2) as usize,
+                    (local_tx * 2) as usize,
+                    lid.y as usize,
                     pr,
                     pc,
                 );
@@ -234,26 +295,28 @@ pub fn cnn_winograd_fused_f16(
 
             let v_base = (lid.x * (TILE_K as u32)) as usize;
             let w_base = (lid.y * (TILE_K as u32)) as usize;
+            let mut m_val = 0.0f32;
             for k in 0..TILE_K {
                 m_val += shared_v[v_base + k] * shared_w[w_base + k];
             }
 
+            let ar0 = at_weight(0, pr);
+            let ar1 = at_weight(1, pr);
+            let ac0 = at_weight(0, pc);
+            let ac1 = at_weight(1, pc);
+
+            y00 += ar0 * ac0 * m_val;
+            y01 += ar0 * ac1 * m_val;
+            y10 += ar1 * ac0 * m_val;
+            y11 += ar1 * ac1 * m_val;
+
             workgroup_memory_barrier_with_group_sync();
-            k_base += TILE_K as u32;
         }
 
-        let ar0 = at_weight(0, pr);
-        let ar1 = at_weight(1, pr);
-        let ac0 = at_weight(0, pc);
-        let ac1 = at_weight(1, pc);
-
-        y00 += ar0 * ac0 * m_val;
-        y01 += ar0 * ac1 * m_val;
-        y10 += ar1 * ac0 * m_val;
-        y11 += ar1 * ac1 * m_val;
+        k_base += TILE_K as u32;
     }
 
-    if tile_idx < num_tiles && out_ch < features {
+    if tile_valid && out_ch < features {
         let bias_val = if (push.flags & FLAG_BIAS) != 0 {
             unsafe { *bias.index_unchecked(out_ch as usize) as f32 }
         } else {

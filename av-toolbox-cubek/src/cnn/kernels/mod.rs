@@ -10,17 +10,17 @@ use av_toolbox_gpu::tune::{ErrorBound, Families, FamilyId, Fidelity, FlatFamily,
 use av_toolbox_gpu::{GpuBuffer, GpuClient, KernelEntry};
 
 pub use self::add::add_in_place;
-#[cfg(feature = "vulkan")]
-pub(crate) use self::direct::coop_igemm_entry;
 pub(crate) use self::direct::dispatch_body_conv;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use self::direct::epilogue_flags;
+#[cfg(feature = "vulkan")]
+pub(crate) use self::direct::{coop_igemm_64x64_entry, coop_igemm_entry, winograd_coop_entry};
 pub use self::direct::{run_gemm, supports_coop_mat_16};
 pub use self::strided::{Stride, StridedLayer, run_strided};
 #[cfg(any(test, feature = "test-support"))]
 pub use self::winograd::transform_input;
 pub(crate) use self::winograd::transform_values;
-use self::winograd::{POSITIONS, run_winograd};
+use self::winograd::{POSITIONS, run_winograd, run_winograd_coop};
 use crate::cnn::{Activation, CnnError, ConvLayer, Finish, Precision, Region};
 use crate::shaders::cnn as shaders;
 
@@ -134,8 +134,12 @@ pub enum Candidate {
     Direct3x3,
     /// Fused Winograd F(2x2, 3x3) for f16 layers with transformed weights.
     Winograd,
+    /// Vulkan `CooperativeMatrixKHR` fused Winograd F(2x2, 3x3) for f16 layers.
+    WinogradCoop,
     /// Vulkan `CooperativeMatrixKHR` 16x16x16 f16 implicit-GEMM.
     CoopMat16x16,
+    /// Vulkan `CooperativeMatrixKHR` multi-wave 64x64 f16 implicit-GEMM.
+    CoopMat64x64,
 }
 
 impl Candidate {
@@ -147,7 +151,9 @@ impl Candidate {
             Self::TiledGemm64x64 => "tiled-gemm-64x64",
             Self::Direct3x3 => "direct-3x3",
             Self::Winograd => "winograd-f2x2",
+            Self::WinogradCoop => "winograd-coop-f2x2",
             Self::CoopMat16x16 => "coop-mat-16x16",
+            Self::CoopMat64x64 => "coop-mat-64x64",
         }
     }
 
@@ -165,6 +171,14 @@ impl Candidate {
             (Self::Winograd, Precision::F16) => Some(&shaders::CNN_WINOGRAD_FUSED_F16),
             (Self::Winograd, Precision::F32) => None,
             #[cfg(feature = "vulkan")]
+            (Self::WinogradCoop, Precision::F16) => winograd_coop_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::WinogradCoop, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::WinogradCoop, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
             (Self::CoopMat16x16, Precision::F16) => coop_igemm_entry(client),
             #[cfg(not(feature = "vulkan"))]
             (Self::CoopMat16x16, Precision::F16) => {
@@ -172,18 +186,32 @@ impl Candidate {
                 None
             },
             (Self::CoopMat16x16, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMat64x64, Precision::F16) => coop_igemm_64x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMat64x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMat64x64, Precision::F32) => None,
         }
     }
 
     /// Bytes of workgroup shared memory allocated by this candidate.
     pub(crate) fn shared_bytes(self) -> usize {
         match self {
-            Self::TiledGemm32x32 => (32 * 16 + 16 * 32) * size_of::<f32>(),
-            Self::TiledGemm32x64 => (32 * 16 + 16 * 64) * size_of::<f32>(),
-            Self::TiledGemm64x64 => (64 * 16 + 16 * 64) * size_of::<f32>(),
+            Self::TiledGemm32x32 => (32 * 16 + 16 * 32) * size_of::<f32>() + 128 * size_of::<i32>(),
+            Self::TiledGemm32x64 => (32 * 16 + 16 * 64) * size_of::<f32>() + 128 * size_of::<i32>(),
+            Self::TiledGemm64x64 => (64 * 16 + 16 * 64) * size_of::<f32>() + 128 * size_of::<i32>(),
             Self::Direct3x3 => (36 * 16 + 16 * 16) * size_of::<f32>(),
-            Self::Winograd => (16 * 16 + 16 * 16) * size_of::<f32>(),
+            Self::Winograd => (100 * 16 + 16 * 16 + 16 * 16) * size_of::<f32>(),
+            Self::WinogradCoop => {
+                (100 * 16 + 16 * 24 + 64 * 24) * size_of::<half::f16>() + 4 * 256 * size_of::<f32>()
+            },
             Self::CoopMat16x16 => 256 * size_of::<half::f16>() * 2 + 256 * size_of::<f32>(),
+            Self::CoopMat64x64 => {
+                (64 * 24 * 2) * size_of::<half::f16>() + 4 * 256 * size_of::<f32>() + 128 * size_of::<i32>()
+            },
         }
     }
 }
@@ -196,7 +224,9 @@ impl SiteCandidate for Candidate {
         Self::TiledGemm64x64,
         Self::Direct3x3,
         Self::Winograd,
+        Self::WinogradCoop,
         Self::CoopMat16x16,
+        Self::CoopMat64x64,
     ];
 
     fn name(self) -> &'static str {
@@ -213,14 +243,14 @@ impl SiteCandidate for Candidate {
                 },
                 rationale: "reordered f32 accumulation across different tile shapes",
             },
-            Self::Winograd => Fidelity::Approximate {
+            Self::Winograd | Self::WinogradCoop => Fidelity::Approximate {
                 bound: ErrorBound {
                     min_psnr: 42.0,
                     max_abs: 6e-2,
                 },
                 rationale: "Winograd F(2x2, 3x3) f16 transform rounding",
             },
-            Self::CoopMat16x16 => Fidelity::Approximate {
+            Self::CoopMat16x16 | Self::CoopMat64x64 => Fidelity::Approximate {
                 bound: ErrorBound {
                     min_psnr: 50.0,
                     max_abs: 2e-2,
@@ -253,9 +283,19 @@ impl SiteCandidate for Candidate {
                 members: &[Self::Winograd],
             },
             FlatFamily {
+                id: FamilyId("winograd-coop"),
+                representative: Self::WinogradCoop,
+                members: &[Self::WinogradCoop],
+            },
+            FlatFamily {
                 id: FamilyId("coop-mat"),
                 representative: Self::CoopMat16x16,
                 members: &[Self::CoopMat16x16],
+            },
+            FlatFamily {
+                id: FamilyId("coop-mat-64x64"),
+                representative: Self::CoopMat64x64,
+                members: &[Self::CoopMat64x64],
             },
         ])
     }
@@ -279,6 +319,16 @@ pub fn run_candidate(
         return run_winograd(client, convolution);
     }
 
+    if candidate == Candidate::WinogradCoop {
+        if convolution.precision != Precision::F16 || !convolution.winograd {
+            return Err(CnnError::Unsupported(
+                "Winograd requires an f16 layer with transformed weights".to_string(),
+            ));
+        }
+
+        return run_winograd_coop(client, convolution);
+    }
+
     let kernel = candidate.entry(client, convolution.precision).ok_or_else(|| {
         CnnError::Unsupported(format!(
             "candidate {} is not supported at {:?} on this device",
@@ -290,16 +340,17 @@ pub fn run_candidate(
     let m_total = convolution.width * convolution.height;
     let features = convolution.features;
     let groups = match candidate {
-        Candidate::TiledGemm32x32 => [features.div_ceil(32), m_total.div_ceil(32), 1],
-        Candidate::TiledGemm32x64 => [features.div_ceil(64), m_total.div_ceil(32), 1],
-        Candidate::TiledGemm64x64 => [features.div_ceil(64), m_total.div_ceil(64), 1],
+        Candidate::TiledGemm32x32 => [m_total.div_ceil(32), features.div_ceil(32), 1],
+        Candidate::TiledGemm32x64 => [m_total.div_ceil(32), features.div_ceil(64), 1],
+        Candidate::TiledGemm64x64 => [m_total.div_ceil(64), features.div_ceil(64), 1],
         Candidate::Direct3x3 => [
             convolution.width.div_ceil(4),
             convolution.height.div_ceil(4),
             features.div_ceil(16),
         ],
-        Candidate::CoopMat16x16 => [features.div_ceil(16), m_total.div_ceil(16), 1],
-        Candidate::Winograd => unreachable!("Winograd handled above"),
+        Candidate::CoopMat16x16 => [m_total.div_ceil(16), features.div_ceil(16), 1],
+        Candidate::CoopMat64x64 => [m_total.div_ceil(64), features.div_ceil(64), 1],
+        Candidate::Winograd | Candidate::WinogradCoop => unreachable!("Winograd handled above"),
     };
 
     dispatch_body_conv(

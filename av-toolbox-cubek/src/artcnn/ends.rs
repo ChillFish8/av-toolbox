@@ -16,8 +16,6 @@ struct FirstLayerPush {
     region_width: u32,
     region_height: u32,
     features: u32,
-    count: u32,
-    row_stride: u32,
     peak: f32,
 }
 
@@ -32,10 +30,9 @@ struct LastLayerPush {
     core_x: u32,
     core_y: u32,
     core_width: u32,
-    core_samples: u32,
+    core_height: u32,
     features: u32,
     rounded: u32,
-    row_stride: u32,
     peak: f32,
 }
 
@@ -92,7 +89,7 @@ pub fn first_layer(
         Precision::F16 => &shaders::ARTCNN_FIRST_LAYER_F16,
         Precision::F32 => &shaders::ARTCNN_FIRST_LAYER_F32,
     };
-    let (groups, row_stride) = row_stride_1d(units, kernel.workgroup[0], client.properties().max_workgroups);
+    let groups = [region.width.div_ceil(16), region.height.div_ceil(16), 1];
     let push = FirstLayerPush {
         plane_width: input.width(),
         region_x: region.x,
@@ -100,8 +97,6 @@ pub fn first_layer(
         region_width: region.width,
         region_height: region.height,
         features,
-        count: u32::try_from(units).expect("first layer count fits in u32"),
-        row_stride,
         peak,
     };
     let bindings = [
@@ -134,8 +129,6 @@ pub fn last_layer(
 
     let layer = network.last_layer();
     let features = network.features();
-    let core_samples = core.samples();
-    let units = (core_samples * 4) as usize;
     let input_bytes = (region.samples() as usize * features as usize * network.precision().bytes()) as u64;
     assert!(
         input.bytes() >= input_bytes,
@@ -146,7 +139,7 @@ pub fn last_layer(
         Precision::F16 => &shaders::ARTCNN_LAST_LAYER_F16,
         Precision::F32 => &shaders::ARTCNN_LAST_LAYER_F32,
     };
-    let (groups, row_stride) = row_stride_1d(units, kernel.workgroup[0], client.properties().max_workgroups);
+    let groups = [core.width.div_ceil(16), core.height.div_ceil(16), 1];
     let push = LastLayerPush {
         output_width: output.width(),
         region_x: region.x,
@@ -156,10 +149,9 @@ pub fn last_layer(
         core_x: core.x,
         core_y: core.y,
         core_width: core.width,
-        core_samples,
+        core_height: core.height,
         features,
         rounded: u32::from(rounded),
-        row_stride,
         peak,
     };
     let bindings = [

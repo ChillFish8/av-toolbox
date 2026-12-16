@@ -191,7 +191,7 @@ pub(crate) fn site_key(convolution: &BodyConvolution<'_>, epilogue: Epilogue) ->
 }
 
 fn is_legal_for_site(client: &GpuClient, convolution: &BodyConvolution<'_>, candidate: Candidate) -> bool {
-    if candidate == Candidate::Winograd
+    if matches!(candidate, Candidate::Winograd | Candidate::WinogradCoop)
         && (convolution.precision != Precision::F16
             || !convolution.winograd
             || !convolution.features.is_multiple_of(16))
