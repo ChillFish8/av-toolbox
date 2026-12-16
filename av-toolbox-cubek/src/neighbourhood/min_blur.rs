@@ -1,9 +1,9 @@
 use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use super::{NeighbourPlanes, Smooth, median, smooth};
+use super::{NeighbourPlanes, PlanePush, Smooth, median, smooth};
 use crate::blur::{FilterPlanes, Separable, Storage};
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::plane::assert_plane;
 use crate::shaders::neighbourhood as nbhd_shaders;
 use crate::{DevicePlane, Edge};
@@ -90,9 +90,28 @@ impl BinomialChain {
 
 /// Runs havsfunc's MinBlur, picking the median of each sample, its blur and its median.
 ///
-/// `blur` sets the radius and runs into `blurred`. The median runs over the same radius, into
-/// `median`.
+/// `planes.blurred` and `planes.median` are scratch planes used when a radius runs unfused.
 pub fn min_blur(client: &GpuClient, planes: MinBlurPlanes<'_>, blur: &BinomialChain) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    assert_plane(&planes.input, width, height, "input");
+    assert_plane(&planes.blurred, width, height, "blurred");
+    assert_plane(&planes.median, width, height, "median");
+    assert_plane(&planes.output, width, height, "output");
+
+    let radius = blur.radius();
+    if radius == 1 || radius == 2 {
+        let kernel = if radius == 1 {
+            &nbhd_shaders::MIN_BLUR_R1
+        } else {
+            &nbhd_shaders::MIN_BLUR_R2
+        };
+        let push = PlanePush { width, height };
+        let bindings = [planes.input.range(), planes.output.range()];
+
+        return launch_2d(client, kernel, &[], &push, &bindings, width, height);
+    }
+
     let blur_planes = NeighbourPlanes {
         input: planes.input,
         output: planes.blurred,
@@ -103,7 +122,7 @@ pub fn min_blur(client: &GpuClient, planes: MinBlurPlanes<'_>, blur: &BinomialCh
         input: planes.input,
         output: planes.median,
     };
-    median(client, median_planes, blur.radius())?;
+    median(client, median_planes, radius)?;
 
     median_of_three(client, planes.input, planes.blurred, planes.median, planes.output)
 }

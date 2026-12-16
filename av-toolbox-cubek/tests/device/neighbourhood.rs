@@ -474,3 +474,41 @@ fn a_thin_plane_median_matches_the_reference() {
         check_median(&input, width, height);
     }
 }
+
+#[test]
+fn non_tile_multiple_and_degenerate_sizes_match_the_reference() {
+    let sizes = [(17, 17), (33, 19), (1, 1), (1, 19), (19, 1)];
+    let shapes = [
+        Shape::Square,
+        Shape::Plus,
+        Shape::Horizontal,
+        Shape::Vertical,
+        Shape::Corners,
+    ];
+
+    for (width, height) in sizes {
+        let input = seeded_plane(width, height);
+
+        check_median(&input, width, height);
+
+        for radius in 1..=3 {
+            let actual = on_device(&input, width, height, Operation::MinBlur(radius));
+            let expected = reference_min_blur(&input, width, height, radius);
+            assert_close(&actual, &expected, 1e-6);
+        }
+
+        for which in [Extreme::Maximum, Extreme::Minimum] {
+            for shape in shapes {
+                let actual = on_device(&input, width, height, Operation::Extreme(which, shape));
+                let expected = reference_extreme(&input, width, height, which, shape);
+                assert_eq!(actual, expected, "{which:?} {shape:?} {width}x{height}");
+            }
+        }
+
+        for which in [Spread::Inflate, Spread::Deflate] {
+            let actual = on_device(&input, width, height, Operation::Spread(which));
+            let expected = reference_spread(&input, width, height, which);
+            assert_eq!(actual, expected, "{which:?} {width}x{height}");
+        }
+    }
+}

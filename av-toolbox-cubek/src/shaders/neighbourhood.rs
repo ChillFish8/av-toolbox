@@ -55,7 +55,7 @@ pub const EXTREME: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x7af9b80ee95a9df9,
+    source_hash: 0x86c341673722d4e1,
 };
 
 pub const MEDIAN_3X3: KernelEntry = KernelEntry {
@@ -80,7 +80,7 @@ pub const MEDIAN_3X3: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2da1cba6e9ef0817,
+    source_hash: 0x0347fdaf9f68e6c4,
 };
 
 pub const MEDIAN_5X5: KernelEntry = KernelEntry {
@@ -105,7 +105,7 @@ pub const MEDIAN_5X5: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x08aa6dcdc9717d6f,
+    source_hash: 0x15d8c139e4ac003f,
 };
 
 pub const MEDIAN_7X7: KernelEntry = KernelEntry {
@@ -130,7 +130,7 @@ pub const MEDIAN_7X7: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xbdbc771a8fa3c7af,
+    source_hash: 0xa60ded3cb1cfc9e1,
 };
 
 pub const MEDIAN_OF_THREE: KernelEntry = KernelEntry {
@@ -158,6 +158,56 @@ pub const MEDIAN_OF_THREE: KernelEntry = KernelEntry {
     source_hash: 0x7ca90d7525e7e965,
 };
 
+pub const MIN_BLUR_R1: KernelEntry = KernelEntry {
+    name: "min_blur_r1",
+    #[cfg(feature = "vulkan")]
+    entry: "min_blur::min_blur_r1",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/neighbourhood/min_blur_r1.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "min_blur_min_blur_r1",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/neighbourhood/min_blur_r1.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x41e74f702899a83c,
+};
+
+pub const MIN_BLUR_R2: KernelEntry = KernelEntry {
+    name: "min_blur_r2",
+    #[cfg(feature = "vulkan")]
+    entry: "min_blur::min_blur_r2",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/neighbourhood/min_blur_r2.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "min_blur_min_blur_r2",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/neighbourhood/min_blur_r2.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x25293cafbca865fe,
+};
+
 pub const PREWITT: KernelEntry = KernelEntry {
     name: "prewitt",
     #[cfg(feature = "vulkan")]
@@ -180,7 +230,7 @@ pub const PREWITT: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x96c73233f5cdf9d8,
+    source_hash: 0xab75271e7e32bd4d,
 };
 
 pub const REMOVE_GRAIN: KernelEntry = KernelEntry {
@@ -205,7 +255,7 @@ pub const REMOVE_GRAIN: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x62466ec7f2852247,
+    source_hash: 0x4d3709af16498d54,
 };
 
 pub const REPAIR: KernelEntry = KernelEntry {
@@ -230,7 +280,7 @@ pub const REPAIR: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xd8a0250d1e01d6c9,
+    source_hash: 0xe4f1320ecb659b35,
 };
 
 pub const SPREAD: KernelEntry = KernelEntry {
@@ -255,7 +305,7 @@ pub const SPREAD: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x16dd216d4458fd9a,
+    source_hash: 0x1137eac66132ce0b,
 };
 
 pub const ALL: &[&KernelEntry] = &[
@@ -265,6 +315,8 @@ pub const ALL: &[&KernelEntry] = &[
     &MEDIAN_5X5,
     &MEDIAN_7X7,
     &MEDIAN_OF_THREE,
+    &MIN_BLUR_R1,
+    &MIN_BLUR_R2,
     &PREWITT,
     &REMOVE_GRAIN,
     &REPAIR,

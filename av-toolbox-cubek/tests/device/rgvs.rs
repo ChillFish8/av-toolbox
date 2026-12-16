@@ -186,3 +186,39 @@ fn check_mode_eleven_border(width: u32, height: u32) {
         }
     }
 }
+
+#[test]
+fn repair_and_remove_grain_match_on_non_tile_multiple_sizes() {
+    let repair_modes = [
+        RepairMode::One,
+        RepairMode::Two,
+        RepairMode::Thirteen,
+        RepairMode::Seventeen,
+        RepairMode::TwentyFour,
+    ];
+    let remove_grain_modes = [
+        RemoveGrainMode::Seven,
+        RemoveGrainMode::Seventeen,
+        RemoveGrainMode::TwentyTwo,
+    ];
+    let borders = [GrainBorder::Copy, GrainBorder::Reflect];
+
+    for (width, height) in [(17u32, 17u32), (33, 19)] {
+        let clip = seeded_plane(width, height);
+        let reference = busy(width, height);
+
+        for mode in repair_modes {
+            let actual = run_repair(&clip, &reference, width, height, mode);
+            let expected = reference_repair(&clip, &reference, width, height, mode);
+            assert_eq!(actual, expected, "{mode:?} {width}x{height}");
+        }
+
+        for mode in remove_grain_modes {
+            for border in borders {
+                let actual = run_remove_grain(&clip, width, height, mode, border);
+                let expected = reference_remove_grain(&clip, width, height, mode, border);
+                assert_eq!(actual, expected, "{mode:?} {border:?} {width}x{height}");
+            }
+        }
+    }
+}
