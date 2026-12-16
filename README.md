@@ -15,15 +15,6 @@ Each release has a prebuilt binary per platform, with ffms2 and FFmpeg linked in
 
 Optional models are not bundled. Fetch one with `av-toolbox pull <name>`.
 
-### Docker
-
-Images are published to `ghcr.io/chillfish8/av-toolbox` as `vulkan-<version>`. Models are stored in `/models`, so
-mount a volume there to keep them between runs.
-
-```bash
-docker run --rm -v avtb-models:/models ghcr.io/chillfish8/av-toolbox:vulkan-latest pull artcnn
-```
-
 ## Building
 
 Clone with `--recursive`, or run `just submodules` after cloning, to fetch the vendored BestSource sources.
