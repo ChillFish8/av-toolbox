@@ -178,10 +178,10 @@ fn total_of(partial_sums: &[u32]) -> u64 {
 fn difference_sums_add_up_to_the_reference() {
     let clip = clip_named("cut_8");
 
-    for current in 0..clip.frames.len() {
-        for before in 0..clip.frames.len() {
-            let first = &clip.frames[current][0];
-            let second = &clip.frames[before][0];
+    for (current, current_frame) in clip.frames.iter().enumerate() {
+        for (before, before_frame) in clip.frames.iter().enumerate() {
+            let first = &current_frame[0];
+            let second = &before_frame[0];
             let task = Differences {
                 first: to_floats(first),
                 second: to_floats(second),

@@ -232,12 +232,12 @@ fn clamp_matches_havsfunc() {
     for (((input, upper), lower), output) in inputs.iter().zip(&uppers).zip(&lowers).zip(&outputs) {
         let ceiling = peak(output);
 
-        for frame in 0..output.frames.len() {
+        for (frame, output_frame) in output.frames.iter().enumerate() {
             let planes = frame_codes(input, frame);
             let highs = frame_codes(upper, frame);
             let lows = frame_codes(lower, frame);
 
-            for (plane_index, source) in output.frames[frame].iter().enumerate() {
+            for (plane_index, source) in output_frame.iter().enumerate() {
                 let found = reference_clamp(&planes[plane_index], &highs[plane_index], &lows[plane_index]);
 
                 let label = format!("{} clamp plane {plane_index}", output.clip);

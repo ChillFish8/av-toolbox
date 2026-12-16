@@ -183,10 +183,8 @@ pub fn run_region(
     let [deepest_skip, ..] = maps.levels[DEEPEST];
     state = pass.blocks(DEEPEST, state, Some(deepest_skip))?;
 
-    for level in (0..DEEPEST).rev() {
+    for (level, &[level_skip, ..]) in maps.levels[..DEEPEST].iter().enumerate().rev() {
         state = pass.up(level, state)?;
-
-        let [level_skip, ..] = maps.levels[level];
         state = pass.blocks(level, state, Some(level_skip))?;
     }
 

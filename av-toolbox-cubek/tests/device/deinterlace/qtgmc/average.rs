@@ -71,9 +71,9 @@ fn tr0_matches_havsfunc() {
             let ceiling = peak(fixture);
             let (width, height) = (fixture.frames[0][0].width, fixture.frames[0][0].height);
 
-            for centre in 0..bobs.len() {
+            for (centre, wanted_frame) in wanted.frames.iter().enumerate().take(bobs.len()) {
                 let found = reference_tr0(bobs, centre, tr0, width, height);
-                let target = &wanted.frames[centre][0].samples;
+                let target = &wanted_frame[0].samples;
 
                 let label = format!("{} tr0 {tr0} centre {centre}", fixture.clip);
                 assert_fixture_within(&found, target, ceiling, |_| FIXTURE_TOLERANCE, &label);
