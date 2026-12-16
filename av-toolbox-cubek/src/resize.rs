@@ -502,31 +502,23 @@ fn launch_rows_int(
     launch_groups(client, kernel, &spec, &push, &bindings, groups)
 }
 
-/// Resizes an f32 plane through one table per axis, keeping f32 throughout.
-pub fn apply_float(
+/// Runs only the horizontal row resize pass on one f32 plane.
+pub(crate) fn apply_rows_float(
     client: &GpuClient,
-    planes: ResizePlanes<'_>,
+    input: DevicePlane<'_>,
+    output: DevicePlane<'_>,
     across: &Weights,
-    down: &Weights,
 ) -> Result<(), GpuError> {
-    let in_width = planes.input.width();
-    let in_height = planes.input.height();
-    let out_width = planes.output.width();
-    let out_height = planes.output.height();
-    assert_plane(&planes.input, in_width, in_height, "input");
-    assert_plane(&planes.scratch, out_width, in_height, "scratch");
-    assert_plane(&planes.output, out_width, out_height, "output");
+    let in_width = input.width();
+    let in_height = input.height();
+    let out_width = output.width();
+    assert_plane(&input, in_width, in_height, "input");
+    assert_plane(&output, out_width, in_height, "output");
     assert_eq!(
         across.outputs(),
         out_width,
         "the across table has {} outputs, expected {out_width}",
         across.outputs()
-    );
-    assert_eq!(
-        down.outputs(),
-        out_height,
-        "the down table has {} outputs, expected {out_height}",
-        down.outputs()
     );
 
     let row_kernel = &shader::RESIZE_ROWS_FLOAT;
@@ -537,13 +529,73 @@ pub fn apply_float(
         out_width,
         count: across.count(),
     };
+    let row_bindings = [input.range(), across.starts(), across.weights(), output.range()];
+
+    launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)
+}
+
+/// Runs only the horizontal row resize pass on two same-sized f32 planes sharing one table.
+pub(crate) fn apply_rows_float_pair(
+    client: &GpuClient,
+    input_a: DevicePlane<'_>,
+    input_b: DevicePlane<'_>,
+    output_a: DevicePlane<'_>,
+    output_b: DevicePlane<'_>,
+    across: &Weights,
+) -> Result<(), GpuError> {
+    let in_width = input_a.width();
+    let in_height = input_a.height();
+    let out_width = output_a.width();
+    assert_plane(&input_a, in_width, in_height, "input_a");
+    assert_plane(&input_b, in_width, in_height, "input_b");
+    assert_plane(&output_a, out_width, in_height, "output_a");
+    assert_plane(&output_b, out_width, in_height, "output_b");
+    assert_eq!(
+        across.outputs(),
+        out_width,
+        "the across table has {} outputs, expected {out_width}",
+        across.outputs()
+    );
+
+    let row_kernel = &shader::RESIZE_ROWS_FLOAT_PAIR;
+    let row_groups = [out_width.div_ceil(32), in_height.div_ceil(32), 1];
+    let row_push = ResizeRows2dPush {
+        in_width,
+        in_height,
+        out_width,
+        count: across.count(),
+    };
     let row_bindings = [
-        planes.input.range(),
+        input_a.range(),
+        input_b.range(),
         across.starts(),
         across.weights(),
-        planes.scratch.range(),
+        output_a.range(),
+        output_b.range(),
     ];
-    launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)?;
+
+    launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)
+}
+
+/// Resizes an f32 plane through one table per axis, keeping f32 throughout.
+pub fn apply_float(
+    client: &GpuClient,
+    planes: ResizePlanes<'_>,
+    across: &Weights,
+    down: &Weights,
+) -> Result<(), GpuError> {
+    let in_height = planes.input.height();
+    let out_width = planes.output.width();
+    let out_height = planes.output.height();
+    assert_plane(&planes.output, out_width, out_height, "output");
+    assert_eq!(
+        down.outputs(),
+        out_height,
+        "the down table has {} outputs, expected {out_height}",
+        down.outputs()
+    );
+
+    apply_rows_float(client, planes.input, planes.scratch, across)?;
 
     let col_kernel = &shader::RESIZE_COLUMNS_FLOAT;
     let col_push = ResizeColsFloat2dPush {
@@ -577,22 +629,11 @@ pub fn apply_float_pair(
     across: &Weights,
     down: &Weights,
 ) -> Result<(), GpuError> {
-    let in_width = planes.input_a.width();
     let in_height = planes.input_a.height();
     let out_width = planes.output_a.width();
     let out_height = planes.output_a.height();
-    assert_plane(&planes.input_a, in_width, in_height, "input_a");
-    assert_plane(&planes.input_b, in_width, in_height, "input_b");
-    assert_plane(&planes.scratch_a, out_width, in_height, "scratch_a");
-    assert_plane(&planes.scratch_b, out_width, in_height, "scratch_b");
     assert_plane(&planes.output_a, out_width, out_height, "output_a");
     assert_plane(&planes.output_b, out_width, out_height, "output_b");
-    assert_eq!(
-        across.outputs(),
-        out_width,
-        "the across table has {} outputs, expected {out_width}",
-        across.outputs()
-    );
     assert_eq!(
         down.outputs(),
         out_height,
@@ -600,23 +641,14 @@ pub fn apply_float_pair(
         down.outputs()
     );
 
-    let row_kernel = &shader::RESIZE_ROWS_FLOAT_PAIR;
-    let row_groups = [out_width.div_ceil(32), in_height.div_ceil(32), 1];
-    let row_push = ResizeRows2dPush {
-        in_width,
-        in_height,
-        out_width,
-        count: across.count(),
-    };
-    let row_bindings = [
-        planes.input_a.range(),
-        planes.input_b.range(),
-        across.starts(),
-        across.weights(),
-        planes.scratch_a.range(),
-        planes.scratch_b.range(),
-    ];
-    launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)?;
+    apply_rows_float_pair(
+        client,
+        planes.input_a,
+        planes.input_b,
+        planes.scratch_a,
+        planes.scratch_b,
+        across,
+    )?;
 
     let col_kernel = &shader::RESIZE_COLUMNS_FLOAT_PAIR;
     let col_push = ResizeColsFloat2dPush {

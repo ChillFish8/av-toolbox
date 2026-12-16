@@ -620,3 +620,99 @@ fn edge_clean_unselected_chroma_is_shared() {
 fn edge_clean_f32_matches_sixteen_bit() {
     assert_f32_matches_sixteen_bit("dehalo/edge_clean", 1.0, 0.0);
 }
+
+#[test]
+fn alpha_non_multiple_of_16_supersampled_and_direct_match_reference() {
+    let input = frame(37, 29, FrameLayout::Grey, SampleFormat::U8, ChromaLocation::Left);
+    let selected = [true];
+
+    let supersampled_args = json!({
+        "ss": 1.5,
+        "darkstr": 0.6,
+        "brightstr": 1.2,
+        "lowsens": 35.0,
+        "highsens": 65.0
+    });
+    let supersampled_expected = AlphaParams {
+        darkstr: 0.6,
+        brightstr: 1.2,
+        lowsens: 35.0,
+        highsens: 65.0,
+        ..alpha(8, 1.5)
+    };
+    matches_reference(input, supersampled_args, supersampled_expected, &selected);
+
+    let direct_args = json!({
+        "ss": 1.0,
+        "darkstr": 0.4,
+        "brightstr": 0.9
+    });
+    let direct_expected = AlphaParams {
+        darkstr: 0.4,
+        brightstr: 0.9,
+        ..alpha(8, 1.0)
+    };
+    matches_reference(input, direct_args, direct_expected, &selected);
+}
+
+#[test]
+fn fine_non_multiple_of_16_with_contra_and_fallback_radii_match_reference() {
+    let input = frame(37, 29, FrameLayout::Grey, SampleFormat::U8, ChromaLocation::Left);
+    let selected = [true];
+
+    let contra_args = json!({
+        "contra": 0.5,
+        "darkstr": 0.7,
+        "brightstr": 1.1
+    });
+    let contra_expected = FineParams {
+        alpha: AlphaParams {
+            darkstr: 0.7,
+            brightstr: 1.1,
+            ..alpha(8, 1.5)
+        },
+        contra: 0.5,
+        ..fine(8)
+    };
+    matches(
+        "dehalo/fine",
+        input,
+        contra_args,
+        8,
+        &selected,
+        |codes, width, height| reference_fine_dehalo(codes, width, height, &contra_expected),
+    );
+
+    let fallback_args = json!({
+        "rx": 3.0,
+        "ry": 2.0,
+        "contra": 0.0
+    });
+    let fallback_expected = FineParams {
+        alpha: AlphaParams {
+            rx: 3.0,
+            ry: 2.0,
+            ..alpha(8, 1.5)
+        },
+        ..fine(8)
+    };
+    matches(
+        "dehalo/fine",
+        input,
+        fallback_args,
+        8,
+        &selected,
+        |codes, width, height| reference_fine_dehalo(codes, width, height, &fallback_expected),
+    );
+
+    let narrow = frame(2, 6, FrameLayout::Grey, SampleFormat::U8, ChromaLocation::Left);
+    let narrow_expected = fine(8);
+    matches(
+        "dehalo/fine",
+        narrow,
+        json!({}),
+        8,
+        &selected,
+        |codes, width, height| reference_fine_dehalo(codes, width, height, &narrow_expected),
+    );
+}

@@ -339,3 +339,133 @@ pub fn limit_ring_merge(
 
     launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct RingMaskLimitMerge2DPush {
+    width: u32,
+    height: u32,
+    thr: f32,
+    darkthr: f32,
+    elast: f32,
+    incedge: u32,
+    peak: f32,
+}
+
+/// The planes one fused Prewitt threshold + 3x3 median pass reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct PrewittThresholdMedianPlanes<'a> {
+    pub input: DevicePlane<'a>,
+    pub pm: DevicePlane<'a>,
+    pub pm_median: DevicePlane<'a>,
+}
+
+/// Computes Prewitt edges, thresholds into `pm`, and writes the 3x3 median into `pm_median` in one pass.
+pub fn prewitt_threshold_median_lds(
+    client: &GpuClient,
+    planes: PrewittThresholdMedianPlanes<'_>,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: bool,
+) -> Result<(), GpuError> {
+    let width = planes.pm.width();
+    let height = planes.pm.height();
+    let push = PrewittThresholdPush {
+        width,
+        height,
+        low,
+        high,
+        peak,
+        invert: u32::from(invert),
+    };
+    let bindings = [planes.input.range(), planes.pm.range(), planes.pm_median.range()];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::PREWITT_THRESHOLD_MEDIAN_LDS,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// The planes one fused `sharp == 1` contra-sharpen pass reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct ContraSharpenS1Planes<'a> {
+    pub input: DevicePlane<'a>,
+    pub min_blurred: DevicePlane<'a>,
+    pub output: DevicePlane<'a>,
+}
+
+/// Fuses 3x3 median, 3x3 binomial, differences, Repair mode 1, and `contra_limit` for `sharp == 1`.
+pub fn contra_sharpen_s1_lds(client: &GpuClient, planes: ContraSharpenS1Planes<'_>) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PlanePush { width, height };
+    let bindings = [
+        planes.input.range(),
+        planes.min_blurred.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::CONTRA_SHARPEN_S1_LDS,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// The planes one fused default ring-mask morphology and limit-ring-merge pass reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct RingMaskLimitMergePlanes<'a> {
+    pub input: DevicePlane<'a>,
+    pub repaired: DevicePlane<'a>,
+    pub fmask: DevicePlane<'a>,
+    pub output: DevicePlane<'a>,
+}
+
+/// Fuses outer `inflate(max(fmask))`, inner `min(inflate(fmask))`, and `limit_ring_merge` in one pass.
+pub fn ring_mask_limit_merge_lds(
+    client: &GpuClient,
+    planes: RingMaskLimitMergePlanes<'_>,
+    thr: f32,
+    darkthr: f32,
+    elast: f32,
+    incedge: bool,
+    peak: f32,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = RingMaskLimitMerge2DPush {
+        width,
+        height,
+        thr,
+        darkthr,
+        elast,
+        incedge: u32::from(incedge),
+        peak,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.repaired.range(),
+        planes.fmask.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::RING_MASK_LIMIT_MERGE_LDS,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}

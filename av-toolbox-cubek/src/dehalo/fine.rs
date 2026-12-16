@@ -1,6 +1,7 @@
 use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
+use super::PlanePush;
 use super::alpha::AlphaParams;
 use crate::DevicePlane;
 use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
@@ -418,6 +419,86 @@ pub fn repair1_contrasharpen(
     launch_2d(
         client,
         &dehalo_shaders::REPAIR1_CONTRASHARPEN,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Applies a single-pass 5x5 square or 21-tap octagon extreme in shared memory, optionally scaling input.
+pub fn extreme_5x5_lds(
+    client: &GpuClient,
+    planes: RampPlanes<'_>,
+    octagon: bool,
+    which: Extreme,
+    scale: Option<(f32, f32)>,
+) -> Result<(), GpuError> {
+    let width = planes.input.width();
+    let height = planes.input.height();
+    let (scaled, factor, peak) = match scale {
+        Some((factor, peak)) => (1u32, factor, peak),
+        None => (0u32, 1.0, 0.0),
+    };
+    let push = ScaledExtremePush {
+        width,
+        height,
+        factor,
+        peak,
+    };
+    let spec = [u32::from(octagon), u32::from(which == Extreme::Maximum), scaled];
+    let bindings = [planes.input.range(), planes.output.range()];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::EXTREME_5X5_LDS,
+        &spec,
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Applies the separable 5x5 `[1, 2, 3, 2, 1] / 9` shrink blur in one shared-memory pass.
+pub fn shrink_blur_5x5_lds(client: &GpuClient, planes: RampPlanes<'_>) -> Result<(), GpuError> {
+    let width = planes.input.width();
+    let height = planes.input.height();
+    let push = PlanePush { width, height };
+    let bindings = [planes.input.range(), planes.output.range()];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::SHRINK_BLUR_5X5_LDS,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Fuses double Repair mode 1 (`blurred` against `median_plane`, then against `first`) with `contrasharpen`.
+pub fn repair1_double_contra_lds(
+    client: &GpuClient,
+    planes: ContrastPlanes<'_>,
+    level: f32,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = RepairContrasharpenPush { width, height, level };
+    let bindings = [
+        planes.dehaloed.range(),
+        planes.blurred.range(),
+        planes.repaired.range(),
+        planes.clip.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::REPAIR1_DOUBLE_CONTRA_LDS,
         &[],
         &push,
         &bindings,

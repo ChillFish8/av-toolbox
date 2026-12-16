@@ -298,6 +298,47 @@ pub fn threshold_sample(value: f32, low: f32, high: f32, peak: f32, invert: u32)
     if invert == 1 { peak - clamped } else { clamped }
 }
 
+#[inline(always)]
+pub fn median_3x3_from_tile<const STRIDE: usize, const N: usize>(tile: &[f32; N], lx: u32, ly: u32) -> f32 {
+    let col = lx as usize;
+    let row = ly as usize;
+    let above = (row - 1) * STRIDE;
+    let mid = row * STRIDE;
+    let below = (row + 1) * STRIDE;
+
+    let mut v0 = unsafe { *tile.index_unchecked(above + col - 1) };
+    let mut v1 = unsafe { *tile.index_unchecked(above + col) };
+    let mut v2 = unsafe { *tile.index_unchecked(above + col + 1) };
+    let mut v3 = unsafe { *tile.index_unchecked(mid + col - 1) };
+    let mut v4 = unsafe { *tile.index_unchecked(mid + col) };
+    let mut v5 = unsafe { *tile.index_unchecked(mid + col + 1) };
+    let mut v6 = unsafe { *tile.index_unchecked(below + col - 1) };
+    let mut v7 = unsafe { *tile.index_unchecked(below + col) };
+    let mut v8 = unsafe { *tile.index_unchecked(below + col + 1) };
+
+    sort_pair(&mut v1, &mut v2);
+    sort_pair(&mut v4, &mut v5);
+    sort_pair(&mut v7, &mut v8);
+    sort_pair(&mut v0, &mut v1);
+    sort_pair(&mut v3, &mut v4);
+    sort_pair(&mut v6, &mut v7);
+    sort_pair(&mut v1, &mut v2);
+    sort_pair(&mut v4, &mut v5);
+    sort_pair(&mut v7, &mut v8);
+    sort_pair(&mut v0, &mut v3);
+    sort_pair(&mut v5, &mut v8);
+    sort_pair(&mut v4, &mut v7);
+    sort_pair(&mut v3, &mut v6);
+    sort_pair(&mut v1, &mut v4);
+    sort_pair(&mut v2, &mut v5);
+    sort_pair(&mut v4, &mut v7);
+    sort_pair(&mut v4, &mut v2);
+    sort_pair(&mut v6, &mut v4);
+    sort_pair(&mut v4, &mut v2);
+
+    v4
+}
+
 #[spirv(compute(threads(256, 1, 1)))]
 pub fn merge_masked(
     #[spirv(global_invocation_id)] global_id: UVec3,

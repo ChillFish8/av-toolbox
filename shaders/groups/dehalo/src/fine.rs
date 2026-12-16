@@ -4,7 +4,14 @@ use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::spirv;
 
-use super::common::{box_3x3_from_tile, load_tile_18x18, prewitt_4dir_from_tile, repair_mode1_from_tile};
+use super::common::{
+    PlanePush,
+    box_3x3_from_tile,
+    load_tile_18x18,
+    load_tile_20x20,
+    prewitt_4dir_from_tile,
+    repair_mode1_from_tile,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -431,6 +438,289 @@ pub fn repair1_contrasharpen(
     #[spirv(workgroup)] shared_first: &mut [f32; 18 * 18],
 ) {
     load_tile_18x18(first, push.width, push.height, wg_id, lid, shared_first);
+    workgroup_memory_barrier_with_group_sync();
+
+    if gid.x >= push.width || gid.y >= push.height {
+        return;
+    }
+
+    let slot = (gid.y * push.width + gid.x) as usize;
+    let smoothed = unsafe { *dehaloed.index_unchecked(slot) };
+    let blurred_value = unsafe { *blurred.index_unchecked(slot) };
+    let clip_value = unsafe { *clip.index_unchecked(slot) };
+    let repaired_value = repair_mode1_from_tile(
+        blurred_value,
+        shared_first,
+        lid.x + 1,
+        lid.y + 1,
+        gid.x,
+        gid.y,
+        push.width,
+        push.height,
+    );
+
+    let detail = (blurred_value - repaired_value) * 2.49 * push.level;
+    let removed = clip_value - smoothed;
+    let restored = if detail * removed < 0.0 {
+        0.0
+    } else if detail.abs() < removed.abs() {
+        detail
+    } else {
+        removed
+    };
+
+    unsafe {
+        *output.index_unchecked_mut(slot) = smoothed + restored;
+    }
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
+fn repair_mode1_from_tile_20x20(
+    clip_value: f32,
+    ref_tile: &[f32; 20 * 20],
+    lx: u32,
+    ly: u32,
+    gx: u32,
+    gy: u32,
+    width: u32,
+    height: u32,
+) -> f32 {
+    if gx == 0 || gy == 0 || gx + 1 == width || gy + 1 == height {
+        return clip_value;
+    }
+
+    let col = lx as usize;
+    let row = ly as usize;
+    let mut lowest = unsafe { *ref_tile.index_unchecked(row * 20 + col) };
+    let mut highest = lowest;
+
+    for step_y in 0..3usize {
+        let row_base = (row + step_y - 1) * 20;
+        for step_x in 0..3usize {
+            let neighbour = unsafe { *ref_tile.index_unchecked(row_base + col + step_x - 1) };
+            lowest = lowest.min(neighbour);
+            highest = highest.max(neighbour);
+        }
+    }
+
+    clip_value.clamp(lowest, highest)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup tile, spec constants, and storage buffers explicitly"
+)]
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn extreme_5x5_lds(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &ScaledExtremePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [f32; 20 * 20],
+    #[spirv(spec_constant(id = 0, default = 0))] octagon: u32,
+    #[spirv(spec_constant(id = 1, default = 0))] maximum: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] scaled: u32,
+) {
+    let base_x = (wg_id.x * 16) as i32 - 2;
+    let base_y = (wg_id.y * 16) as i32 - 2;
+    let local_index = lid.y * 16 + lid.x;
+
+    let first_row = local_index / 20;
+    let first_col = local_index % 20;
+    let first_x = mirror_index(base_x + first_col as i32, push.width);
+    let first_y = mirror_index(base_y + first_row as i32, push.height);
+    let first_raw = unsafe { *input.index_unchecked((first_y * push.width + first_x) as usize) };
+    let first_val = if scaled != 0 {
+        (first_raw * push.factor).clamp(0.0, push.peak)
+    } else {
+        first_raw
+    };
+    unsafe {
+        *shared_in.index_unchecked_mut(local_index as usize) = first_val;
+    }
+
+    let second = local_index + 256;
+    if second < 20 * 20 {
+        let second_row = second / 20;
+        let second_col = second % 20;
+        let second_x = mirror_index(base_x + second_col as i32, push.width);
+        let second_y = mirror_index(base_y + second_row as i32, push.height);
+        let second_raw = unsafe { *input.index_unchecked((second_y * push.width + second_x) as usize) };
+        let second_val = if scaled != 0 {
+            (second_raw * push.factor).clamp(0.0, push.peak)
+        } else {
+            second_raw
+        };
+        unsafe {
+            *shared_in.index_unchecked_mut(second as usize) = second_val;
+        }
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    if gid.x >= push.width || gid.y >= push.height {
+        return;
+    }
+
+    let col = lid.x as usize;
+    let row = lid.y as usize;
+    let mut best = unsafe { *shared_in.index_unchecked((row + 2) * 20 + (col + 2)) };
+
+    for step_y in 0..5usize {
+        let row_base = (row + step_y) * 20;
+        let edge_y = step_y == 0 || step_y == 4;
+        for step_x in 0..5usize {
+            let corner = edge_y && (step_x == 0 || step_x == 4);
+            if octagon == 0 || !corner {
+                let value = unsafe { *shared_in.index_unchecked(row_base + col + step_x) };
+                best = if maximum != 0 {
+                    best.max(value)
+                } else {
+                    best.min(value)
+                };
+            }
+        }
+    }
+
+    let slot = (gid.y * push.width + gid.x) as usize;
+    unsafe {
+        *output.index_unchecked_mut(slot) = best;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup tiles and storage buffers explicitly"
+)]
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn shrink_blur_5x5_lds(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &PlanePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [f32; 20 * 20],
+    #[spirv(workgroup)] shared_horiz: &mut [f32; 20 * 16],
+) {
+    load_tile_20x20(input, push.width, push.height, wg_id, lid, shared_in);
+    workgroup_memory_barrier_with_group_sync();
+
+    let col = lid.x as usize;
+    let row0 = lid.y as usize;
+    let base0 = row0 * 20 + col;
+    let s0 = unsafe { *shared_in.index_unchecked(base0) };
+    let s1 = unsafe { *shared_in.index_unchecked(base0 + 1) };
+    let s2 = unsafe { *shared_in.index_unchecked(base0 + 2) };
+    let s3 = unsafe { *shared_in.index_unchecked(base0 + 3) };
+    let s4 = unsafe { *shared_in.index_unchecked(base0 + 4) };
+    let h0 = (s0 + 2.0 * s1 + 3.0 * s2 + 2.0 * s3 + s4) * (1.0 / 9.0);
+    unsafe {
+        *shared_horiz.index_unchecked_mut(row0 * 16 + col) = h0;
+    }
+
+    if lid.y < 4 {
+        let row1 = (lid.y + 16) as usize;
+        let base1 = row1 * 20 + col;
+        let t0 = unsafe { *shared_in.index_unchecked(base1) };
+        let t1 = unsafe { *shared_in.index_unchecked(base1 + 1) };
+        let t2 = unsafe { *shared_in.index_unchecked(base1 + 2) };
+        let t3 = unsafe { *shared_in.index_unchecked(base1 + 3) };
+        let t4 = unsafe { *shared_in.index_unchecked(base1 + 4) };
+        let h1 = (t0 + 2.0 * t1 + 3.0 * t2 + 2.0 * t3 + t4) * (1.0 / 9.0);
+        unsafe {
+            *shared_horiz.index_unchecked_mut(row1 * 16 + col) = h1;
+        }
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    if gid.x >= push.width || gid.y >= push.height {
+        return;
+    }
+
+    let v0 = unsafe { *shared_horiz.index_unchecked(row0 * 16 + col) };
+    let v1 = unsafe { *shared_horiz.index_unchecked((row0 + 1) * 16 + col) };
+    let v2 = unsafe { *shared_horiz.index_unchecked((row0 + 2) * 16 + col) };
+    let v3 = unsafe { *shared_horiz.index_unchecked((row0 + 3) * 16 + col) };
+    let v4 = unsafe { *shared_horiz.index_unchecked((row0 + 4) * 16 + col) };
+    let result = (v0 + 2.0 * v1 + 3.0 * v2 + 2.0 * v3 + v4) * (1.0 / 9.0);
+
+    let slot = (gid.y * push.width + gid.x) as usize;
+    unsafe {
+        *output.index_unchecked_mut(slot) = result;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup tiles and storage buffers explicitly"
+)]
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn repair1_double_contra_lds(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &RepairContrasharpenPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] dehaloed: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] blurred: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] median_plane: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] clip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+    #[spirv(workgroup)] shared_median: &mut [f32; 20 * 20],
+    #[spirv(workgroup)] shared_first: &mut [f32; 18 * 18],
+) {
+    load_tile_20x20(median_plane, push.width, push.height, wg_id, lid, shared_median);
+    workgroup_memory_barrier_with_group_sync();
+
+    let base_x = (wg_id.x * 16) as i32 - 1;
+    let base_y = (wg_id.y * 16) as i32 - 1;
+    let local_index = lid.y * 16 + lid.x;
+
+    let first_row = local_index / 18;
+    let first_col = local_index % 18;
+    let first_x = mirror_index(base_x + first_col as i32, push.width);
+    let first_y = mirror_index(base_y + first_row as i32, push.height);
+    let first_blurred = unsafe { *blurred.index_unchecked((first_y * push.width + first_x) as usize) };
+    let first_val = repair_mode1_from_tile_20x20(
+        first_blurred,
+        shared_median,
+        first_col + 1,
+        first_row + 1,
+        first_x,
+        first_y,
+        push.width,
+        push.height,
+    );
+    unsafe {
+        *shared_first.index_unchecked_mut(local_index as usize) = first_val;
+    }
+
+    let second = local_index + 256;
+    if second < 18 * 18 {
+        let second_row = second / 18;
+        let second_col = second % 18;
+        let second_x = mirror_index(base_x + second_col as i32, push.width);
+        let second_y = mirror_index(base_y + second_row as i32, push.height);
+        let second_blurred = unsafe { *blurred.index_unchecked((second_y * push.width + second_x) as usize) };
+        let second_val = repair_mode1_from_tile_20x20(
+            second_blurred,
+            shared_median,
+            second_col + 1,
+            second_row + 1,
+            second_x,
+            second_y,
+            push.width,
+            push.height,
+        );
+        unsafe {
+            *shared_first.index_unchecked_mut(second as usize) = second_val;
+        }
+    }
+
     workgroup_memory_barrier_with_group_sync();
 
     if gid.x >= push.width || gid.y >= push.height {

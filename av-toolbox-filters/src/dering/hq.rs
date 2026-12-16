@@ -14,13 +14,17 @@ use av_toolbox_core::{
 use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::dehalo::dering::{
     ContraSharpenFusedPlanes,
+    ContraSharpenS1Planes,
     DeringParams,
     LimitRingMergePlanes,
+    PrewittThresholdMedianPlanes,
+    RingMaskLimitMergePlanes,
     contra_sharpen_fused,
+    contra_sharpen_s1_lds,
     limit_ring_merge,
-    prewitt_threshold,
+    prewitt_threshold_median_lds,
+    ring_mask_limit_merge_lds,
 };
-use av_toolbox_cubek::dehalo::fine::RampPlanes;
 use av_toolbox_cubek::hysteresis::{HysteresisPlanes, hysteresis};
 use av_toolbox_cubek::neighbourhood::{
     BinomialChain,
@@ -290,6 +294,16 @@ fn contra_sharpen(
     min_blurred: DevicePlane<'_>,
     output: DevicePlane<'_>,
 ) -> Result<(), GpuError> {
+    if sharp_chain.radius() == 1 {
+        let planes = ContraSharpenS1Planes {
+            input,
+            min_blurred,
+            output,
+        };
+
+        return contra_sharpen_s1_lds(client, planes);
+    }
+
     let width = input.width();
     let height = input.height();
 
@@ -409,25 +423,41 @@ fn hq_dering(
     };
 
     let pm = Scratch::new::<f32>(context, width, height);
-    let pm_plane = pm.plane();
-    let floor = params.scale(params.mthr);
-    let pm_planes = RampPlanes {
-        input,
-        output: pm_plane,
-    };
-    prewitt_threshold(client, pm_planes, floor, f32::MAX, peak, false)?;
-
     let pm_median = Scratch::new::<f32>(context, width, height);
+    let pm_plane = pm.plane();
     let pm_median_plane = pm_median.plane();
-    let pm_median_planes = NeighbourPlanes {
-        input: pm_plane,
-        output: pm_median_plane,
+    let floor = params.scale(params.mthr);
+    let pm_planes = PrewittThresholdMedianPlanes {
+        input,
+        pm: pm_plane,
+        pm_median: pm_median_plane,
     };
-    median(client, pm_median_planes, 1)?;
+    prewitt_threshold_median_lds(client, pm_planes, floor, f32::MAX, peak, false)?;
 
     let fmask = Scratch::new::<f32>(context, width, height);
     let fmask_plane = fmask.plane();
     ring_edges(client, context, pm_median_plane, pm_plane, fmask_plane, peak)?;
+
+    let thr = params.scale(params.thr);
+    let darkthr = params.scale(params.darkthr);
+    if params.mrad == 1 && params.msmooth == 1 && params.minp == 1 {
+        let fused_planes = RingMaskLimitMergePlanes {
+            input,
+            repaired: repaired_plane,
+            fmask: fmask_plane,
+            output,
+        };
+
+        return ring_mask_limit_merge_lds(
+            client,
+            fused_planes,
+            thr,
+            darkthr,
+            params.elast,
+            params.incedge,
+            peak,
+        );
+    }
 
     let outer_scratch = if params.mrad > 0 || params.msmooth > 0 {
         Some(Scratch::new::<f32>(context, width, height))
@@ -461,8 +491,6 @@ fn hq_dering(
         None => fmask_plane,
     };
 
-    let thr = params.scale(params.thr);
-    let darkthr = params.scale(params.darkthr);
     let merge_planes = LimitRingMergePlanes {
         input,
         repaired: repaired_plane,
