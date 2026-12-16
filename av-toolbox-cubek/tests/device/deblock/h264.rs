@@ -368,3 +368,48 @@ fn two_regions_of_one_plane_take_their_own_thresholds() {
     );
     assert_ne!(together[0], together[1], "both thresholds deblocked alike");
 }
+
+#[test]
+fn multi_supertile_seams_match_the_reference_across_sample_kinds() {
+    for samples in [
+        MatrixSamples::U8,
+        MatrixSamples::U16 { bits: 10 },
+        MatrixSamples::F32,
+    ] {
+        let frame = TestFrame::blocky(136, 136, None, samples);
+        let frame_thresholds = thresholds(51, 0, 0, samples);
+        let expected = frame.reference(frame_thresholds);
+
+        let found = deblocked(&frame, frame_thresholds);
+
+        let label = format!("136x136 {samples:?}");
+        assert_h264_plane(&found[0], &expected[0], 136, samples, &label);
+        assert_ne!(found[0], frame.values[0], "{label} came back unchanged");
+    }
+}
+
+#[test]
+fn tiny_and_narrow_planes_match_the_reference() {
+    for (width, height) in [(8, 8), (16, 16), (16, 200), (200, 16)] {
+        let frame = TestFrame::blocky(width, height, None, MatrixSamples::U8);
+        let frame_thresholds = thresholds(51, 0, 0, MatrixSamples::U8);
+        let expected = frame.reference(frame_thresholds);
+
+        let found = deblocked(&frame, frame_thresholds);
+
+        let label = format!("{width}x{height} U8");
+        assert_h264_plane(&found[0], &expected[0], width, MatrixSamples::U8, &label);
+    }
+}
+
+#[test]
+fn mixed_supertile_420_frame_with_narrow_chroma_matches_the_reference() {
+    let frame = TestFrame::blocky(120, 120, Some((1, 1)), MatrixSamples::U8);
+    let frame_thresholds = thresholds(45, 0, 0, MatrixSamples::U8);
+    let expected = frame.reference(frame_thresholds);
+
+    let found = deblocked(&frame, frame_thresholds);
+
+    assert_eq!(found, expected, "120x120 4:2:0");
+    assert_ne!(found, frame.values);
+}

@@ -30,7 +30,7 @@ pub const H264_CROP: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x6e686e0a014fa61b,
+    source_hash: 0xaed37cff67b98afb,
 };
 
 pub const H264_PAD: KernelEntry = KernelEntry {
@@ -50,37 +50,37 @@ pub const H264_PAD: KernelEntry = KernelEntry {
     spec_ids: &[0],
     bindings: &[0, 1],
     writable_bindings: 0x00000002,
-    push_bytes: 24,
-    workgroup: [256, 1, 1],
+    push_bytes: 20,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x4a46f912545bd5e2,
+    source_hash: 0x0b614861d9db922b,
 };
 
-pub const H264_WAVEFRONT: KernelEntry = KernelEntry {
-    name: "h264_wavefront",
+pub const H264_SUPERTILE_WAVEFRONT: KernelEntry = KernelEntry {
+    name: "h264_supertile_wavefront",
     #[cfg(feature = "vulkan")]
-    entry: "h264::h264_wavefront",
+    entry: "h264::h264_supertile_wavefront",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/deblock/h264_wavefront.spv.zst"),
+    spirv: include_bytes!("../../shaders/deblock/h264_supertile_wavefront.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "h264_h264_wavefront",
+    msl_entry: "h264_h264_supertile_wavefront",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/deblock/h264_wavefront.msl.zst"),
+    msl: include_bytes!("../../shaders/deblock/h264_supertile_wavefront.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[0],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000001,
-    push_bytes: 4,
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x00000009,
+    push_bytes: 20,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x4f8742f85556280b,
+    source_hash: 0x211f445c19a66f7b,
 };
 
 pub const PP7_FLOAT: KernelEntry = KernelEntry {
@@ -161,7 +161,7 @@ pub const QED_INTERIORS: KernelEntry = KernelEntry {
 pub const ALL: &[&KernelEntry] = &[
     &H264_CROP,
     &H264_PAD,
-    &H264_WAVEFRONT,
+    &H264_SUPERTILE_WAVEFRONT,
     &PP7_FLOAT,
     &PP7_INTEGER,
     &QED_INTERIORS,

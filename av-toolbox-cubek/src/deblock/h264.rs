@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
@@ -126,6 +128,53 @@ pub fn padded_frame(width: u32, height: u32) -> (u32, u32) {
 /// its alpha, beta, c0 and c1.
 const REGION_VALUES: usize = 7;
 
+const SUPER_W_BLOCKS: i32 = 16;
+const SUPER_H_BLOCKS: i32 = 8;
+const MAX_PERSISTENT_WORKGROUPS: u32 = 32;
+
+fn super_tile_grid(width: u32, height: u32) -> (i32, i32) {
+    let across = (width / 4) as i32;
+    let down = (height / 4) as i32;
+    let tiles_y = (down + SUPER_H_BLOCKS - 1) / SUPER_H_BLOCKS;
+    let max_skew = (down - 1).min(SUPER_H_BLOCKS - 1);
+    let tiles_x = (across + max_skew + SUPER_W_BLOCKS - 1) / SUPER_W_BLOCKS;
+
+    (tiles_x, tiles_y)
+}
+
+fn build_super_tile_schedule(regions: &[PlaneRegion]) -> (Vec<u32>, u32) {
+    let mut grids = Vec::with_capacity(regions.len());
+    let mut schedule = Vec::with_capacity(regions.len());
+    let mut ready_base = 1u32;
+    let mut max_super_steps = 0i32;
+
+    for region in regions {
+        let (tiles_x, tiles_y) = super_tile_grid(region.width, region.height);
+        let steps = tiles_x + 2 * tiles_y - 2;
+        max_super_steps = max_super_steps.max(steps);
+        schedule.push(ready_base);
+        ready_base += (tiles_x * tiles_y) as u32;
+        grids.push((tiles_x, tiles_y));
+    }
+
+    let total_tiles = ready_base - 1;
+    schedule.reserve(total_tiles as usize);
+
+    for step in 0..max_super_steps {
+        for (plane_idx, &(tiles_x, tiles_y)) in grids.iter().enumerate() {
+            let first_tile_row = ((step - tiles_x + 2) / 2).max(0);
+            let last_tile_row = (step / 2).min(tiles_y - 1);
+            for tile_row in first_tile_row..=last_tile_row {
+                let tile_col = step - 2 * tile_row;
+                let packed = ((plane_idx as u32) << 24) | ((tile_row as u32) << 12) | (tile_col as u32);
+                schedule.push(packed);
+            }
+        }
+    }
+
+    (schedule, total_tiles)
+}
+
 /// Where one padded plane sits in the scratch, in samples, and its padded size.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 struct PlaneRegion {
@@ -190,6 +239,11 @@ pub struct DeblockLayout {
     regions: Vec<PlaneRegion>,
     thresholds: Vec<Thresholds>,
     values: GpuBuffer,
+    schedule: GpuBuffer,
+    state: GpuBuffer,
+    total_tiles: u32,
+    workgroups: u32,
+    frame_counter: AtomicU32,
 }
 
 impl DeblockLayout {
@@ -231,11 +285,21 @@ pub fn upload_layout(client: &GpuClient, planes: &[LayoutPlane]) -> Result<Deblo
         .flat_map(|(region, plane_thresholds)| region_values(*region, *plane_thresholds))
         .collect();
     let values = client.upload_read_only(&flattened)?;
+    let (schedule_words, total_tiles) = build_super_tile_schedule(&regions);
+    let workgroups = total_tiles.min(MAX_PERSISTENT_WORKGROUPS);
+    let schedule = client.upload_read_only(&schedule_words)?;
+    let zero_state = vec![0u32; 1 + total_tiles as usize];
+    let state = client.upload(&zero_state)?;
 
     Ok(DeblockLayout {
         regions,
         thresholds,
         values,
+        schedule,
+        state,
+        total_tiles,
+        workgroups,
+        frame_counter: AtomicU32::new(0),
     })
 }
 
@@ -249,18 +313,21 @@ pub struct DeblockPlanes<'a> {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct H264PadPush {
-    padded_samples: u32,
-    row_stride: u32,
     input_width: u32,
     input_height: u32,
     offset: u32,
     padded_width: u32,
+    padded_height: u32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct H264WavefrontPush {
+struct H264SuperTilePush {
     peak: f32,
+    ticket_base: u32,
+    total_tiles: u32,
+    epoch: u32,
+    num_planes: u32,
 }
 
 #[repr(C)]
@@ -371,16 +438,15 @@ fn launch_pad(
     region: PlaneRegion,
     sample_kind: u32,
 ) -> Result<(), GpuError> {
-    let padded_samples = region.samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(padded_samples, shaders::H264_PAD.workgroup[0], max_workgroups);
+    let groups_x = region.width.div_ceil(shaders::H264_PAD.workgroup[0]);
+    let groups_y = region.height.div_ceil(shaders::H264_PAD.workgroup[1]);
+    let groups = [groups_x, groups_y, 1];
     let push = H264PadPush {
-        padded_samples: padded_samples as u32,
-        row_stride,
         input_width: input.width(),
         input_height: input.height(),
         offset: region.offset,
         padded_width: region.width,
+        padded_height: region.height,
     };
     let spec = [sample_kind];
     let bindings = [input.range(), scratch.whole()];
@@ -395,13 +461,34 @@ fn launch_wavefront(
     peak: f32,
     is_float: u32,
 ) -> Result<(), GpuError> {
-    let planes = layout.regions.len() as u32;
-    let groups = [planes, 1, 1];
-    let push = H264WavefrontPush { peak };
+    let frame = layout.frame_counter.fetch_add(1, Ordering::Relaxed);
+    let ticket_stride = layout.total_tiles + layout.workgroups;
+    let ticket_base = frame.wrapping_mul(ticket_stride);
+    let epoch = (frame % (u32::MAX - 1)) + 1;
+    let groups = [layout.workgroups, 1, 1];
+    let push = H264SuperTilePush {
+        peak,
+        ticket_base,
+        total_tiles: layout.total_tiles,
+        epoch,
+        num_planes: layout.regions.len() as u32,
+    };
     let spec = [is_float];
-    let bindings = [scratch.whole(), layout.values.whole()];
+    let bindings = [
+        scratch.whole(),
+        layout.values.whole(),
+        layout.schedule.whole(),
+        layout.state.whole(),
+    ];
 
-    launch_groups(client, &shaders::H264_WAVEFRONT, &spec, &push, &bindings, groups)
+    launch_groups(
+        client,
+        &shaders::H264_SUPERTILE_WAVEFRONT,
+        &spec,
+        &push,
+        &bindings,
+        groups,
+    )
 }
 
 fn launch_crop(
