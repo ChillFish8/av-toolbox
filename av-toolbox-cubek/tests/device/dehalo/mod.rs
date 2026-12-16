@@ -9,7 +9,7 @@ use av_toolbox_cubek::testing::reference_merge_masked;
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 /// Six busy planes of `width` by `height`, each shifted so they differ.
 fn six_planes(width: u32, height: u32) -> Vec<Vec<f32>> {
@@ -86,8 +86,6 @@ impl BuildTask for Difference {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.first.len() * size_of::<f32>();
 
         let first = upload_f32(client, &self.first);
@@ -99,7 +97,7 @@ impl BuildTask for Difference {
             output: plane(&output, self.width, self.height),
         };
 
-        difference(client, &sizing, planes);
+        difference(client, planes).expect("difference should dispatch");
 
         read_f32(client, &output)
     }
@@ -148,8 +146,6 @@ impl BuildTask for Merge {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = self.clip.len() * size_of::<f32>();
 
         let clip = upload_f32(client, &self.clip);
@@ -163,7 +159,7 @@ impl BuildTask for Merge {
             output: plane(&output, self.width, self.height),
         };
 
-        merge_masked(client, &sizing, planes, self.peak);
+        merge_masked(client, planes, self.peak).expect("merge_masked should dispatch");
 
         read_f32(client, &output)
     }

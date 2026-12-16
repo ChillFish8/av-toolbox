@@ -1,5 +1,4 @@
-use super::dpir::reference_mirror;
-use super::{assert_same_plane, decode_samples, encode_samples, largest_difference};
+use super::{assert_same_plane, decode_samples, encode_samples, largest_difference, reference_mirror};
 use crate::deblock::h264::{Thresholds, padded_frame, thresholds};
 use crate::matrix::MatrixSamples;
 
@@ -276,19 +275,19 @@ pub fn reference_h264(plane: H264Plane<'_>, samples: MatrixSamples, thresholds: 
 
 /// `plane` grown to its padded size, each new sample mirrored back with the edge sample repeated.
 fn mirror_padded(plane: H264Plane<'_>) -> Vec<f64> {
-    let width = i64::from(plane.width);
-    let height = i64::from(plane.height);
+    let width = plane.width as i32;
+    let height = plane.height as i32;
     let padded_samples = plane.padded_width as usize * plane.padded_height as usize;
     let mut padded = Vec::with_capacity(padded_samples);
 
-    for row in 0..i64::from(plane.padded_height) {
+    for row in 0..plane.padded_height as i32 {
         let source_row = reference_mirror(row, height);
 
-        for column in 0..i64::from(plane.padded_width) {
+        for column in 0..plane.padded_width as i32 {
             let source_column = reference_mirror(column, width);
-            let index = source_row * width + source_column;
+            let index = source_row as usize * plane.width as usize + source_column as usize;
 
-            padded.push(plane.values[index as usize]);
+            padded.push(plane.values[index]);
         }
     }
 

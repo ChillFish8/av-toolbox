@@ -1,4 +1,4 @@
-use av_denoise_core::{GrainChunk, SceneGrain};
+use av_denoise_core::{GrainChunk, GrainChunks, SceneGrain};
 use av_toolbox_core::{ArtefactData, ArtefactPiece};
 use serde_json::json;
 
@@ -7,12 +7,17 @@ use crate::denoise::avd::grain::{GRAIN_TABLE, GrainLog, GrainPiece, joined_scene
 fn measured_chunk(frames: u32) -> GrainChunk {
     let mut chunk = GrainChunk::empty();
     chunk.frames = frames;
-    chunk.source_hist[3] = 5;
-    chunk.kept_hist[7] = 2;
-    chunk.autocov[0] = 0.1 + 0.2;
-    chunk.pixels[1] = 1.0 / 3.0;
+    chunk.frame_tables = vec![5.0, 2.0, 0.3];
+    chunk.frame_records = vec![1.0 / 3.0];
 
     chunk
+}
+
+fn luma_chunks(chunks: Vec<GrainChunk>) -> GrainChunks {
+    GrainChunks {
+        luma: chunks,
+        chroma: Vec::new(),
+    }
 }
 
 fn piece_of(frame_rate: (u64, u64), scenes: &[SceneGrain]) -> ArtefactPiece {
@@ -30,6 +35,7 @@ fn a_piece_round_trips_through_json_to_the_same_chunks() {
     let scenes = vec![SceneGrain {
         first_frame: 48,
         chunks: vec![measured_chunk(24), measured_chunk(6)],
+        chroma_chunks: Vec::new(),
     }];
     let piece = piece_of((24000, 1001), &scenes);
 
@@ -57,10 +63,12 @@ fn the_merge_joins_the_scenes_of_every_piece() {
     let later = vec![SceneGrain {
         first_frame: 30,
         chunks: vec![measured_chunk(24)],
+        chroma_chunks: Vec::new(),
     }];
     let earlier = vec![SceneGrain {
         first_frame: 0,
         chunks: vec![measured_chunk(24)],
+        chroma_chunks: Vec::new(),
     }];
     let pieces = vec![piece_of((25, 1), &later), piece_of((25, 1), &earlier)];
 
@@ -120,7 +128,7 @@ fn a_scene_starts_at_the_first_frame_seen() {
     log.restart();
     log.saw(12);
     log.saw(13);
-    log.keep(vec![measured_chunk(2)]);
+    log.keep(luma_chunks(vec![measured_chunk(2)]));
     let artefact = log.take_piece().expect("encodes");
     let piece = ArtefactPiece {
         chunk: Some(1),
@@ -138,7 +146,7 @@ fn a_stream_with_no_chunks_keeps_no_scene() {
 
     log.restart();
     log.saw(0);
-    log.keep(Vec::new());
+    log.keep(GrainChunks::default());
     let artefact = log.take_piece().expect("encodes");
 
     assert_eq!(
@@ -153,7 +161,7 @@ fn taking_a_piece_empties_the_log() {
 
     log.restart();
     log.saw(0);
-    log.keep(vec![measured_chunk(2)]);
+    log.keep(luma_chunks(vec![measured_chunk(2)]));
     log.take_piece().expect("encodes");
     let second = log.take_piece().expect("encodes");
 
@@ -169,10 +177,10 @@ fn a_restart_starts_a_new_scene_at_its_own_first_frame() {
 
     log.restart();
     log.saw(0);
-    log.keep(vec![measured_chunk(2)]);
+    log.keep(luma_chunks(vec![measured_chunk(2)]));
     log.restart();
     log.saw(30);
-    log.keep(vec![measured_chunk(2)]);
+    log.keep(luma_chunks(vec![measured_chunk(2)]));
     let artefact = log.take_piece().expect("encodes");
     let piece = ArtefactPiece {
         chunk: None,
@@ -187,10 +195,11 @@ fn a_restart_starts_a_new_scene_at_its_own_first_frame() {
 #[test]
 fn a_piece_with_a_non_finite_statistic_is_refused() {
     let mut chunk = measured_chunk(24);
-    chunk.autocov[0] = f64::NAN;
+    chunk.frame_records[0] = f64::NAN;
     let scenes = vec![SceneGrain {
         first_frame: 0,
         chunks: vec![chunk],
+        chroma_chunks: Vec::new(),
     }];
     let grain = GrainPiece::new((25, 1), &scenes);
 

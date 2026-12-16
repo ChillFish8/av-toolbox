@@ -228,8 +228,8 @@ impl<'a> Field<'a> {
     fn inverted(&self) -> Self {
         let mut flipped = Self::empty(self.gaussian);
 
-        for index in 0..TILE_SAMPLES {
-            if !self.set[index] {
+        for (index, &is_set) in self.set.iter().enumerate() {
+            if !is_set {
                 flipped.toggle(index, true);
             }
         }

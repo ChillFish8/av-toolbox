@@ -18,7 +18,6 @@ use av_toolbox_gpu::{
     Capabilities,
     Channel,
     ChromaLocation,
-    Client,
     ColourInfo,
     DeviceSide,
     FormatSet,
@@ -28,6 +27,7 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -42,9 +42,9 @@ use serde::Deserialize;
 
 use crate::checks::accepts_integer_or_f32_frames;
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::resize::{KernelChoice, samples_between};
 use crate::scratch::device_plane;
-use crate::sizing::Sizing;
 
 const STAGE: &str = "resample/chroma";
 
@@ -375,8 +375,8 @@ impl FilterDefinition for Chroma {
         let client = context.client().clone();
         let across_taps = taps(axes.width, axes.across.0, axes.across.1, &kernel);
         let down_taps = taps(axes.height, axes.down.0, axes.down.1, &kernel);
-        let across = upload(&client, &across_taps);
-        let down = upload(&client, &down_taps);
+        let across = upload(&client, &across_taps).map_err(|error| gpu_error(STAGE, error))?;
+        let down = upload(&client, &down_taps).map_err(|error| gpu_error(STAGE, error))?;
         let samples = samples_between(&input, output.sample, true);
         let luma_codes = if input.sample == output.sample {
             None
@@ -404,7 +404,7 @@ impl FilterDefinition for Chroma {
 ///
 /// The luma plane is shared, or converted when the output's sample differs from the input's.
 struct ChromaResampler {
-    client: Client,
+    client: GpuClient,
     output: FrameFormat,
     target: Subsampling,
     axes: ChromaAxes,
@@ -438,53 +438,34 @@ impl ChromaResampler {
             return Err(missing_channel());
         };
 
-        let sizing = Sizing(context);
+        let source_plane = device_plane(luma);
+        let target_plane = device_plane(output);
 
-        // Safety: the luma plane is read with its own sample format as the element type.
-        let source_plane = unsafe { device_plane(luma) };
-
-        // Safety: the output plane is written with the output's sample format as the element type.
-        let target_plane = unsafe { device_plane(output) };
-
-        codes.convert(&self.client, &sizing, source_plane, target_plane, Channel::Y);
+        codes
+            .convert(&self.client, source_plane, target_plane, Channel::Y)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok(output.clone())
     }
 
-    fn resize(&self, context: &FrameContext, input: &Plane, output: &Plane) {
-        let (in_width, in_height) = input.dimensions();
-        let (out_width, out_height) = output.dimensions();
+    fn resize(&self, context: &FrameContext, input: &Plane, output: &Plane) -> Result<(), StageError> {
+        let (_, in_height) = input.dimensions();
+        let (out_width, _) = output.dimensions();
         let scratch_bytes = out_width as usize * in_height as usize * size_of::<f32>();
         let scratch = context.scratch(scratch_bytes);
 
-        let input_handle = input.buffer().handle();
-        let scratch_handle = scratch.handle();
-        let output_handle = output.buffer().handle();
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let input_plane = unsafe { DevicePlane::new(input_handle, in_width, in_height) };
-
-        // Safety: the scratch was sized for exactly `out_width * in_height` f32 samples.
-        let scratch_plane = unsafe { DevicePlane::new(scratch_handle, out_width, in_height) };
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let output_plane = unsafe { DevicePlane::new(output_handle, out_width, out_height) };
+        let input_plane = DevicePlane::from_plane(input);
+        let scratch_plane = DevicePlane::new(scratch.as_range(), out_width, in_height);
+        let output_plane = DevicePlane::from_plane(output);
 
         let planes = ResizePlanes {
             input: input_plane,
             scratch: scratch_plane,
             output: output_plane,
         };
-        let sizing = Sizing(context);
 
-        apply(
-            &self.client,
-            &sizing,
-            planes,
-            &self.across,
-            &self.down,
-            self.samples,
-        );
+        apply(&self.client, planes, &self.across, &self.down, self.samples)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 
@@ -546,8 +527,8 @@ impl Filter for ChromaResampler {
             None => luma,
         };
 
-        self.resize(context, &input_u, &output_u);
-        self.resize(context, &input_v, &output_v);
+        self.resize(context, &input_u, &output_u)?;
+        self.resize(context, &input_v, &output_v)?;
 
         let planes = vec![luma, output_u, output_v];
         let output = Frame::from_planes(self.output, planes, meta).map_err(bad_frame)?;

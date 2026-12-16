@@ -40,9 +40,9 @@ fn capabilities() -> Capabilities {
     Capabilities::builder(any_accelerator())
         .storable(every)
         .computable(every)
-        .plane_size(32, 32)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
+        .subgroup_size(32)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
         .build()
 }
 
@@ -862,9 +862,9 @@ fn a_stage_falls_back_when_the_device_cannot_compute_its_preference() {
     let capabilities = Capabilities::builder(any_accelerator())
         .storable([ElementType::F32, ElementType::U16])
         .computable([ElementType::F32])
-        .plane_size(32, 32)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
+        .subgroup_size(32)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
         .build();
 
     let registry = testing::registry();

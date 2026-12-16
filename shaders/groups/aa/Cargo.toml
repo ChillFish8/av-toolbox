@@ -1,0 +1,23 @@
+[package]
+name = "av-toolbox-shaders-aa"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["dylib", "lib"]
+
+[features]
+default = ["common", "eedi2", "eedi3", "sangnom"]
+common = []
+eedi2 = []
+eedi3 = []
+sangnom = []
+
+[dependencies]
+spirv-std.workspace = true
+av-toolbox-shader-common = { path = "../../shader-common" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }

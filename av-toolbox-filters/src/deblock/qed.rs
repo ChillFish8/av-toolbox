@@ -32,7 +32,6 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
@@ -41,6 +40,7 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -55,10 +55,10 @@ use super::h264::padded_sizes;
 use super::planes::{channel_shares, plane_like};
 use crate::bits::sample_kind;
 use crate::checks::{accepts_integer_or_f32_frames, between_i32};
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::scratch::{Scratch, device_plane};
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 pub(crate) const STAGE: &str = "deblock/qed";
 
@@ -384,8 +384,9 @@ impl FilterDefinition for Qed {
 
         let client = context.client().clone();
         let planes = layout_planes(&input, &deblocking);
-        let layout = upload_layout(&client, &planes);
-        let table = upload_change_table(&client, deblocking.samples);
+        let layout = upload_layout(&client, &planes).map_err(|error| gpu_error(STAGE, error))?;
+        let table =
+            upload_change_table(&client, deblocking.samples).map_err(|error| gpu_error(STAGE, error))?;
         let lowpass = lowpass_sizes(&input);
         let deblocker = QedDeblocker {
             client,
@@ -411,7 +412,7 @@ struct PlaneWork<'a> {
 /// Runs both passes of every selected plane in one deblock, then the low-pass into each QED plane's interior,
 /// with the layout and the change table uploaded at build.
 struct QedDeblocker {
-    client: Client,
+    client: GpuClient,
     format: FrameFormat,
     deblocking: QedDeblocking,
     layout: DeblockLayout,
@@ -457,7 +458,7 @@ impl QedDeblocker {
     /// One deblock runs every pass the planes need, the normal pass of a QED plane cropped into its target
     /// and its strong pass into a scratch plane. Then one QED launch per QED plane overwrites the target's
     /// interior.
-    fn deblock_planes(&self, context: &FrameContext, work: &[PlaneWork<'_>]) {
+    fn deblock_planes(&self, context: &FrameContext, work: &[PlaneWork<'_>]) -> Result<(), StageError> {
         let samples = self.deblocking.samples;
         let strong_planes: Vec<Option<Scratch>> =
             work.iter().map(|item| self.strong_plane(context, item)).collect();
@@ -465,12 +466,8 @@ impl QedDeblocker {
         let mut outputs = Vec::with_capacity(self.layout_regions());
 
         for (item, strong) in work.iter().zip(&strong_planes) {
-            // Safety: the source is a plane of the clip's format, whose sample type is the element `deblock`
-            // reads for `samples`.
-            let source = unsafe { device_plane(item.source) };
-
-            // Safety: as above, for a plane of a frame allocated in the clip's format.
-            let target = unsafe { device_plane(&item.target) };
+            let source = device_plane(item.source);
+            let target = device_plane(&item.target);
 
             inputs.push(source);
             outputs.push(target);
@@ -487,27 +484,17 @@ impl QedDeblocker {
         };
         let bytes = self.layout.bytes();
         let scratch = context.scratch(bytes);
-        let sizing = Sizing(context);
 
-        deblock(
-            &self.client,
-            &sizing,
-            planes,
-            scratch.handle(),
-            &self.layout,
-            samples,
-        );
+        deblock(&self.client, planes, scratch.gpu_buffer(), &self.layout, samples)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         for (item, strong) in work.iter().zip(&strong_planes) {
             let Some(strong_scratch) = strong else {
                 continue;
             };
 
-            // Safety: as above.
-            let source = unsafe { device_plane(item.source) };
-
-            // Safety: as above.
-            let output = unsafe { device_plane(&item.target) };
+            let source = device_plane(item.source);
+            let output = device_plane(&item.target);
 
             let qed_planes = QedPlanes {
                 source,
@@ -516,15 +503,11 @@ impl QedDeblocker {
             };
             let lowpass_size = self.lowpass[item.index];
 
-            qed_interiors(
-                &self.client,
-                &sizing,
-                qed_planes,
-                lowpass_size,
-                &self.table,
-                samples,
-            );
+            qed_interiors(&self.client, qed_planes, lowpass_size, &self.table, samples)
+                .map_err(|error| gpu_error(STAGE, error))?;
         }
+
+        Ok(())
     }
 
     /// How many regions the layout holds, two for a QED plane and one for a plane taking one pass.
@@ -574,7 +557,7 @@ impl Filter for QedDeblocker {
             });
         }
 
-        self.deblock_planes(context, &work);
+        self.deblock_planes(context, &work)?;
 
         match Frame::from_planes(self.format, planes, meta) {
             Ok(frame) => Ok(vec![frame]),

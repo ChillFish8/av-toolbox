@@ -1,10 +1,10 @@
 use super::bilateral::clamped_index;
-use super::edges::prewitt_gradients;
 use super::resize::reference_resize_float;
 use super::{
     Eedi3Antialias,
     Eedi3Clips,
     Eedi3Parameters,
+    prewitt_gradients,
     reference_artcnn,
     reference_bilateral,
     reference_clamped_merge,
@@ -215,7 +215,7 @@ pub(super) enum HorizontalSclip {
     /// The transposed supersampled luma.
     Supersampled,
     /// The horizontal pass's own input.
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "constructed by based unit tests"))]
     PassInput,
 }
 

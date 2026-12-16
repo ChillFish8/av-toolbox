@@ -16,9 +16,8 @@ use av_toolbox_cubek::testing::{
     reference_qed,
     reference_qed_plane,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, plane, read_u8, upload_u8};
+use crate::support::{backend, plane, read_u8, upload_u8};
 
 /// The byte every guard byte past the plane holds.
 const GUARD: u8 = 0xA5;
@@ -41,17 +40,18 @@ struct Interiors {
     guard_bytes: usize,
 }
 
-impl BuildTask for Interiors {
-    type Output = Vec<u8>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let table = upload_change_table(client, self.table_samples);
+impl Interiors {
+    fn run(self) -> Vec<u8> {
+        let backend = backend();
+        let client = backend.client();
+        let table =
+            upload_change_table(client, self.table_samples).expect("change table upload should succeed");
         let source = upload_u8(client, &self.source);
         let strong = upload_u8(client, &self.strong);
         let guard = std::iter::repeat_n(GUARD, self.guard_bytes);
         let mut starting = self.normal;
         starting.extend(guard);
+        let starting_bytes = starting.len();
         let output = upload_u8(client, &starting);
 
         let (strong_width, strong_height) = self.strong_size;
@@ -60,11 +60,11 @@ impl BuildTask for Interiors {
             strong: plane(&strong, strong_width, strong_height),
             output: plane(&output, self.width, self.height),
         };
-        let sizing = Sizing(build.frame_context());
 
-        qed_interiors(client, &sizing, planes, self.lowpass_size, &table, self.samples);
+        qed_interiors(client, planes, self.lowpass_size, &table, self.samples)
+            .expect("qed_interiors should succeed");
 
-        read_u8(client, &output)
+        read_u8(client, &output, starting_bytes)
     }
 }
 
@@ -91,7 +91,7 @@ fn task(plane: QedPlane<'_>, samples: MatrixSamples) -> Interiors {
 /// `plane`'s output from the device, as code values.
 fn on_device(plane: QedPlane<'_>, samples: MatrixSamples) -> Vec<f64> {
     let run = task(plane, samples);
-    let written = backend().build(run);
+    let written = run.run();
 
     decode_samples(&written, samples)
 }
@@ -265,7 +265,7 @@ fn writes_stay_inside_the_plane() {
     let mut run = task(plane, samples);
     run.guard_bytes = 64;
 
-    let written = backend().build(run);
+    let written = run.run();
 
     let (inside, past) = written.split_at(70 * 46);
     let found = decode_samples(inside, samples);
@@ -306,7 +306,7 @@ fn a_change_table_for_other_samples_is_refused() {
     let mut run = task(frame.plane(), samples);
     run.table_samples = MatrixSamples::U8;
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn a_strong_plane_of_another_size_is_refused() {
     let mut run = task(frame.plane(), samples);
     run.strong_size = (15, 16);
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -328,5 +328,5 @@ fn a_lowpass_size_smaller_than_the_plane_is_refused() {
     let mut run = task(frame.plane(), samples);
     run.lowpass_size = (16, 8);
 
-    backend().build(run);
+    run.run();
 }

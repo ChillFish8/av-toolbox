@@ -20,10 +20,9 @@ use av_toolbox_cubek::testing::{
     reference_degrain,
     reference_scene_changed,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::motion::{CHROMA, DevicePyramid, read_field};
-use crate::support::{Sizing, backend, empty, plane, read_f32, read_u32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, read_u32, upload_f32};
 
 /// The centre frame of a clip and the frames around it, as degrain reads them.
 #[derive(Clone)]
@@ -79,14 +78,10 @@ impl DegrainRun {
             settings,
         }
     }
-}
 
-impl BuildTask for DegrainRun {
-    type Output = Outputs;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
+    pub(crate) fn run(self) -> Outputs {
+        let backend = backend();
+        let client = backend.client();
         let frames = &self.frames;
         let (width, height) = (frames.width, frames.height);
         let grid = BlockGrid::new(&self.motion, width, height);
@@ -99,7 +94,7 @@ impl BuildTask for DegrainRun {
                 height,
                 self.motion.pyramid_levels,
             );
-            build_pyramid(client, &sizing, &pyramid.pyramid());
+            build_pyramid(client, &pyramid.pyramid()).expect("build_pyramid should succeed");
             pyramid
         };
         let centre_pyramid = upload(frames.centre);
@@ -107,21 +102,21 @@ impl BuildTask for DegrainRun {
         let mut fields = Vec::new();
         for neighbour in &frames.neighbours {
             let neighbour_pyramid = upload(*neighbour);
-            let field = FieldBuffers::new(client, &grid);
+            let field = FieldBuffers::new(client, &grid).expect("field buffers should allocate");
             let device_field = field.field(self.motion.pel, false);
             search(
                 client,
-                &sizing,
                 &centre_pyramid.pyramid(),
                 &neighbour_pyramid.pyramid(),
                 &device_field,
                 &self.motion,
                 None,
-            );
+            )
+            .expect("search should succeed");
             fields.push(field);
         }
 
-        let scene_flags = SceneFlags::new(client, fields.len() as u32);
+        let scene_flags = SceneFlags::new(client, fields.len() as u32).expect("scene flags should allocate");
         let device_fields: Vec<_> = fields
             .iter()
             .map(|field| field.field(self.motion.pel, false))
@@ -131,7 +126,8 @@ impl BuildTask for DegrainRun {
             &device_fields,
             scene_flags.plane(),
             self.settings.scene_change(),
-        );
+        )
+        .expect("scene_change_flags should succeed");
 
         let mut outputs = Vec::new();
         for (index, scale) in [(0, PlaneScale::LUMA), (1, CHROMA)] {
@@ -148,22 +144,22 @@ impl BuildTask for DegrainRun {
                 .iter()
                 .zip(&fields)
                 .enumerate()
-                .map(|(index, (handle, field))| DegrainNeighbour {
-                    plane: plane(handle, plane_width, plane_height),
+                .map(|(index, (buffer, field))| DegrainNeighbour {
+                    plane: plane(buffer, plane_width, plane_height),
                     field: field.field(self.motion.pel, false),
                     flag: scene_flags.flag(index as u32),
                 })
                 .collect();
             degrain(
                 client,
-                &sizing,
                 plane(&centre, plane_width, plane_height),
                 &neighbours,
                 plane(&output, plane_width, plane_height),
                 &self.settings,
                 scale,
                 index == 1,
-            );
+            )
+            .expect("degrain should succeed");
 
             outputs.push(read_f32(client, &output));
         }
@@ -174,7 +170,7 @@ impl BuildTask for DegrainRun {
             .iter()
             .map(|field| read_field(client, field, false))
             .collect();
-        let flags = read_u32(client, scene_flags.plane().handle())
+        let flags = read_u32(client, scene_flags.plane().range().buffer)
             .iter()
             .map(|flag| *flag != 0)
             .collect();
@@ -222,8 +218,7 @@ fn the_device_matches_the_reference_on_the_noisy_clips() {
             let motion = motion_of(pel);
             let grid = BlockGrid::new(&motion, frames.width, frames.height);
 
-            let run = DegrainRun::new(frames.clone(), motion, settings);
-            let found = backend().build(run);
+            let found = DegrainRun::new(frames.clone(), motion, settings).run();
             let flagged = flags_of(&found.fields, &grid, &settings);
             assert_eq!(
                 found.flags, flagged,
@@ -293,24 +288,21 @@ fn a_cut_inside_the_window_weighs_zero() {
     let around = Frames::new(&clip, 4, &[3, 5]);
     let near_side_only = Frames::new(&clip, 4, &[5]);
 
-    let every = DegrainRun::new(around.clone(), motion, never_flagged);
-    let every = backend().build(every);
+    let every = DegrainRun::new(around.clone(), motion, never_flagged).run();
     assert_eq!(
         every.flags,
         [false, false],
         "no field should be flagged at thscd2 255"
     );
 
-    let skipping = DegrainRun::new(around, motion, settings);
-    let skipping = backend().build(skipping);
+    let skipping = DegrainRun::new(around, motion, settings).run();
     assert_eq!(
         skipping.flags,
         [true, false],
         "only the field across the cut is a scene change"
     );
 
-    let alone = DegrainRun::new(near_side_only, motion, settings);
-    let alone = backend().build(alone);
+    let alone = DegrainRun::new(near_side_only, motion, settings).run();
 
     assert_ne!(
         every.luma, alone.luma,
@@ -320,35 +312,25 @@ fn a_cut_inside_the_window_weighs_zero() {
     assert_eq!(skipping.chroma, alone.chroma, "the cut weighed in the chroma");
 }
 
-/// Degrains a plane with no neighbours on the device.
-struct LoneRun {
-    centre: Vec<f32>,
-    width: u32,
-}
+fn run_lone(centre: &[f32], width: u32) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+    let height = centre.len() as u32 / width;
 
-impl BuildTask for LoneRun {
-    type Output = Vec<f32>;
+    let centre_buffer = upload_f32(client, centre);
+    let output_buffer = empty(client, std::mem::size_of_val(centre));
+    degrain(
+        client,
+        plane(&centre_buffer, width, height),
+        &[],
+        plane(&output_buffer, width, height),
+        &DegrainSettings::default(),
+        PlaneScale::LUMA,
+        false,
+    )
+    .expect("degrain should succeed");
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let sizing = Sizing(build.frame_context());
-        let height = self.centre.len() as u32 / self.width;
-
-        let centre = upload_f32(client, &self.centre);
-        let output = empty(client, self.centre.len() * size_of::<f32>());
-        degrain(
-            client,
-            &sizing,
-            plane(&centre, self.width, height),
-            &[],
-            plane(&output, self.width, height),
-            &DegrainSettings::default(),
-            PlaneScale::LUMA,
-            false,
-        );
-
-        read_f32(client, &output)
-    }
+    read_f32(client, &output_buffer)
 }
 
 #[test]
@@ -369,11 +351,7 @@ fn degrain_without_neighbours_is_the_centre() {
     );
     assert_eq!(expected, centre, "the CPU reference should give the centre");
 
-    let task = LoneRun {
-        centre: centre.clone(),
-        width: 12,
-    };
-    let found = backend().build(task);
+    let found = run_lone(&centre, 12);
 
     assert_eq!(found, centre, "the device should give the centre");
 }

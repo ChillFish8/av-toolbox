@@ -1,7 +1,7 @@
 mod pp7;
 
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_cubek::cnn::{BodyPath, Precision};
+use av_toolbox_cubek::cnn::Precision;
 use av_toolbox_cubek::deblock::h264::{padded_frame, thresholds};
 use av_toolbox_cubek::dpir::{Dpir, DpirMaps, DpirPlanes, PACK, Variant, Weights, deblock, scratch_sizes};
 use av_toolbox_cubek::matrix::MatrixSamples;
@@ -30,18 +30,9 @@ use av_toolbox_gpu::{
     Subsampling,
 };
 use av_toolbox_models::Store;
-use cubecl::prelude::CubeElement;
 use serde_json::json;
 
-use crate::support::{
-    Sizing,
-    assert_codes_within,
-    float_samples,
-    frame,
-    planes_as_codes,
-    run_into_codes,
-    run_once,
-};
+use crate::support::{assert_codes_within, float_samples, frame, planes_as_codes, run_into_codes, run_once};
 
 const STAGE: &str = "deblock/dpir";
 
@@ -52,12 +43,6 @@ const F16_CODE_BOUND: f32 = 2.0;
 
 /// How far a float output, read as codes, may sit from the unrounded network.
 const CODE_TOLERANCE: f32 = 0.01;
-
-const BODY_PATHS: [BodyPath; 3] = [
-    BodyPath::Convolution,
-    BodyPath::UnfusedConvolution,
-    BodyPath::Im2col,
-];
 
 /// Whether `variant`'s weights are installed, printing why the test does not run when they are not.
 fn installed(variant: Variant) -> bool {
@@ -76,8 +61,7 @@ fn installed(variant: Variant) -> bool {
     }
 }
 
-/// A run of the network straight through `dpir::deblock` at f32 without the stage, on the first body path
-/// the device runs.
+/// A run of the network straight through `dpir::deblock` at f32 without the stage.
 struct Direct {
     variant: Variant,
     planes: Vec<Vec<f32>>,
@@ -92,8 +76,6 @@ impl BuildTask for Direct {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let store = Store::from_environment();
         let located = store.find(PACK, self.variant.file_name()).expect("installed");
         let bytes = located.read().expect("the weights read");
@@ -103,71 +85,64 @@ impl BuildTask for Direct {
         let inputs: Vec<_> = self
             .planes
             .iter()
-            .map(|plane| {
-                let bytes = f32::as_bytes(plane);
-
-                client.create_from_slice(bytes)
-            })
+            .map(|plane| client.upload(plane).expect("the device uploads the input plane"))
             .collect();
         let samples = (self.width * self.height) as usize;
-        let outputs: Vec<_> = self.planes.iter().map(|_| client.empty(samples * 4)).collect();
+        let outputs: Vec<_> = self
+            .planes
+            .iter()
+            .map(|_| {
+                client
+                    .alloc((samples * 4) as u64)
+                    .expect("the device allocates the output plane")
+            })
+            .collect();
 
-        // Safety: each buffer holds `width * height` f32 values.
         let input_planes: Vec<DevicePlane<'_>> = inputs
             .iter()
-            .map(|handle| unsafe { DevicePlane::new(handle, self.width, self.height) })
+            .map(|buffer| DevicePlane::whole(buffer, self.width, self.height))
             .collect();
 
-        // Safety: each buffer holds `width * height` f32 values.
         let output_planes: Vec<DevicePlane<'_>> = outputs
             .iter()
-            .map(|handle| unsafe { DevicePlane::new(handle, self.width, self.height) })
+            .map(|buffer| DevicePlane::whole(buffer, self.width, self.height))
             .collect();
 
-        let ran = BODY_PATHS.iter().any(|path| {
-            let scratch = scratch_sizes(Precision::F32, *path, self.width, self.height, usize::MAX);
-            let levels = scratch
-                .level_bytes
-                .map(|bytes| [(); 4].map(|_| client.empty(bytes)));
-            let columns = match scratch.column_bytes {
-                0 => None,
-                bytes => Some(client.empty(bytes)),
-            };
-
-            let planes = DpirPlanes {
-                inputs: &input_planes,
-                outputs: &output_planes,
-            };
-            let level_handles = levels.each_ref().map(|level| level.each_ref());
-            let maps = DpirMaps {
-                levels: level_handles,
-                columns: columns.as_ref(),
-            };
-
-            let outcome = deblock(
-                client,
-                &sizing,
-                &network,
-                *path,
-                planes,
-                self.strength,
-                self.peak,
-                scratch.tile,
-                maps,
-            );
-
-            outcome.is_ok()
+        let scratch = scratch_sizes(Precision::F32, self.width, self.height, usize::MAX);
+        let levels = scratch.level_bytes.map(|bytes| {
+            [(); 4].map(|_| {
+                client
+                    .alloc(bytes.max(4) as u64)
+                    .expect("the device allocates level scratch")
+            })
         });
-        assert!(ran, "the network ran on no body path");
+
+        let planes = DpirPlanes {
+            inputs: &input_planes,
+            outputs: &output_planes,
+        };
+        let level_buffers = levels.each_ref().map(|level| level.each_ref());
+        let maps = DpirMaps {
+            levels: level_buffers,
+        };
+
+        deblock(
+            client,
+            &network,
+            planes,
+            self.strength,
+            self.peak,
+            scratch.tile,
+            maps,
+        )
+        .expect("the network runs");
 
         outputs
             .iter()
-            .map(|handle| {
-                let bytes = client
-                    .read_one(handle.clone())
-                    .expect("the device hands back the plane");
-
-                f32::from_bytes(&bytes).to_vec()
+            .map(|buffer| {
+                client
+                    .read::<f32>(buffer)
+                    .expect("the device hands back the plane")
             })
             .collect()
     }

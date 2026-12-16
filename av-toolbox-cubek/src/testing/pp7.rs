@@ -1,9 +1,8 @@
 use std::ops::{Add, Sub};
 
-use super::dpir::reference_mirror;
 use super::h264::{number, samples_named, split_planes};
 use super::qed::FixtureLayout;
-use super::{assert_plane_within, assert_same_plane};
+use super::{assert_plane_within, assert_same_plane, reference_mirror};
 use crate::deblock::h264::peak_of;
 use crate::deblock::pp7::{
     FLOAT_INPUT_SCALE,
@@ -189,8 +188,8 @@ pub fn reference_extended_index(position: i64, length: u32, aligned: u32) -> u32
     } else {
         position
     };
-    let side = i64::from(length);
-    let mirrored = reference_mirror(folded, side);
+    let side = length as i32;
+    let mirrored = reference_mirror(folded as i32, side);
 
     mirrored as u32
 }

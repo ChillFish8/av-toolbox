@@ -9,7 +9,7 @@ use av_toolbox_cubek::testing::{
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{DEVICE_TOLERANCE, FIXTURE_TOLERANCE, assert_fixture_within, codes, peak};
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// One plane and its size.
 struct Plane {
@@ -28,7 +28,6 @@ impl BuildTask for BlurRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
 
         let mut outputs = Vec::with_capacity(self.planes.len());
         for source in &self.planes {
@@ -37,10 +36,10 @@ impl BuildTask for BlurRun {
             let output = empty(client, source.samples.len() * size_of::<f32>());
             vertical_blur(
                 client,
-                &sizing,
                 plane(&input, width, height),
                 plane(&output, width, height),
-            );
+            )
+            .expect("vertical_blur should dispatch");
 
             outputs.push(read_f32(client, &output));
         }
@@ -109,7 +108,6 @@ impl BuildTask for BlendRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let width = self.original.len() as u32;
 
         let original = upload_f32(client, &self.original);
@@ -118,12 +116,12 @@ impl BuildTask for BlendRun {
         let output = empty(client, self.original.len() * size_of::<f32>());
         repair_blend(
             client,
-            &sizing,
             plane(&original, width, 1),
             plane(&rebuilt, width, 1),
             plane(&mask, width, 1),
             plane(&output, width, 1),
-        );
+        )
+        .expect("repair_blend should dispatch");
 
         read_f32(client, &output)
     }

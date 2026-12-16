@@ -18,21 +18,23 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
+    GpuError,
     Mask as GpuMask,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::range;
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
 use crate::luma::{Luma, accepts_luma, load_luma_code_values, produces_luma_mask, store_mask};
-use crate::sizing::{Scratch, Sizing, mask_plane};
+use crate::shaders::detail as detail_shaders;
+use crate::sizing::{Scratch, mask_plane};
 
 const NAME: &str = "detail/range";
 
@@ -71,27 +73,33 @@ impl RangeArgs {
     }
 }
 
-#[cube(launch_unchecked)]
-fn scale_kernel(input: &[f32], output: &mut [f32], multi: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = input[ABSOLUTE_POS] * multi;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ScaleOutPush {
+    samples: u32,
+    row_stride: u32,
+    multi: f32,
 }
 
 /// Writes `input * multi` into `output`.
-fn scale(client: &Client, sizing: &Sizing<'_>, input: DevicePlane<'_>, output: DevicePlane<'_>, multi: f32) {
+fn scale(
+    client: &GpuClient,
+    input: DevicePlane<'_>,
+    output: DevicePlane<'_>,
+    multi: f32,
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let read = input.array();
-    let written = output.array();
-    let cubes = sizing.0.cube_count(samples);
-    let shape = sizing.0.cube_dim();
+    let kernel = &detail_shaders::SCALE_OUT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ScaleOutPush {
+        samples: samples as u32,
+        row_stride,
+        multi,
+    };
+    let bindings = [input.range(), output.range()];
 
-    // Safety: `input` and `output` each hold `samples` f32 values.
-    unsafe {
-        scale_kernel::launch_unchecked(client, cubes, shape, read, written, multi);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 fn no_frame() -> StageError {
@@ -99,7 +107,7 @@ fn no_frame() -> StageError {
 }
 
 struct RangeMask {
-    client: Client,
+    client: GpuClient,
     luma: Luma,
     radius: u32,
     multi: f32,
@@ -112,14 +120,13 @@ impl Mask for RangeMask {
         let frame = inputs.take_frame(0).ok_or_else(no_frame)?;
 
         let context = &*context;
-        let sizing = Sizing(context);
         let width = self.luma.width;
         let height = self.luma.height;
         let peak = self.luma.peak();
 
         let luma_scratch = Scratch::new::<f32>(context, width, height);
         let luma_plane = luma_scratch.plane();
-        load_luma_code_values(&self.client, &sizing, NAME, &frame, &self.luma, luma_plane)?;
+        load_luma_code_values(&self.client, NAME, &frame, &self.luma, luma_plane)?;
 
         let range_scratch = Scratch::new::<f32>(context, width, height);
         let maximum_scratch = Scratch::new::<f32>(context, width, height);
@@ -129,23 +136,24 @@ impl Mask for RangeMask {
         let difference_plane = output_scratch.plane();
         range(
             &self.client,
-            &sizing,
             luma_plane,
             range_scratch_plane,
             maximum_plane,
             difference_plane,
             self.radius,
-        );
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         // `range_scratch_plane` is only the range's scratch, so it is free to hold the scaled range.
         let scaled_plane = range_scratch_plane;
-        scale(&self.client, &sizing, difference_plane, scaled_plane, self.multi);
+        scale(&self.client, difference_plane, scaled_plane, self.multi)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let meta = frame.meta().clone();
         let format = self.luma.mask_format();
         let output = context.alloc_mask(&format, meta);
         let output_plane = mask_plane(&output);
-        store_mask(&self.client, &sizing, scaled_plane, output_plane, peak);
+        store_mask(&self.client, scaled_plane, output_plane, peak).map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }

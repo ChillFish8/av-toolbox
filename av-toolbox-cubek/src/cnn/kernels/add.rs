@@ -1,60 +1,57 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient};
+use bytemuck::{Pod, Zeroable};
 
-use super::direct::{Quad, Sums, WRITE_WIDTH};
+use crate::cnn::{CnnError, Precision};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::cnn as shaders;
 
-/// The units one workgroup of the add holds, at most.
-const ADD_UNITS: u32 = 256;
-
-#[cube(launch_unchecked)]
-fn add_kernel(values: &mut [Quad], addend: &[Quad]) {
-    if ABSOLUTE_POS >= values.len() {
-        terminate!();
-    }
-
-    let sum = Sums::cast_from(values[ABSOLUTE_POS]) + Sums::cast_from(addend[ABSOLUTE_POS]);
-
-    values[ABSOLUTE_POS] = Quad::cast_from(sum);
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct AddPush {
+    count: u32,
+    row_stride: u32,
 }
 
-/// Adds the first `quads` groups of four f16 values of `addend` to those of `values`, summing in f32.
-pub(super) fn add_maps(client: &Client, values: &Handle, addend: &Handle, quads: usize) {
-    let values_count = quads * WRITE_WIDTH as usize;
-    let bytes = (values_count * size_of::<half::f16>()) as u64;
-    assert!(
-        values.size_in_used() >= bytes,
-        "the values are smaller than the quads"
-    );
-    assert!(
-        addend.size_in_used() >= bytes,
-        "the addend is smaller than the quads"
-    );
-
-    let hardware = &client.properties().hardware;
-    let units = ADD_UNITS.min(hardware.max_units_per_cube);
-    let cubes = quads.div_ceil(units as usize);
-    let count = spread_cubes(cubes, hardware.max_cube_count);
-    let unit = CubeDim::new_1d(units);
-
-    // Safety: the values and the addend each hold `quads` quads, as just asserted, and units past the end
-    // return before reading. The launch takes each length in f16 values, and the kernel sees it in quads.
-    unsafe {
-        let values_array = BufferArg::from_raw_parts(values.clone(), values_count);
-        let addend_array = BufferArg::from_raw_parts(addend.clone(), values_count);
-
-        add_kernel::launch_unchecked(client, count, unit, values_array, addend_array);
+/// Adds the first `count` values of `addend` to `values` in place, summing in f32.
+pub fn add_in_place(
+    client: &GpuClient,
+    values: &GpuBuffer,
+    addend: &GpuBuffer,
+    count: usize,
+    precision: Precision,
+) -> Result<(), CnnError> {
+    if count == 0 {
+        return Ok(());
     }
-}
 
-/// `cubes` spread over the cube count's axes, each capped at the device's `limits`.
-pub(super) fn spread_cubes(cubes: usize, limits: (u32, u32, u32)) -> CubeCount {
-    let (max_x, max_y, max_z) = limits;
-    let x = cubes.min(max_x as usize).max(1);
-    let rows = cubes.div_ceil(x);
-    let y = rows.min(max_y as usize).max(1);
-    let layers = cubes.div_ceil(x * y);
-    let z = layers.min(max_z as usize).max(1);
+    let bytes = (count * precision.bytes()) as u64;
+    assert!(
+        values.bytes() >= bytes,
+        "the values are smaller than {count} values"
+    );
+    assert!(
+        addend.bytes() >= bytes,
+        "the addend is smaller than {count} values"
+    );
 
-    CubeCount::Static(x as u32, y as u32, z as u32)
+    let kernel = match precision {
+        Precision::F16 => &shaders::CNN_ADD_IN_PLACE_F16,
+        Precision::F32 => &shaders::CNN_ADD_IN_PLACE_F32,
+    };
+
+    let (groups, row_stride) = row_stride_1d(count, kernel.workgroup[0], client.properties().max_workgroups);
+    let push = AddPush {
+        count: u32::try_from(count).expect("add_in_place count fits in u32"),
+        row_stride,
+    };
+
+    launch_groups(
+        client,
+        kernel,
+        &[],
+        &push,
+        &[values.whole(), addend.whole()],
+        groups,
+    )
+    .map_err(CnnError::from)
 }

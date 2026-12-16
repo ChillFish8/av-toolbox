@@ -1,13 +1,14 @@
 use std::iter::Sum;
 use std::ops::{Add, AddAssign};
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use super::combed::{clear, tap};
-use super::difference::{SEGMENT, segments};
-use crate::{DevicePlane, Dispatch, assert_plane};
+use super::combed::clear;
+use super::difference::segments;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::ivtc as shader;
+use crate::{DevicePlane, assert_plane};
 
 /// How many sums one field compare writes per row pair and segment.
 ///
@@ -143,199 +144,30 @@ pub fn compare_sums_len(width: u32, height: u32) -> usize {
     compare_rows(height) as usize * segments(width) as usize * FIELD_SUMS
 }
 
-#[cube(launch_unchecked)]
-fn field_differences_kernel(
-    first: &[f32],
-    second: &[f32],
-    differences: &mut [u32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct FieldDifferencesPush {
+    count: u32,
     width: u32,
     start_row: u32,
-) {
-    if ABSOLUTE_POS >= differences.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let x = position % width;
-    let row = position / width;
-    let source_row = start_row + 2 * row;
-    let first_value = tap(first, width, x, source_row);
-    let second_value = tap(second, width, x, source_row);
-    let difference = first_value - second_value;
-
-    differences[ABSOLUTE_POS] = u32::cast_from(i32::abs(difference));
+    row_stride: u32,
 }
 
-#[cube]
-fn difference_at(differences: &[u32], width: u32, column: u32, row: u32) -> u32 {
-    differences[(row * width + column) as usize]
-}
-
-/// `buildDiffMap`'s value for difference row `row` and column `x`, 0, 1, 3 or 5.
-///
-/// The loops and their early exits follow `buildDiffMap`.
-#[cube]
-fn map_value(differences: &[u32], width: u32, height: u32, row: u32, x: u32, shift: u32) -> u32 {
-    let low = 3u32 << shift;
-    let high = 19u32 << shift;
-    let difference = difference_at(differences, width, x, row);
-    let mut value = 0u32;
-
-    if difference > low {
-        let mut count = 0u32;
-        let mut column = x - 1;
-        while column < x + 2 && count < 2 {
-            if difference_at(differences, width, column, row - 1) > low {
-                count += 1u32;
-            }
-
-            if difference_at(differences, width, column, row) > low {
-                count += 1u32;
-            }
-
-            if difference_at(differences, width, column, row + 1) > low {
-                count += 1u32;
-            }
-
-            column += 1u32;
-        }
-
-        if count > 1 {
-            value += 1;
-            if difference > high {
-                value += wide_value(differences, width, height, row, x, high);
-            }
-        }
-    }
-
-    value
-}
-
-/// What `buildDiffMap` adds to a sample above both thresholds, 0, 2 or 4.
-#[cube]
-fn wide_value(differences: &[u32], width: u32, height: u32, row: u32, x: u32, high: u32) -> u32 {
-    let mut upper = false;
-    let mut lower = false;
-    let mut count = 0u32;
-    let mut column = x - 1;
-    while column < x + 2 && count < 6 {
-        if difference_at(differences, width, column, row - 1) > high {
-            count += 1u32;
-            upper = true;
-        }
-
-        if difference_at(differences, width, column, row) > high {
-            count += 1u32;
-        }
-
-        if difference_at(differences, width, column, row + 1) > high {
-            count += 1u32;
-            lower = true;
-        }
-
-        column += 1u32;
-    }
-
-    let mut added = 0u32;
-    if count > 3 {
-        if upper && lower {
-            added = 2;
-        } else {
-            let y = 2 * row;
-            let mut upper_two = false;
-            let mut lower_two = false;
-            let mut first_column = 0u32;
-            if x > 4 {
-                first_column = x - 4;
-            }
-
-            let end_column = u32::min(x + 5, width);
-
-            // The two outer rows are only read away from the edge rows, so neither read leaves the
-            // differences.
-            for column in first_column..end_column {
-                if y != 2 {
-                    let two_above = difference_at(differences, width, column, row - 2);
-                    if two_above > high {
-                        upper_two = true;
-                    }
-                }
-
-                if difference_at(differences, width, column, row - 1) > high {
-                    upper = true;
-                }
-
-                if difference_at(differences, width, column, row + 1) > high {
-                    lower = true;
-                }
-
-                if y != height - 4 {
-                    let two_below = difference_at(differences, width, column, row + 2);
-                    if two_below > high {
-                        lower_two = true;
-                    }
-                }
-            }
-
-            if (upper && (lower || upper_two)) || (lower && (upper || lower_two)) {
-                added = 2;
-            } else if count > 5 {
-                added = 4;
-            }
-        }
-    }
-
-    added
-}
-
-#[cube(launch_unchecked)]
-fn diff_map_kernel(
-    differences: &[u32],
-    map: &mut [u32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DiffMapPush {
+    units: u32,
     width: u32,
     height: u32,
     map_start: u32,
     shift: u32,
-) {
-    let position = ABSOLUTE_POS as u32;
-    let rows = (height - 3) / 2;
-    if position >= rows * width {
-        terminate!();
-    }
-
-    let x = position % width;
-    let row = position / width + 1;
-    if x == 0 || x == width - 1 {
-        terminate!();
-    }
-
-    let map_row = map_start + 2 * (row - 1);
-    let value = map_value(differences, width, height, row, x, shift);
-
-    map[(map_row * width + x) as usize] = value;
+    row_stride: u32,
 }
 
-/// The difference of one match's woven rows from the kept field's centre, as `compareFieldsSlow` measures it.
-#[cube]
-fn match_difference(frame: &[f32], width: u32, x: u32, matched_row: u32, centre: i32) -> u32 {
-    let upper = tap(frame, width, x, matched_row);
-    let lower = tap(frame, width, x, matched_row + 2);
-    let woven = 3 * (upper + lower);
-
-    u32::cast_from(i32::abs(woven - centre))
-}
-
-#[cube(launch_unchecked)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
-fn field_sums_kernel(
-    first: &[f32],
-    second: &[f32],
-    current: &[f32],
-    map: &[u32],
-    sums: &mut [u32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct FieldSumsPush {
+    units: u32,
     width: u32,
     field: u32,
     exclude_from: u32,
@@ -343,95 +175,14 @@ fn field_sums_kernel(
     start_x: u32,
     shift: u32,
     segments: u32,
-) {
-    let unit = ABSOLUTE_POS as u32;
-    if unit * 6 >= sums.len() as u32 {
-        terminate!();
-    }
-
-    let pair = unit / segments;
-    let segment = unit % segments;
-    let y = 2 + 2 * pair;
-    let mut other_row = 2u32;
-    if field == 1 {
-        other_row = 1u32;
-    }
-
-    let matched_row = other_row + 2 * pair;
-    let kept_row = 3 - field + 2 * pair;
-    let combing_threshold = 23u32 << shift;
-    let motion_threshold = 42u32 << shift;
-
-    let mut first_combing = 0u32;
-    let mut first_motion = 0u32;
-    let mut first_isolated = 0u32;
-    let mut second_combing = 0u32;
-    let mut second_motion = 0u32;
-    let mut second_isolated = 0u32;
-
-    let used = exclude_from == exclude_to || y < exclude_from || y > exclude_to;
-    if used {
-        let start = u32::max(segment * SEGMENT, start_x);
-        let end = u32::min(segment * SEGMENT + SEGMENT, width - start_x);
-        for x in start..end {
-            let upper_map = map[(matched_row * width + x) as usize];
-            let lower_map = map[((matched_row + 2) * width + x) as usize];
-            if upper_map > 0 || lower_map > 0 {
-                let above = tap(current, width, x, kept_row - 2);
-                let kept = tap(current, width, x, kept_row) << 2;
-                let below = tap(current, width, x, kept_row + 2);
-                let centre = above + kept + below;
-                let flags = upper_map | lower_map;
-                let combed = (flags & 1) != 0;
-                let moving = (flags & 2) != 0;
-                let isolated = (flags & 4) != 0;
-
-                let difference = match_difference(first, width, x, matched_row, centre);
-                if difference > combing_threshold && combed {
-                    first_combing += difference;
-                }
-
-                if difference > motion_threshold {
-                    if moving {
-                        first_motion += difference;
-                    }
-
-                    if isolated {
-                        first_isolated += difference;
-                    }
-                }
-
-                let difference = match_difference(second, width, x, matched_row, centre);
-                if difference > combing_threshold && combed {
-                    second_combing += difference;
-                }
-
-                if difference > motion_threshold {
-                    if moving {
-                        second_motion += difference;
-                    }
-
-                    if isolated {
-                        second_isolated += difference;
-                    }
-                }
-            }
-        }
-    }
-
-    let base = (unit * 6) as usize;
-    sums[base] = first_combing;
-    sums[base + 1] = first_motion;
-    sums[base + 2] = first_isolated;
-    sums[base + 3] = second_combing;
-    sums[base + 4] = second_motion;
-    sums[base + 5] = second_isolated;
+    row_stride: u32,
 }
 
 /// The planes one field compare reads and writes.
 ///
 /// `frames` are the previous, current and next frames' f32 code values. `differences` holds `width` by
 /// `height / 2` `u32` values, and `map` one `u32` per sample. `sums` holds [compare_sums_len] `u32` values.
+#[derive(Debug, Clone, Copy)]
 pub struct ComparePlanes<'a> {
     pub frames: [DevicePlane<'a>; 3],
     pub differences: DevicePlane<'a>,
@@ -441,15 +192,14 @@ pub struct ComparePlanes<'a> {
 
 /// Runs VFM's `compareFieldsSlow` on one plane, building its difference map and partial sums.
 ///
-/// The map gets VFM's 0, 1, 3 or 5 per sample. For each row pair and [SEGMENT] of columns, `sums` gets the
-/// [FIELD_SUMS] sums, which [FieldSums::from_partials] adds up. An excluded row pair's sums are 0. The plane
-/// must have an even height of at least 4 rows.
+/// The map gets VFM's 0, 1, 3 or 5 per sample. For each row pair and [SEGMENT](super::SEGMENT) of columns,
+/// `sums` gets the [FIELD_SUMS] sums, which [FieldSums::from_partials] adds up. An excluded row pair's sums
+/// are 0. The plane must have an even height of at least 4 rows.
 pub fn compare_fields(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: ComparePlanes<'_>,
     pass: ComparePass,
-) {
+) -> Result<(), GpuError> {
     assert!(
         pass.first < 3 && pass.second < 3,
         "the field compare takes matches 0, 1 or 2, not {} and {}",
@@ -486,74 +236,60 @@ pub fn compare_fields(
     let first = planes.frames[pass.first as usize];
     let second = planes.frames[pass.second as usize];
     let current = planes.frames[1];
+    let max_workgroups = client.properties().max_workgroups;
 
     // `buildDiffMap` differences rows `field`, `field + 2`, and so on, and maps them onto the same rows.
     let difference_units = planes.differences.samples();
-    let cubes = dispatch.cube_count(difference_units);
-    let unit = dispatch.cube_dim();
+    let diff_kernel = &shader::FIELD_DIFFERENCES;
+    let (diff_groups, diff_stride) =
+        row_stride_1d(difference_units, diff_kernel.workgroup[0], max_workgroups);
+    let diff_push = FieldDifferencesPush {
+        count: difference_units as u32,
+        width,
+        start_row: pass.field,
+        row_stride: diff_stride,
+    };
+    let diff_bindings = [first.range(), second.range(), planes.differences.range()];
+    launch_groups(client, diff_kernel, &[], &diff_push, &diff_bindings, diff_groups)?;
 
-    // Safety: every frame holds `width * height` f32 values, and each unit reads one sample of row
-    // `field + 2 * row`, below `height`, and writes only its own difference.
-    unsafe {
-        field_differences_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            first.array(),
-            second.array(),
-            planes.differences.array(),
-            width,
-            pass.field,
-        );
-    }
-
-    clear(client, dispatch, planes.map);
+    clear(client, planes.map)?;
 
     let map_units = compare_rows(height) as usize * width as usize;
-    let cubes = dispatch.cube_count(map_units);
-    let unit = dispatch.cube_dim();
-    let map_start = 2 + pass.field;
-
-    // Safety: each unit reads difference rows within two of its own, which the edge-row checks keep inside
-    // the `height / 2` rows, and writes only its own map sample.
-    unsafe {
-        diff_map_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            planes.differences.array(),
-            planes.map.array(),
-            width,
-            height,
-            map_start,
-            pass.shift,
-        );
-    }
+    let map_kernel = &shader::DIFF_MAP;
+    let (map_groups, map_stride) = row_stride_1d(map_units, map_kernel.workgroup[0], max_workgroups);
+    let map_push = DiffMapPush {
+        units: map_units as u32,
+        width,
+        height,
+        map_start: 2 + pass.field,
+        shift: pass.shift,
+        row_stride: map_stride,
+    };
+    let map_bindings = [planes.differences.range(), planes.map.range()];
+    launch_groups(client, map_kernel, &[], &map_push, &map_bindings, map_groups)?;
 
     let segment_count = segments(width);
     let sum_units = sums_len / FIELD_SUMS;
-    let cubes = dispatch.cube_count(sum_units);
-    let unit = dispatch.cube_dim();
+    let sums_kernel = &shader::FIELD_SUMS;
+    let (sums_groups, sums_stride) = row_stride_1d(sum_units, sums_kernel.workgroup[0], max_workgroups);
+    let sums_push = FieldSumsPush {
+        units: sum_units as u32,
+        width,
+        field: pass.field,
+        exclude_from: pass.exclude_from,
+        exclude_to: pass.exclude_to,
+        start_x: pass.start_x,
+        shift: pass.shift,
+        segments: segment_count,
+        row_stride: sums_stride,
+    };
+    let sums_bindings = [
+        first.range(),
+        second.range(),
+        current.range(),
+        planes.map.range(),
+        planes.sums.range(),
+    ];
 
-    // Safety: each unit reads frame and map rows between `1 - field + 2 * pair` and `5 - field + 2 * pair`,
-    // inside the plane for every summed pair, and writes only its own six sums.
-    unsafe {
-        field_sums_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            first.array(),
-            second.array(),
-            current.array(),
-            planes.map.array(),
-            planes.sums.array(),
-            width,
-            pass.field,
-            pass.exclude_from,
-            pass.exclude_to,
-            pass.start_x,
-            pass.shift,
-            segment_count,
-        );
-    }
+    launch_groups(client, sums_kernel, &[], &sums_push, &sums_bindings, sums_groups)
 }

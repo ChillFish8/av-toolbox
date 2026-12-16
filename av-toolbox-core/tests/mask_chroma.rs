@@ -29,6 +29,7 @@ use av_toolbox_gpu::{
     FormatSet,
     FrameContext,
     FrameMeta,
+    GpuClient,
     HostMask,
     HostSide,
     MaskChroma,
@@ -42,9 +43,6 @@ use av_toolbox_gpu::{
     Subsampling,
     test_device,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -52,15 +50,6 @@ const WIDTH: u32 = 7;
 const HEIGHT: u32 = 5;
 const CHROMA_WIDTH: u32 = 4;
 const CHROMA_HEIGHT: u32 = 3;
-
-#[cube(launch_unchecked)]
-fn copy(input: &[u8], output: &mut [u8]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-}
 
 /// The samples the fixture writes, varied enough that every tap position matters.
 fn pattern() -> Vec<u8> {
@@ -86,7 +75,7 @@ struct PatternArgs {}
 
 /// Writes [pattern] into a fresh mask with no chroma plane.
 struct PatternMask {
-    client: Client,
+    client: GpuClient,
 }
 
 impl StageInstance for PatternMask {}
@@ -101,30 +90,14 @@ impl Mask for PatternMask {
         let meta = FrameMeta::at(0);
         let mask = context.alloc_mask(&format, meta);
         let samples = pattern();
-        let uploaded = self.client.create_from_slice(&samples);
         let plane = mask.plane();
-        let plane_samples = plane.samples();
 
-        let cubes = context.cube_count(plane_samples);
-        let shape = context.cube_dim();
-        let read = bytes_array(&uploaded, plane_samples);
-        let write = plane.array::<u8>();
-
-        // Safety: both bindings name exactly `WIDTH * HEIGHT` bytes, and the kernel writes nothing
-        // past the length it is given.
-        unsafe {
-            copy::launch_unchecked(&self.client, cubes, shape, read, write);
-        }
+        self.client
+            .upload_into(plane.gpu_buffer(), &samples)
+            .map_err(|error| StageError::msg(error.to_string()))?;
 
         Ok(mask)
     }
-}
-
-fn bytes_array(handle: &cubecl::server::Handle, len: usize) -> BufferArg {
-    let owned = handle.clone();
-
-    // Safety: every caller passes a buffer made from exactly `len` bytes.
-    unsafe { BufferArg::from_raw_parts(owned, len) }
 }
 
 fn mask_accepts_input(offered: StreamFormat) -> Result<FormatSet, StageError> {
@@ -333,10 +306,9 @@ impl BuildTask for RunMask {
 }
 
 fn read_plane(build: &BuildContext, plane: &av_toolbox_gpu::Plane) -> Vec<u8> {
-    let handle = plane.buffer().handle().clone();
     let bytes = build
         .client()
-        .read_one(handle)
+        .read::<u8>(plane.gpu_buffer())
         .expect("the device should hand back what it was asked for");
 
     let samples = plane.samples();

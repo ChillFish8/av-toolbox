@@ -17,6 +17,8 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
+    GpuError,
     Mask as GpuMask,
     MaskFormat,
     Offered,
@@ -25,13 +27,13 @@ use av_toolbox_gpu::{
     ResolvedFormats,
     StreamFormat,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{accepts_mask, produces_mask};
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::shaders::combine as combine_shaders;
 
 const NAME: &str = "mask/vote";
 
@@ -77,42 +79,31 @@ impl VoteArgs {
     }
 }
 
-#[cube(launch_unchecked)]
-fn clear_votes(counts: &mut [u32]) {
-    if ABSOLUTE_POS >= counts.len() {
-        terminate!();
-    }
-
-    counts[ABSOLUTE_POS] = 0u32;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ClearVotesPush {
+    samples: u32,
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn cast_vote(input: &[u8], counts: &mut [u32], threshold: u32) {
-    if ABSOLUTE_POS >= counts.len() {
-        terminate!();
-    }
-
-    let sample = u32::cast_from(input[ABSOLUTE_POS]);
-    if sample >= threshold {
-        counts[ABSOLUTE_POS] += 1u32;
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CastVotePush {
+    samples: u32,
+    row_stride: u32,
+    threshold: u32,
 }
 
-#[cube(launch_unchecked)]
-fn tally_votes(counts: &[u32], output: &mut [u8], votes: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    if counts[ABSOLUTE_POS] >= votes {
-        output[ABSOLUTE_POS] = u8::cast_from(255u32);
-    } else {
-        output[ABSOLUTE_POS] = u8::cast_from(0u32);
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct TallyVotesPush {
+    samples: u32,
+    row_stride: u32,
+    votes: u32,
 }
 
 struct VoteMask {
-    client: Client,
+    client: GpuClient,
     votes: u32,
     threshold: u32,
 }
@@ -131,62 +122,72 @@ impl Mask for VoteMask {
 
         let output = context.alloc_mask(&format, meta);
         let samples = output.plane().samples();
+        let max_workgroups = self.client.properties().max_workgroups;
 
-        let tally = context.scratch(samples * size_of::<u32>());
-        let tally_handle = tally.handle().clone();
+        let tally = context.scratch((samples * size_of::<u32>()).max(4));
+        let clear_kernel = &combine_shaders::CLEAR_VOTES;
+        let (clear_groups, clear_stride) = row_stride_1d(samples, clear_kernel.workgroup[0], max_workgroups);
+        let clear_push = ClearVotesPush {
+            samples: samples as u32,
+            row_stride: clear_stride,
+        };
+        let clear_bindings = [tally.as_range()];
+        launch_groups(
+            &self.client,
+            clear_kernel,
+            &[],
+            &clear_push,
+            &clear_bindings,
+            clear_groups,
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
-        // Safety: the tally was allocated to hold exactly `samples` u32 values.
-        let counts = unsafe { BufferArg::from_raw_parts(tally_handle, samples) };
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
-
-        // Safety: every binding names no more elements than its buffer holds, and the kernel writes
-        // nothing past the length it is given.
-        unsafe {
-            clear_votes::launch_unchecked(&self.client, cubes, shape, counts);
-        }
-
-        self.cast(context, &first, &tally, samples);
+        self.cast(&first, &tally, samples)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         for index in 1..inputs.len() {
             let input = inputs.take_mask(index).ok_or_else(missing_mask)?;
 
-            self.cast(context, &input, &tally, samples);
+            self.cast(&input, &tally, samples)
+                .map_err(|error| gpu_error(NAME, error))?;
         }
 
-        let tally_handle = tally.handle().clone();
-
-        // Safety: the tally was allocated to hold exactly `samples` u32 values.
-        let counts = unsafe { BufferArg::from_raw_parts(tally_handle, samples) };
-        let write = output.plane().array::<u8>();
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
-
-        // Safety: every binding names no more elements than its buffer holds, and the kernel writes
-        // nothing past the length it is given.
-        unsafe {
-            tally_votes::launch_unchecked(&self.client, cubes, shape, counts, write, self.votes);
-        }
+        let words = samples.div_ceil(4);
+        let tally_kernel = &combine_shaders::TALLY_VOTES;
+        let (tally_groups, tally_stride) = row_stride_1d(words, tally_kernel.workgroup[0], max_workgroups);
+        let tally_push = TallyVotesPush {
+            samples: samples as u32,
+            row_stride: tally_stride,
+            votes: self.votes,
+        };
+        let tally_bindings = [tally.as_range(), output.plane().as_range()];
+        launch_groups(
+            &self.client,
+            tally_kernel,
+            &[],
+            &tally_push,
+            &tally_bindings,
+            tally_groups,
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }
 }
 
 impl VoteMask {
-    fn cast(&self, context: &FrameContext, input: &GpuMask, tally: &PlaneBuffer, samples: usize) {
-        let tally_handle = tally.handle().clone();
+    fn cast(&self, input: &GpuMask, tally: &PlaneBuffer, samples: usize) -> Result<(), GpuError> {
+        let kernel = &combine_shaders::CAST_VOTE;
+        let max_workgroups = self.client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+        let push = CastVotePush {
+            samples: samples as u32,
+            row_stride,
+            threshold: self.threshold,
+        };
+        let bindings = [input.plane().as_range(), tally.as_range()];
 
-        // Safety: the tally was allocated to hold exactly `samples` u32 values.
-        let counts = unsafe { BufferArg::from_raw_parts(tally_handle, samples) };
-        let read = input.plane().array::<u8>();
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
-
-        // Safety: every binding names no more elements than its buffer holds, and the kernel writes
-        // nothing past the length it is given.
-        unsafe {
-            cast_vote::launch_unchecked(&self.client, cubes, shape, read, counts, self.threshold);
-        }
+        launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
     }
 }
 

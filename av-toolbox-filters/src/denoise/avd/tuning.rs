@@ -14,10 +14,8 @@ use av_denoise_core::tune::{
     tuning_frame_count,
 };
 use av_denoise_core::{EngineSpec, SearchMode, TuningConfig, TuningMode};
-use av_toolbox_gpu::{Client, Retune, Tuning, compilation_cache_dir};
-
-/// The directory av-denoise keeps its tuning results in, inside the kernel cache's build directory.
-const STORE_DIR: &str = "av-denoise-tune";
+use av_toolbox_gpu::tune::DeviceIdentity;
+use av_toolbox_gpu::{GpuClient, Retune, Tuning, av_denoise_tune_dir};
 
 /// Every device, store and spec this process has run a tuning pass for.
 ///
@@ -44,9 +42,7 @@ pub(crate) fn tuning_config(tuning: Tuning, retune: Retune, store: Option<PathBu
 
 /// Where tuning results are stored, or `None` to keep them for this process only.
 pub(crate) fn tuning_store() -> Option<PathBuf> {
-    let cache = compilation_cache_dir()?;
-
-    Some(cache.join(STORE_DIR))
+    av_denoise_tune_dir()
 }
 
 /// Whether a stage must tune on its first frames before it builds its engine.
@@ -72,14 +68,17 @@ pub(crate) fn tune_request(retune: Retune) -> TuneRequest {
         Retune::No => TuneRequest {
             force: false,
             mode: SearchMode::Families,
+            ..TuneRequest::default()
         },
         Retune::Families => TuneRequest {
             force: true,
             mode: SearchMode::Families,
+            ..TuneRequest::default()
         },
         Retune::Exhaustive => TuneRequest {
             force: true,
             mode: SearchMode::Exhaustive,
+            ..TuneRequest::default()
         },
     }
 }
@@ -102,14 +101,14 @@ pub(crate) fn tuning_prefix(spec: EngineSpec) -> usize {
 /// before its pass runs, so a pass that panics is never tried again. The lock it leaves poisoned
 /// is still taken by later passes.
 pub(crate) fn tune_once(
-    device: &cubecl::Device,
-    client: &Client,
+    client: &GpuClient,
     spec: EngineSpec,
     frames: &[TuningFrame],
     config: &TuningConfig,
     retune: Retune,
 ) -> TuneReport {
-    let key = format!("{device:?} {:?} {spec:?}", config.store);
+    let identity = DeviceIdentity::from_gpu_client(client);
+    let key = format!("{identity:?} {:?} {spec:?}", config.store);
     let mut tuned = TUNED.lock().unwrap_or_else(PoisonError::into_inner);
 
     if tuned.contains(&key) {
@@ -117,14 +116,14 @@ pub(crate) fn tune_once(
     }
 
     let specs = [spec];
-    if retune == Retune::No && is_tuned(device, client, &specs, config) {
+    if retune == Retune::No && is_tuned(client, &specs, config) {
         return already_tuned();
     }
 
     tuned.push(key);
 
     let request = tune_request(retune);
-    tune_frames(device, client, &specs, frames, config, &request)
+    tune_frames(client, &specs, frames, config, &request)
 }
 
 /// How many tuning passes this process has started.

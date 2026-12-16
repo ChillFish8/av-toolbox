@@ -1,45 +1,9 @@
 use av_toolbox_cubek::bilateral::{BilateralPlanes, BilateralSettings, bilateral};
 use av_toolbox_cubek::blur::{gaussian_weights, radius_for};
 use av_toolbox_cubek::testing::{reference_bilateral, reference_blur};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, upload_f32};
-
-struct Bilateral {
-    input: Vec<f32>,
-    reference: Vec<f32>,
-    width: u32,
-    height: u32,
-    settings: BilateralSettings,
-}
-
-impl BuildTask for Bilateral {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let reference = upload_f32(client, &self.reference);
-        let output = empty(client, bytes);
-        let input_plane = plane(&input, self.width, self.height);
-        let reference_plane = plane(&reference, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-        let planes = BilateralPlanes {
-            input: input_plane,
-            reference: reference_plane,
-            output: output_plane,
-        };
-
-        bilateral(client, &sizing, planes, self.settings);
-
-        read_f32(client, &output)
-    }
-}
+use crate::support::{assert_close, backend, empty, plane, read_f32, upload_f32};
 
 fn on_device(
     input: &[f32],
@@ -48,19 +12,24 @@ fn on_device(
     height: u32,
     settings: BilateralSettings,
 ) -> Vec<f32> {
-    let task = Bilateral {
-        input: input.to_vec(),
-        reference: reference.to_vec(),
-        width,
-        height,
-        settings,
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
+
+    let input_buf = upload_f32(client, input);
+    let reference_buf = upload_f32(client, reference);
+    let output = empty(client, bytes);
+    let planes = BilateralPlanes {
+        input: plane(&input_buf, width, height),
+        reference: plane(&reference_buf, width, height),
+        output: plane(&output, width, height),
     };
 
-    backend().build(task)
+    bilateral(client, planes, settings).expect("bilateral should dispatch");
+
+    read_f32(client, &output)
 }
 
-/// A Gaussian blur of `input` on the CPU, standing in for the reference plane vszip's bilateral
-/// takes from a separate source.
 fn blurred_reference(input: &[f32], width: u32, height: u32, sigma_s: f32) -> Vec<f32> {
     let radius = radius_for(sigma_s);
     let weights = gaussian_weights(sigma_s, radius);
@@ -68,7 +37,6 @@ fn blurred_reference(input: &[f32], width: u32, height: u32, sigma_s: f32) -> Ve
     reference_blur(input, width, height, &weights)
 }
 
-/// At sigma 16 on the 5x5 plane, most of the sample positions clamp past the plane's edge.
 #[test]
 fn the_bilateral_matches_the_reference() {
     let sizes = [(37, 23), (5, 5), (1, 9)];
@@ -96,8 +64,6 @@ fn the_bilateral_matches_the_reference() {
                 greatest_error = greatest_error.max(error);
             }
 
-            // The measured error across every size and sigma stayed at or under 1.7e-4, so 1e-3
-            // gives it close to 6x headroom.
             assert_close(&actual, &expected, 1e-3);
         }
     }
@@ -127,5 +93,47 @@ fn a_flat_plane_stays_flat_on_the_device() {
 
     for sample in output {
         assert!((sample - value).abs() < 1e-4, "{sample} was not {value}");
+    }
+}
+
+#[test]
+fn self_guided_bilateral_matches_guided_and_reference() {
+    let backend = backend();
+    let client = backend.client();
+
+    for (width, height) in [(37, 23), (17, 17), (33, 19)] {
+        let input = busy(width, height);
+        let bytes = size_of_val(input.as_slice());
+        let input_buf = upload_f32(client, &input);
+        let reference_buf = upload_f32(client, &input);
+        let self_output = empty(client, bytes);
+        let guided_output = empty(client, bytes);
+
+        let settings = BilateralSettings {
+            sigma_s: 5.0,
+            sigma_r: 0.02,
+            peak: 255.0,
+        };
+
+        let self_planes = BilateralPlanes {
+            input: plane(&input_buf, width, height),
+            reference: plane(&input_buf, width, height),
+            output: plane(&self_output, width, height),
+        };
+        bilateral(client, self_planes, settings).expect("self-guided bilateral should dispatch");
+
+        let guided_planes = BilateralPlanes {
+            input: plane(&input_buf, width, height),
+            reference: plane(&reference_buf, width, height),
+            output: plane(&guided_output, width, height),
+        };
+        bilateral(client, guided_planes, settings).expect("guided bilateral should dispatch");
+
+        let self_actual = read_f32(client, &self_output);
+        let guided_actual = read_f32(client, &guided_output);
+        let expected = reference_bilateral(&input, &input, width, height, settings);
+
+        assert_eq!(self_actual, guided_actual);
+        assert_close(&self_actual, &expected, 5e-4);
     }
 }

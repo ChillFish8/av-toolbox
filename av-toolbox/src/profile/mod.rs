@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use av_toolbox::PipelineSource;
-use av_toolbox_graph::StageSpec;
+use av_toolbox_graph::{QueueEstimate, StageSpec};
 use av_toolbox_runtime::{Profiling, RunReport, Settings};
 use codespan_reporting::term::termcolor::WriteColor;
 
@@ -54,12 +54,19 @@ pub(crate) fn run(args: &Args, profile: &ProfileArgs) -> ExitCode {
     let discarded = specs::discard_sinks(&mut written, registry);
     source.specs_mut().clone_from(&written);
 
-    if !reads_only_files(&source, &mut stderr) {
+    let Some(estimate) = inspect_profile_source(&source, &mut stderr) else {
         return ExitCode::FAILURE;
-    }
+    };
+
+    let tuned_queues = estimate
+        .widenable_gpu_heads
+        .saturating_mul(max_workers(profile))
+        .min(16) as u32;
+    let raw_queues = estimate.requested_queues.max(tuned_queues);
+    let requested_queues = if raw_queues <= 1 { 0 } else { raw_queues };
 
     let retune = profile.retune();
-    let Some(backend) = load::backend(args, retune) else {
+    let Some(backend) = load::backend_with_queues(args, retune, requested_queues) else {
         return ExitCode::FAILURE;
     };
 
@@ -136,29 +143,29 @@ pub(crate) fn run(args: &Args, profile: &ProfileArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Builds the pipeline once to refuse a source that reads a live stream, since every pass opens it again.
-fn reads_only_files(source: &PipelineSource, stderr: &mut dyn WriteColor) -> bool {
+/// Builds the pipeline once to refuse a live stream and estimate its compute queue count.
+fn inspect_profile_source(source: &PipelineSource, stderr: &mut dyn WriteColor) -> Option<QueueEstimate> {
     let built = source.build();
     let pipeline = match built {
         Ok(pipeline) => pipeline,
         Err(error) => {
             load::report(&error, stderr);
 
-            return false;
+            return None;
         },
     };
 
     let live_sources = pipeline.live_sources();
-    let Some(first) = live_sources.first() else {
-        return true;
-    };
+    if let Some(first) = live_sources.first() {
+        tracing::error!(
+            "profile runs the pipeline three times, so {} cannot be read again. Give it a file source instead",
+            first.stage_type
+        );
 
-    tracing::error!(
-        "profile runs the pipeline three times, so {} cannot be read again. Give it a file source instead",
-        first.stage_type
-    );
+        return None;
+    }
 
-    false
+    Some(pipeline.queue_estimate())
 }
 
 /// Runs the measure, baseline and confirm passes, or hands back the exit code a failed one ends with.

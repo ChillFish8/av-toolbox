@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use av_denoise_core::tune::{TuneOutcome, TuneRequest, tuning_frame_count};
+use av_denoise_core::tune::{TuneOutcome, tuning_frame_count};
 use av_denoise_core::{
     ChromaLayout,
     ChromaSiting,
@@ -41,14 +41,13 @@ fn each_tuning_maps_onto_its_av_denoise_mode() {
 }
 
 #[test]
-fn the_store_budget_and_determinism_are_carried_or_defaulted() {
+fn the_store_and_determinism_are_carried_or_defaulted() {
     let store = PathBuf::from("/tmp/avd-tuning");
     let defaults = TuningConfig::default();
 
     let config = tuning_config(Tuning::Cached, Retune::No, Some(store.clone()));
 
     assert_eq!(config.store, Some(store));
-    assert_eq!(config.budget, defaults.budget);
     assert_eq!(config.deterministic, defaults.deterministic);
 }
 
@@ -108,9 +107,11 @@ fn each_retune_builds_its_request() {
     ];
 
     for (retune, force, mode) in requests {
-        let expected = TuneRequest { force, mode };
+        let request = tune_request(retune);
 
-        assert_eq!(tune_request(retune), expected, "{retune}");
+        assert_eq!(request.force, force, "{retune}");
+        assert_eq!(request.mode, mode, "{retune}");
+        assert!(request.progress.is_none(), "{retune}");
     }
 }
 
@@ -122,6 +123,7 @@ fn geometry() -> Geometry {
         input: SampleFormat::U8,
         output: SampleFormat::F32,
         chroma_siting: ChromaSiting::Unknown,
+        full_range: false,
     }
 }
 

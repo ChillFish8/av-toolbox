@@ -1,18 +1,14 @@
 use super::{
-    reference_crop,
     reference_extreme,
     reference_median,
     reference_min_blur,
-    reference_narrow,
-    reference_pad,
+    reference_padded_warp,
     reference_prewitt,
     reference_remove_grain,
     reference_repair,
     reference_resize_float,
     reference_smooth,
-    reference_warp_sharp,
 };
-use crate::dehalo::PADDING;
 use crate::dehalo::alpha::{AlphaParams, alpha_sizes, halo_mask_sample, strength_sample};
 use crate::dehalo::edge_clean::{EdgeCleanParams, levels_sample, threshold_sample};
 use crate::dehalo::fine::{FineParams, contrast_sample, outside_sample};
@@ -20,7 +16,6 @@ use crate::dehalo::yahr::YahrParams;
 use crate::neighbourhood::{Expansion, Extreme, Shape, Smooth, expansion_passes};
 use crate::resize::{Kernel, centred_taps};
 use crate::rgvs::{GrainBorder, RemoveGrainMode, RepairMode};
-use crate::warp::WarpParams;
 
 const MITCHELL: Kernel = Kernel::Bicubic {
     b: 1.0 / 3.0,
@@ -179,23 +174,6 @@ pub(super) fn subtract(first: &[f32], second: &[f32]) -> Vec<f32> {
         .zip(second)
         .map(|(value, other)| value - other)
         .collect()
-}
-
-/// Runs [reference_warp_sharp] on a plane grown by [PADDING] on every side, on the CPU.
-///
-/// The plane is rounded to `u16` before the warp and back to `f32` after, mirroring how
-/// aWarpSharp2's own mask and warp work in integer samples.
-pub fn reference_padded_warp(input: &[f32], width: u32, height: u32, params: &WarpParams) -> Vec<f32> {
-    let padded = reference_pad(input, width, height, PADDING);
-    let padded_width = width + 2 * PADDING;
-    let padded_height = height + 2 * PADDING;
-    let peak = params.peak() as f32;
-
-    let narrowed = reference_narrow(&padded, peak);
-    let warped = reference_warp_sharp(&narrowed, padded_width, padded_height, params);
-    let widened: Vec<f32> = warped.iter().map(|value| f32::from(*value)).collect();
-
-    reference_crop(&widened, padded_width, padded_height, PADDING)
 }
 
 /// The whole of havsfunc's YAHR on one f32 plane on the CPU.

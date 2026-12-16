@@ -338,6 +338,16 @@ pub(super) fn default_source_share(
     (held_at_once + headroom) * largest_item_bytes(formats)
 }
 
+/// The bytes one step of `region` may hold across every node it runs.
+pub(super) fn source_step_headroom(formats: &SolvedFormats, region: &Region) -> usize {
+    region
+        .nodes()
+        .iter()
+        .filter_map(|node| formats.get(*node).output())
+        .map(|format| format.total_bytes())
+        .sum()
+}
+
 /// One source's budget, holding `share` bytes and giving up on a wait that lasts `deadline`.
 pub(super) fn source_budget(share: usize, deadline: Option<Duration>) -> Arc<FrameBudget> {
     match deadline {

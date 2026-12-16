@@ -1,65 +1,140 @@
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use etcetera::base_strategy::{BaseStrategy, choose_base_strategy};
 
-/// The directory under the platform cache that holds every build's kernels.
+/// The environment variable that overrides the cache root directory, or turns caching off.
+///
+/// `off`, `0`, `false` and `none` turn caching off, in any case. An empty value means the default.
+pub const CACHE_ENV: &str = "AVTB_CACHE";
+
+/// The directory under the platform cache that holds av-toolbox caches.
 const CACHE_DIR_NAME: &str = "av-toolbox";
 
-/// The values of [COMPILATION_CACHE_ENV](crate::COMPILATION_CACHE_ENV) that turn caching off, compared
-/// without regard to case.
-///
-/// `off` is the documented spelling. The others stop a reasonable guess from silently creating a directory
-/// named `0`.
+/// Subdirectory names under the cache root.
+const PIPELINES_SUBDIR: &str = "pipelines";
+const AV_DENOISE_TUNE_SUBDIR: &str = "av-denoise-tune";
+const CNN_TUNE_SUBDIR: &str = "cnn-tune";
+
+/// The values of [CACHE_ENV] that turn caching off, compared without regard to case.
 const DISABLE_WORDS: [&str; 4] = ["off", "0", "false", "none"];
 
-/// Where compiled kernels go.
+/// Resolved on-disk cache directories for GPU pipelines and tuning ledgers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CacheLocation {
-    Disabled,
-    Dir(PathBuf),
+pub struct CachePaths {
+    root: PathBuf,
 }
 
-/// The directory compiled kernels are cached in when nothing overrides it.
-pub fn default_cache_dir() -> PathBuf {
-    let platform_cache = choose_base_strategy().ok().map(|strategy| strategy.cache_dir());
-    if platform_cache.is_none() {
-        tracing::warn!("no platform cache directory available, falling back to the temporary directory");
+impl CachePaths {
+    /// Resolves cache paths from the environment and platform cache directory.
+    ///
+    /// Returns `None` when [CACHE_ENV] disables caching or when no platform cache directory is
+    /// available and [CACHE_ENV] is unset.
+    pub fn from_env() -> Option<Self> {
+        let env_override = std::env::var_os(CACHE_ENV);
+        let platform_cache = platform_cache_dir();
+        Self::resolve(env_override.as_deref(), platform_cache)
     }
 
-    let temp_dir = std::env::temp_dir();
-    resolve_default_dir(platform_cache, temp_dir)
+    /// Resolves cache paths from an explicit environment value and optional platform cache root.
+    ///
+    /// An empty or blank override reads as unset. Any of the disable words, in any case and with
+    /// whitespace trimmed, turns caching off.
+    pub fn resolve(env: Option<&OsStr>, platform_default: Option<PathBuf>) -> Option<Self> {
+        let root = resolve_root(env, platform_default)?;
+        Some(Self { root })
+    }
+
+    /// The root cache directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Directory for GPU driver pipeline caches.
+    pub fn pipelines(&self) -> PathBuf {
+        self.root.join(PIPELINES_SUBDIR)
+    }
+
+    /// Directory for av-denoise tuning ledgers.
+    pub fn av_denoise_tune(&self) -> PathBuf {
+        self.root.join(AV_DENOISE_TUNE_SUBDIR)
+    }
+
+    /// Directory for CNN tuning ledgers.
+    pub fn cnn_tune(&self) -> PathBuf {
+        self.root.join(CNN_TUNE_SUBDIR)
+    }
 }
 
-pub(crate) fn resolve_default_dir(platform_cache: Option<PathBuf>, temp_dir: PathBuf) -> PathBuf {
-    platform_cache.unwrap_or(temp_dir).join(CACHE_DIR_NAME)
+/// Whether [CACHE_ENV] holds one of the words that turn caching off.
+pub fn cache_disabled() -> bool {
+    let env_override = std::env::var_os(CACHE_ENV);
+    is_disabled_value(env_override.as_deref())
 }
 
-/// Decides where compiled kernels go from the environment override, falling back to `default`.
-///
-/// An empty or blank override reads as unset. Any of the disable words, in any case and with padding
-/// trimmed, turns caching off.
-pub(crate) fn resolve_cache_location(
-    env: Option<&OsStr>,
-    default: impl FnOnce() -> PathBuf,
-) -> CacheLocation {
+/// The resolved cache root directory, or `None` when caching is disabled or unavailable.
+pub fn cache_root() -> Option<PathBuf> {
+    let paths = CachePaths::from_env()?;
+    Some(paths.root)
+}
+
+/// The resolved GPU pipeline cache directory, or `None` when caching is disabled or unavailable.
+pub fn pipelines_cache_dir() -> Option<PathBuf> {
+    let paths = CachePaths::from_env()?;
+    Some(paths.pipelines())
+}
+
+/// The resolved av-denoise tune cache directory, or `None` when caching is disabled or unavailable.
+pub fn av_denoise_tune_dir() -> Option<PathBuf> {
+    let paths = CachePaths::from_env()?;
+    Some(paths.av_denoise_tune())
+}
+
+/// The resolved CNN tune cache directory, or `None` when caching is disabled or unavailable.
+pub fn cnn_tune_dir() -> Option<PathBuf> {
+    let paths = CachePaths::from_env()?;
+    Some(paths.cnn_tune())
+}
+
+pub(crate) fn is_disabled_value(env: Option<&OsStr>) -> bool {
     let Some(raw) = env else {
-        let dir = default();
-        return CacheLocation::Dir(dir);
+        return false;
+    };
+
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    DISABLE_WORDS
+        .iter()
+        .any(|word| trimmed.eq_ignore_ascii_case(word))
+}
+
+fn platform_cache_dir() -> Option<PathBuf> {
+    let strategy = choose_base_strategy().ok();
+    if strategy.is_none() {
+        tracing::warn!("no platform cache directory available, continuing without a cache");
+    }
+
+    strategy.map(|base| base.cache_dir())
+}
+
+fn resolve_root(env: Option<&OsStr>, platform_default: Option<PathBuf>) -> Option<PathBuf> {
+    let Some(raw) = env else {
+        let base = platform_default?;
+        return Some(base.join(CACHE_DIR_NAME));
     };
 
     let text = raw.to_string_lossy();
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        let dir = default();
-        return CacheLocation::Dir(dir);
+        let base = platform_default?;
+        return Some(base.join(CACHE_DIR_NAME));
     }
 
     let disabled = DISABLE_WORDS
         .iter()
         .any(|word| trimmed.eq_ignore_ascii_case(word));
     if disabled {
-        return CacheLocation::Disabled;
+        return None;
     }
 
     // A value that is not UTF-8 cannot be trimmed portably, so it is used unchanged.
@@ -67,5 +142,5 @@ pub(crate) fn resolve_cache_location(
         Some(utf8) => PathBuf::from(utf8.trim()),
         None => PathBuf::from(raw),
     };
-    CacheLocation::Dir(dir)
+    Some(dir)
 }

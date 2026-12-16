@@ -4,27 +4,17 @@ mod interpolate;
 mod mask;
 mod path;
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::exact::eedi3_mul_exact;
+use crate::DevicePlane;
 use crate::plane::{assert_holds, assert_plane};
-use crate::{DevicePlane, Dispatch};
 
-/// The widest `mdis`, which sizes the path kernel's shared memory.
 const EEDI3_MAX_MDIS: u32 = 40;
-
-/// The backpointers packed into one `u32`, 2 bits each.
 const BACKPOINTERS_PER_WORD: u32 = 16;
-
-/// The active columns packed into one `i32`, 1 bit each.
 const ACTIVE_PER_WORD: u32 = 32;
-
-/// The backpointer code of a step that comes from direction 0, whatever direction it leads into.
-const TO_ZERO_CODE: u32 = 3;
+pub(super) const PERSISTENT_CAPACITY: u32 = 4096;
 
 /// The arguments of one EEDI3 field pass, on the 8-bit scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,11 +47,9 @@ impl Default for Eedi3Arguments {
 /// Each is one rounded f32 operation on the arguments, in the order the plugin computes them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Eedi3Weights {
-    /// `alpha / 3`, the weight of each of the three band sums.
     pub alpha3: f32,
     pub beta: f32,
     pub gamma: f32,
-    /// `(1 - alpha) - beta`, the weight of the vertical difference.
     pub vertical: f32,
     pub reciprocal0: f32,
     pub reciprocal1: f32,
@@ -79,12 +67,10 @@ pub struct Eedi3Settings {
     peak: u32,
 }
 
-/// Whether `value` is 0 or between `1e-30` and 1.
 fn is_weight(value: f32) -> bool {
     value == 0.0 || (1e-30..=1.0).contains(&value)
 }
 
-/// Asserts that `arguments` lie inside the limits that keep every weight and cost finite and normal.
 fn check_arguments(arguments: &Eedi3Arguments, bits: u32) {
     assert!(
         (8..=16).contains(&bits),
@@ -179,27 +165,17 @@ impl Eedi3Settings {
 
 /// The scratch buffers of one EEDI3 field pass, one row per rebuilt row.
 ///
-/// - `rebuilt` holds the rebuilt rows before the reliability check, as f32 values.
-/// - `directions` holds the direction each rebuilt sample was interpolated along, as `i32` values.
-/// - `backpointers` holds the path's backpointers, 2 bits each, 16 columns to a `u32`. Each rebuilt row
-///   holds one run of words per direction, each run covering the columns in order.
-/// - `lenders` holds `i32` values used under a mask. First comes one per rebuilt row, whose bits say
-///   whether its column 0 and column 1 are active. Then come two per rebuilt row, the rebuilt rows that
-///   lend it the costs of column 0 and column 1. After them come the active columns of each rebuilt row,
-///   one bit a column, 32 to an `i32`.
-///
 /// The four buffers must be distinct. [eedi3_scratch](crate::aa::eedi3_scratch) gives the size of each.
 #[derive(Debug, Clone, Copy)]
 pub struct Eedi3Scratch<'a> {
-    pub rebuilt: &'a Handle,
-    pub directions: &'a Handle,
-    pub backpointers: &'a Handle,
-    pub lenders: &'a Handle,
+    pub rebuilt: &'a GpuBuffer,
+    pub directions: &'a GpuBuffer,
+    pub backpointers: &'a GpuBuffer,
+    pub lenders: &'a GpuBuffer,
 }
 
 impl<'a> Eedi3Scratch<'a> {
-    /// Each buffer with its name.
-    fn buffers(&self) -> [(&'static str, &'a Handle); 4] {
+    fn buffers(&self) -> [(&'static str, &'a GpuBuffer); 4] {
         [
             ("rebuilt", self.rebuilt),
             ("directions", self.directions),
@@ -237,61 +213,12 @@ pub fn eedi3_scratch(width: u32, height: u32, mdis: u32) -> Eedi3ScratchSizes {
 }
 
 /// The optional planes a field pass reads beside its input, each at the input's size.
-///
-/// `sclip` replaces the vertical cubic the reliability check falls back to. `mclip` holds 8-bit mask
-/// values, and a column is searched only where a non-zero value lies within `mdis` columns of it on the
-/// same row.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Eedi3DeviceClips<'a> {
     pub sclip: Option<DevicePlane<'a>>,
     pub mclip: Option<DevicePlane<'a>>,
 }
 
-/// The plane row of the rebuilt row `field_row`, as the kernels count them.
-#[cube]
-pub(super) fn plane_row(field_row: u32, first_rebuilt: u32) -> u32 {
-    2 * field_row + first_rebuilt
-}
-
-/// `index` reflected into `0..length` without repeating the edge, then clamped into it.
-///
-/// A single reflection covers every read of a plane of at least 4 by 4. The clamp only keeps the index in
-/// bounds.
-#[cube]
-pub(super) fn reflect(index: i32, length: u32) -> u32 {
-    let last = length as i32 - 1;
-    let mut reflected = index;
-    if index < 0 {
-        reflected = -index;
-    } else if index > last {
-        reflected = 2 * last - index;
-    }
-
-    let inside = i32::clamp(reflected, 0, last);
-    inside as u32
-}
-
-/// The sample at `column` of the plane row starting at `row_start`, reflecting the column once past the
-/// plane's side.
-#[cube]
-pub(super) fn sample_at(input: &[f32], row_start: u32, column: i32, width: u32) -> i32 {
-    let inside = reflect(column, width);
-
-    input[(row_start + inside) as usize] as i32
-}
-
-/// The start of plane row `row` in a `width` wide plane `height` rows tall, reflecting the row once past
-/// the plane's top or bottom.
-#[cube]
-pub(super) fn row_start(row: i32, width: u32, height: u32) -> u32 {
-    let inside = reflect(row, height);
-
-    inside * width
-}
-
-/// One field pass over planes and a scratch whose sizes have been checked.
-///
-/// The pass rebuilds `rows` rows of `width` samples, rebuilt row `k` being plane row `2k + first_rebuilt`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FieldPass<'a> {
     input: DevicePlane<'a>,
@@ -308,7 +235,6 @@ pub(crate) struct FieldPass<'a> {
 }
 
 impl<'a> FieldPass<'a> {
-    /// Checks the planes, the offset and every scratch buffer's size.
     fn new(
         input: DevicePlane<'a>,
         output: DevicePlane<'a>,
@@ -338,15 +264,18 @@ impl<'a> FieldPass<'a> {
         if let Some(sclip) = clips.sclip {
             assert_plane(&sclip, width, height, "sclip");
         }
-
         if let Some(mclip) = clips.mclip {
             assert_plane(&mclip, width, height, "mclip");
         }
 
-        assert_holds(scratch.rebuilt, sizes.rebuilt, "rebuilt scratch");
-        assert_holds(scratch.directions, sizes.directions, "directions scratch");
-        assert_holds(scratch.backpointers, sizes.backpointers, "backpointers scratch");
-        assert_holds(scratch.lenders, sizes.lenders, "lenders scratch");
+        assert_holds(scratch.rebuilt.whole(), sizes.rebuilt, "rebuilt scratch");
+        assert_holds(scratch.directions.whole(), sizes.directions, "directions scratch");
+        assert_holds(
+            scratch.backpointers.whole(),
+            sizes.backpointers,
+            "backpointers scratch",
+        );
+        assert_holds(scratch.lenders.whole(), sizes.lenders, "lenders scratch");
 
         Self {
             input,
@@ -367,10 +296,6 @@ impl<'a> FieldPass<'a> {
         self.rows as usize * self.width as usize
     }
 
-    fn span(&self) -> u32 {
-        2 * self.settings.mdis + 1
-    }
-
     fn groups(&self) -> u32 {
         self.width.div_ceil(BACKPOINTERS_PER_WORD)
     }
@@ -379,45 +304,6 @@ impl<'a> FieldPass<'a> {
         self.width.div_ceil(ACTIVE_PER_WORD)
     }
 
-    /// The rebuilt rows scratch as a kernel argument.
-    fn rebuilt_array(&self) -> BufferArg {
-        let owned = self.scratch.rebuilt.clone();
-        let samples = self.rebuilt_samples();
-
-        // Safety: `new` checked that `rebuilt` holds an f32 value per rebuilt sample.
-        unsafe { BufferArg::from_raw_parts(owned, samples) }
-    }
-
-    /// The directions scratch as a kernel argument.
-    fn directions_array(&self) -> BufferArg {
-        let owned = self.scratch.directions.clone();
-        let samples = self.rebuilt_samples();
-
-        // Safety: `new` checked that `directions` holds an `i32` per rebuilt sample.
-        unsafe { BufferArg::from_raw_parts(owned, samples) }
-    }
-
-    /// The backpointers scratch as a kernel argument.
-    fn backpointers_array(&self) -> BufferArg {
-        let owned = self.scratch.backpointers.clone();
-        let words = self.rows as usize * self.span() as usize * self.groups() as usize;
-
-        // Safety: `new` checked that `backpointers` holds a `u32` per word of every rebuilt row.
-        unsafe { BufferArg::from_raw_parts(owned, words) }
-    }
-
-    /// The lenders scratch as a kernel argument.
-    fn lenders_array(&self) -> BufferArg {
-        let owned = self.scratch.lenders.clone();
-        let rows = self.rows as usize;
-        let values = 3 * rows + rows * self.active_words() as usize;
-
-        // Safety: `new` checked that `lenders` holds three `i32` values per rebuilt row, then a word of
-        // active bits per 32 columns of every rebuilt row.
-        unsafe { BufferArg::from_raw_parts(owned, values) }
-    }
-
-    /// The mask plane, or the input standing in for it when the pass has none.
     fn mask_plane(&self) -> DevicePlane<'a> {
         self.mclip.unwrap_or(self.input)
     }
@@ -426,31 +312,27 @@ impl<'a> FieldPass<'a> {
 /// Which reliability check a field pass ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eedi3Check {
-    /// One launch walked every row, holding the previous row in shared memory.
     Persistent,
-    /// Each row was its own launch, for a plane wider than the shared memory holds.
     PerRow,
-    /// `vcheck` was 0, so nothing was checked.
     Skipped,
 }
 
-/// The widest plane the persistent check runs on, an eighth of the device's shared memory in samples.
-pub fn eedi3_check_capacity(client: &Client) -> u32 {
-    let shared_bytes = client.properties().hardware.max_shared_memory_size;
+/// The widest plane the persistent check runs on.
+pub fn eedi3_check_capacity(client: &GpuClient) -> u32 {
+    let shared_bytes = client.properties().max_shared_bytes as usize;
     let samples = shared_bytes / (2 * size_of::<f32>());
+    let limit = u32::try_from(samples).unwrap_or(u32::MAX);
 
-    u32::try_from(samples).unwrap_or(u32::MAX)
+    limit.min(PERSISTENT_CAPACITY)
 }
 
 /// The check a field pass `width` samples wide runs under `settings` on `client`'s device.
-pub fn eedi3_planned_check(client: &Client, settings: &Eedi3Settings, width: u32) -> Eedi3Check {
+pub fn eedi3_planned_check(client: &GpuClient, settings: &Eedi3Settings, width: u32) -> Eedi3Check {
     let capacity = eedi3_check_capacity(client);
 
     chosen_check(settings, width, capacity)
 }
 
-/// The check a field pass `width` samples wide runs under `settings`, where rows of up to `capacity` samples
-/// fit the persistent check.
 fn chosen_check(settings: &Eedi3Settings, width: u32, capacity: u32) -> Eedi3Check {
     if settings.vcheck == 0 {
         Eedi3Check::Skipped
@@ -462,29 +344,19 @@ fn chosen_check(settings: &Eedi3Settings, width: u32, capacity: u32) -> Eedi3Che
 }
 
 /// One EEDI3 field pass, keeping the rows of parity `offset` and rebuilding the others into `output`.
-///
-/// The planes hold integer code values and must be distinct buffers of the same size, at least 4 by 4
-/// with an even height. Each rebuilt row follows the cheapest path of directions along the row, and the
-/// reliability check then blends unreliable samples towards `sclip` or a vertical cubic. Under `mclip`,
-/// a column with no set mask sample within `mdis` columns skips its search and takes direction 0.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the pass"
-)]
 pub fn eedi3_field(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     scratch: Eedi3Scratch<'_>,
     offset: u32,
     settings: &Eedi3Settings,
     clips: Eedi3DeviceClips<'_>,
-) -> Eedi3Check {
+) -> Result<Eedi3Check, GpuError> {
     let pass = FieldPass::new(input, output, scratch, offset, settings, clips);
     let capacity = eedi3_check_capacity(client);
 
-    run_fields(client, dispatch, &[pass], capacity)
+    run_fields(client, &[pass], capacity)
 }
 
 /// The same as [eedi3_field](crate::aa::eedi3_field), with the persistent check running only on planes
@@ -495,8 +367,7 @@ pub fn eedi3_field(
     reason = "each argument is a distinct input of the pass"
 )]
 pub fn eedi3_field_with_check_capacity(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     scratch: Eedi3Scratch<'_>,
@@ -504,15 +375,12 @@ pub fn eedi3_field_with_check_capacity(
     settings: &Eedi3Settings,
     clips: Eedi3DeviceClips<'_>,
     capacity: u32,
-) -> Eedi3Check {
+) -> Result<Eedi3Check, GpuError> {
     let pass = FieldPass::new(input, output, scratch, offset, settings, clips);
 
-    run_fields(client, dispatch, &[pass], capacity)
+    run_fields(client, &[pass], capacity.min(PERSISTENT_CAPACITY))
 }
 
-/// Two field passes over one plane, `outputs[0]` keeping the even rows and `outputs[1]` the odd ones.
-///
-/// Each pass needs its own output and scratch.
 fn field_pair<'a>(
     input: DevicePlane<'a>,
     outputs: [DevicePlane<'a>; 2],
@@ -524,7 +392,7 @@ fn field_pair<'a>(
     let [even_scratch, odd_scratch] = scratches;
     assert_separate(&even_scratch, &odd_scratch);
     assert!(
-        !std::ptr::eq(even_output.handle(), odd_output.handle()),
+        even_output.range().buffer.id() != odd_output.range().buffer.id(),
         "both EEDI3 field passes were given the same output"
     );
 
@@ -534,7 +402,6 @@ fn field_pair<'a>(
     [even_pass, odd_pass]
 }
 
-/// Asserts that no buffer of `scratch` is also a buffer of `other`.
 fn assert_separate(scratch: &Eedi3Scratch<'_>, other: &Eedi3Scratch<'_>) {
     let buffers = scratch.buffers();
     let other_buffers = other.buffers();
@@ -542,7 +409,7 @@ fn assert_separate(scratch: &Eedi3Scratch<'_>, other: &Eedi3Scratch<'_>) {
     for (name, buffer) in buffers {
         let shared = other_buffers
             .iter()
-            .any(|(_, other_buffer)| std::ptr::eq(buffer, *other_buffer));
+            .any(|(_, other_buffer)| buffer.id() == other_buffer.id());
         assert!(
             !shared,
             "both EEDI3 field passes were given the {name} scratch, each needs its own"
@@ -551,93 +418,118 @@ fn assert_separate(scratch: &Eedi3Scratch<'_>, other: &Eedi3Scratch<'_>) {
 }
 
 /// Both EEDI3 field passes of one plane, `outputs[0]` keeping the even rows and `outputs[1]` the odd ones.
-///
-/// Each pass takes its own output and scratch, which must not share a buffer. When the persistent check
-/// runs, the two passes share one launch of it.
 pub fn eedi3_fields(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     outputs: [DevicePlane<'_>; 2],
     scratches: [Eedi3Scratch<'_>; 2],
     settings: &Eedi3Settings,
     clips: Eedi3DeviceClips<'_>,
-) -> Eedi3Check {
+) -> Result<Eedi3Check, GpuError> {
     let passes = field_pair(input, outputs, scratches, settings, clips);
     let capacity = eedi3_check_capacity(client);
 
-    run_fields(client, dispatch, &passes, capacity)
+    run_fields(client, &passes, capacity)
 }
 
 /// The same as [eedi3_fields](crate::aa::eedi3_fields), with the persistent check running only on planes
 /// at most `capacity` wide.
 #[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the passes"
-)]
 pub fn eedi3_fields_with_check_capacity(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     outputs: [DevicePlane<'_>; 2],
     scratches: [Eedi3Scratch<'_>; 2],
     settings: &Eedi3Settings,
     clips: Eedi3DeviceClips<'_>,
     capacity: u32,
-) -> Eedi3Check {
+) -> Result<Eedi3Check, GpuError> {
     let passes = field_pair(input, outputs, scratches, settings, clips);
 
-    run_fields(client, dispatch, &passes, capacity)
+    run_fields(client, &passes, capacity.min(PERSISTENT_CAPACITY))
 }
 
-/// Runs the steps of `pass` before the reliability check, ending with its rebuilt rows interpolated.
-fn rebuild_field(client: &Client, dispatch: &impl Dispatch, pass: &FieldPass<'_>) {
+pub(super) fn same_plane(left: DevicePlane<'_>, right: DevicePlane<'_>) -> bool {
+    let left_range = left.range();
+    let right_range = right.range();
+    let same_buffer = left_range.buffer.id() == right_range.buffer.id();
+    let same_slice = left_range.offset == right_range.offset && left_range.bytes == right_range.bytes;
+    let same_size = left.width() == right.width() && left.height() == right.height();
+
+    same_buffer && same_slice && same_size
+}
+
+pub(super) fn same_optional_plane(left: Option<DevicePlane<'_>>, right: Option<DevicePlane<'_>>) -> bool {
+    match (left, right) {
+        (Some(left_plane), Some(right_plane)) => same_plane(left_plane, right_plane),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn share_path_sources(pass: &FieldPass<'_>, other: &FieldPass<'_>) -> bool {
+    let same_input = same_plane(pass.input, other.input);
+    let same_mask = same_optional_plane(pass.mclip, other.mclip);
+    let same_shape = pass.width == other.width && pass.height == other.height && pass.rows == other.rows;
+
+    same_input && same_mask && same_shape && pass.settings == other.settings
+}
+
+fn rebuild_field(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuError> {
     if pass.mclip.is_some() {
-        mask::mark_active_edges(client, pass);
-        mask::find_lenders(client, pass);
+        mask::mark_active_edges(client, pass)?;
+        mask::find_lenders(client, pass)?;
     }
 
-    path::search_paths(client, pass);
-    interpolate::backtrack(client, pass);
-    interpolate::interpolate(client, dispatch, pass);
+    path::search_paths(client, pass)?;
+    interpolate::backtrack(client, pass)?;
+    interpolate::interpolate(client, pass)
 }
 
-/// Runs every step of each of `passes`, which share their input and settings.
-///
-/// When they are checked and at most `capacity` wide, one launch checks them all. Otherwise each pass runs
-/// to its end before the next starts, which keeps the device busy through the per-row check's many small
-/// launches.
-fn run_fields(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    passes: &[FieldPass<'_>],
-    capacity: u32,
-) -> Eedi3Check {
+fn rebuild_fields(client: &GpuClient, pass: &FieldPass<'_>, other: &FieldPass<'_>) -> Result<(), GpuError> {
+    if pass.mclip.is_some() {
+        mask::mark_active_edges(client, pass)?;
+        mask::find_lenders(client, pass)?;
+        mask::mark_active_edges(client, other)?;
+        mask::find_lenders(client, other)?;
+    }
+
+    path::search_paths_both(client, pass, other)?;
+    interpolate::backtrack_both(client, pass, other)?;
+    interpolate::interpolate_both(client, pass, other)
+}
+
+fn run_fields(client: &GpuClient, passes: &[FieldPass<'_>], capacity: u32) -> Result<Eedi3Check, GpuError> {
     assert!(!passes.is_empty(), "an EEDI3 run needs at least one field pass");
 
     let first_pass = &passes[0];
     let chosen = chosen_check(&first_pass.settings, first_pass.width, capacity);
 
-    if chosen == Eedi3Check::Persistent {
-        for pass in passes {
-            rebuild_field(client, dispatch, pass);
-        }
+    match passes {
+        [pass, other] if share_path_sources(pass, other) => {
+            rebuild_fields(client, pass, other)?;
+        },
+        _ => {
+            for pass in passes {
+                rebuild_field(client, pass)?;
+            }
+        },
+    }
 
-        check::persistent_check(client, passes, capacity);
-        return chosen;
+    if chosen == Eedi3Check::Persistent {
+        check::persistent_check(client, passes, capacity)?;
+        return Ok(chosen);
     }
 
     for pass in passes {
-        rebuild_field(client, dispatch, pass);
-        check::assemble(client, dispatch, pass);
+        check::assemble(client, pass)?;
 
         if chosen == Eedi3Check::PerRow {
-            check::reliability_check(client, dispatch, pass);
+            check::reliability_check(client, pass)?;
         }
     }
 
-    chosen
+    Ok(chosen)
 }
 
 #[cfg(test)]

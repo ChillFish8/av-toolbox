@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
 
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::motion::{
     MotionField,
     PlaneScale,
@@ -11,16 +12,51 @@ use crate::motion::{
     assert_blocks,
     assert_field,
     assert_flag,
-    block_window,
-    half_pel_component,
-    half_pel_sample,
     normalised_threshold,
-    upper_block,
 };
-use crate::{DevicePlane, Dispatch};
+use crate::shaders::degrain as degrain_shaders;
 
 /// The most neighbours on each side of the centre frame.
 pub const MAX_TEMPORAL_RADIUS: u32 = 6;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CopyPush {
+    samples: u32,
+    row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DegrainInitPush {
+    width: u32,
+    samples: u32,
+    row_stride: u32,
+    blksize: u32,
+    step: u32,
+    across: u32,
+    down: u32,
+    shift_x: u32,
+    shift_y: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DegrainAccumulatePush {
+    flag_index: u32,
+    width: u32,
+    height: u32,
+    samples: u32,
+    row_stride: u32,
+    blksize: u32,
+    step: u32,
+    across: u32,
+    down: u32,
+    pel: u32,
+    shift_x: u32,
+    shift_y: u32,
+    threshold: f32,
+}
 
 /// How degrain weighs and picks its neighbours.
 ///
@@ -136,132 +172,29 @@ pub fn degrain_weight(sad: f32, threshold: f32) -> f32 {
     256.0 * (threshold_squared - sad_squared) / (threshold_squared + sad_squared)
 }
 
-/// The same weight as [degrain_weight], computed with the same operations on the device.
-#[cube]
-fn device_degrain_weight(sad: f32, threshold: f32) -> f32 {
-    let mut weight = 0.0f32;
-
-    if sad < threshold {
-        let threshold_squared = threshold * threshold;
-        let sad_squared = sad * sad;
-        weight = 256.0f32 * (threshold_squared - sad_squared) / (threshold_squared + sad_squared);
-    }
-
-    weight
-}
-
-/// Averages the centre sample with each neighbour's compensated sample, over the blocks covering it.
-///
-/// Every term is weighted by its block's window, and a neighbour's also by its block's SAD. A flagged
-/// neighbour weighs nothing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a kernel takes each plane and setting as its own argument"
-)]
-#[cube(launch_unchecked)]
-fn degrain_kernel(
-    centre: &[f32],
-    planes: &Sequence<Box<[f32]>>,
-    vectors: &Sequence<Box<[i32]>>,
-    sads: &Sequence<Box<[f32]>>,
-    flags: &Sequence<Box<[u32]>>,
-    flag_indices: &Sequence<u32>,
-    output: &mut [f32],
-    threshold: f32,
-    #[comptime] count: u32,
-    #[comptime] width: u32,
-    #[comptime] height: u32,
-    #[comptime] blksize: u32,
-    #[comptime] step: u32,
-    #[comptime] across: u32,
-    #[comptime] down: u32,
-    #[comptime] pel: u32,
-    #[comptime] shift_x: u32,
-    #[comptime] shift_y: u32,
-) {
-    let samples = comptime!(width * height);
-    if ABSOLUTE_POS >= samples as usize {
-        terminate!();
-    }
-
-    let x = ABSOLUTE_POS as u32 % width;
-    let y = ABSOLUTE_POS as u32 / width;
-
-    let upper_x = upper_block(x, step, across, shift_x);
-    let upper_y = upper_block(y, step, down, shift_y);
-
-    let centre_value = centre[ABSOLUTE_POS];
-    let mut weight_sum = 0.0f32;
-    let mut value_sum = 0.0f32;
-    for back_y in 0..2u32 {
-        for back_x in 0..2u32 {
-            if upper_x >= back_x && upper_y >= back_y {
-                let block_x = upper_x - back_x;
-                let block_y = upper_y - back_y;
-                let window = block_window(
-                    x, y, block_x, block_y, blksize, step, across, down, shift_x, shift_y,
-                );
-
-                if window > 0.0f32 {
-                    let block = (block_y * across + block_x) as usize;
-                    let centre_weight = 256.0f32 * window;
-                    weight_sum += centre_weight;
-                    value_sum += centre_weight * centre_value;
-
-                    #[unroll]
-                    for neighbour in 0..count {
-                        let index = neighbour as usize;
-                        let flagged = flags.index(index)[*flag_indices.index(index) as usize] != 0u32;
-                        let mut weight = 0.0f32;
-                        if !flagged {
-                            let sad = sads.index(index)[block];
-                            weight = window * device_degrain_weight(sad, threshold);
-                        }
-
-                        let raw_x = vectors.index(index)[block * 2];
-                        let raw_y = vectors.index(index)[block * 2 + 1];
-                        let vector_x = half_pel_component(raw_x, shift_x, pel);
-                        let vector_y = half_pel_component(raw_y, shift_y, pel);
-                        let value = half_pel_sample(
-                            planes.index(index),
-                            2 * x as i32 + vector_x,
-                            2 * y as i32 + vector_y,
-                            width,
-                            height,
-                        );
-
-                        weight_sum += weight;
-                        value_sum += weight * value;
-                    }
-                }
-            }
-        }
-    }
-
-    output[ABSOLUTE_POS] = value_sum / weight_sum;
-}
-
-#[cube(launch_unchecked)]
-fn copy_kernel(input: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-}
-
 /// Writes `centre` into `output`, which both hold at `centre`'s size.
-fn copy_centre(client: &Client, dispatch: &impl Dispatch, centre: DevicePlane<'_>, output: DevicePlane<'_>) {
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let centre_array = centre.array();
-    let output_array = output.array();
+fn copy_centre(client: &GpuClient, centre: DevicePlane<'_>, output: DevicePlane<'_>) -> Result<(), GpuError> {
+    let samples = output.samples();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(
+        samples,
+        degrain_shaders::DEGRAIN_COPY.workgroup[0],
+        max_workgroups,
+    );
+    let push = CopyPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [centre.range(), output.range()];
 
-    // Safety: both planes were checked to hold the same number of f32 samples, and each unit reads and
-    // writes only its own sample.
-    unsafe {
-        copy_kernel::launch_unchecked(client, cubes, unit, centre_array, output_array);
-    }
+    launch_groups(
+        client,
+        &degrain_shaders::DEGRAIN_COPY,
+        &[],
+        &push,
+        &bindings,
+        groups,
+    )
 }
 
 /// Averages `centre` with its compensated `neighbours` into `output`.
@@ -275,20 +208,15 @@ fn copy_centre(client: &Client, dispatch: &impl Dispatch, centre: DevicePlane<'_
 /// shrinking the blocks and vectors onto a smaller plane. All the planes read and written share one scale
 /// of values. Every neighbour's field shares one grid and one `pel`. With no neighbours, `output`
 /// is `centre`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "degrain takes each plane and setting as its own argument"
-)]
 pub fn degrain(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     centre: DevicePlane<'_>,
     neighbours: &[DegrainNeighbour<'_>],
     output: DevicePlane<'_>,
     settings: &DegrainSettings,
     scale: PlaneScale,
     chroma: bool,
-) {
+) -> Result<(), GpuError> {
     debug_assert_eq!(settings.validate(), Ok(()));
 
     let radius = settings.temporal_radius;
@@ -305,66 +233,110 @@ pub fn degrain(
     crate::assert_plane(&output, width, height, "output");
 
     let Some(first) = neighbours.first() else {
-        copy_centre(client, dispatch, centre, output);
-        return;
+        return copy_centre(client, centre, output);
     };
     let grid = &first.field.grid;
     let pel = first.field.pel;
     assert_blocks(grid, (width, height), scale);
 
-    let mut planes = SequenceArg::<Box<[f32]>>::new();
-    let mut vectors = SequenceArg::<Box<[i32]>>::new();
-    let mut sads = SequenceArg::<Box<[f32]>>::new();
-    let mut flags = SequenceArg::<Box<[u32]>>::new();
-    let mut flag_indices = SequenceArg::<u32>::new();
     for neighbour in neighbours {
         crate::assert_plane(&neighbour.plane, width, height, "neighbour");
         assert_field(&neighbour.field);
         assert_flag(&neighbour.flag);
         assert_eq!(neighbour.field.grid, *grid, "the neighbours' grids differ");
         assert_eq!(neighbour.field.pel, pel, "the neighbours' pels differ");
-
-        planes.push(neighbour.plane.array());
-        vectors.push(neighbour.field.planes.vectors.array());
-        sads.push(neighbour.field.planes.sads.array());
-        flags.push(neighbour.flag.flags.array());
-        flag_indices.push(neighbour.flag.index);
     }
+
+    let samples = output.samples();
+    let buffer_bytes = (samples * size_of::<f32>()).max(4) as u64;
+    let value_sum = client.alloc(buffer_bytes)?;
+    let weight_sum = client.alloc(buffer_bytes)?;
+    let max_workgroups = client.properties().max_workgroups;
+
+    let (init_groups, init_stride) = row_stride_1d(
+        samples,
+        degrain_shaders::DEGRAIN_INIT.workgroup[0],
+        max_workgroups,
+    );
+    let init_push = DegrainInitPush {
+        width,
+        samples: samples as u32,
+        row_stride: init_stride,
+        blksize: grid.blksize,
+        step: grid.step,
+        across: grid.across,
+        down: grid.down,
+        shift_x: scale.shift_x,
+        shift_y: scale.shift_y,
+    };
+    let init_bindings = [centre.range(), value_sum.whole(), weight_sum.whole()];
+    launch_groups(
+        client,
+        &degrain_shaders::DEGRAIN_INIT,
+        &[],
+        &init_push,
+        &init_bindings,
+        init_groups,
+    )?;
 
     let threshold = settings.sad_threshold(grid.blksize, chroma);
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let centre_array = centre.array();
-    let output_array = output.array();
-
-    // Safety: every plane holds `width` by `height` samples that each read clamps into, the fields hold a
-    // vector pair and a SAD for each block of `grid`, each flag index is inside its plane, and each
-    // unit writes only its own output sample.
-    unsafe {
-        degrain_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            centre_array,
-            planes,
-            vectors,
-            sads,
-            flags,
-            flag_indices,
-            output_array,
-            threshold,
-            neighbours.len() as u32,
+    let (acc_groups, acc_stride) = row_stride_1d(
+        samples,
+        degrain_shaders::DEGRAIN_ACCUMULATE.workgroup[0],
+        max_workgroups,
+    );
+    for neighbour in neighbours {
+        let push = DegrainAccumulatePush {
+            flag_index: neighbour.flag.index,
             width,
             height,
-            grid.blksize,
-            grid.step,
-            grid.across,
-            grid.down,
+            samples: samples as u32,
+            row_stride: acc_stride,
+            blksize: grid.blksize,
+            step: grid.step,
+            across: grid.across,
+            down: grid.down,
             pel,
-            scale.shift_x,
-            scale.shift_y,
-        );
+            shift_x: scale.shift_x,
+            shift_y: scale.shift_y,
+            threshold,
+        };
+        let bindings = [
+            neighbour.plane.range(),
+            neighbour.field.planes.vectors.range(),
+            neighbour.field.planes.sads.range(),
+            neighbour.flag.flags.range(),
+            value_sum.whole(),
+            weight_sum.whole(),
+        ];
+        launch_groups(
+            client,
+            &degrain_shaders::DEGRAIN_ACCUMULATE,
+            &[],
+            &push,
+            &bindings,
+            acc_groups,
+        )?;
     }
+
+    let (final_groups, final_stride) = row_stride_1d(
+        samples,
+        degrain_shaders::DEGRAIN_FINALISE.workgroup[0],
+        max_workgroups,
+    );
+    let final_push = CopyPush {
+        samples: samples as u32,
+        row_stride: final_stride,
+    };
+    let final_bindings = [value_sum.whole(), weight_sum.whole(), output.range()];
+    launch_groups(
+        client,
+        &degrain_shaders::DEGRAIN_FINALISE,
+        &[],
+        &final_push,
+        &final_bindings,
+        final_groups,
+    )
 }
 
 #[cfg(test)]

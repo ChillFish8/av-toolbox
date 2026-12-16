@@ -3,7 +3,7 @@ use av_toolbox_cubek::testing::{QtgmcFixture, assert_plane_within, qtgmc_fixture
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{DEVICE_TOLERANCE, FIXTURE_TOLERANCE, assert_fixture_within, codes, peak};
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// The luma plane of every bob frame of a clip.
 fn luma_bobs(fixture: &QtgmcFixture) -> Vec<Vec<f32>> {
@@ -47,19 +47,16 @@ impl BuildTask for AverageRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
 
-        let handles: Vec<_> = self.window.iter().map(|bob| upload_f32(client, bob)).collect();
-        let planes: Vec<_> = handles
+        let buffers: Vec<_> = self.window.iter().map(|bob| upload_f32(client, bob)).collect();
+        let planes: Vec<_> = buffers
             .iter()
-            .map(|handle| plane(handle, self.width, self.height))
+            .map(|buffer| plane(buffer, self.width, self.height))
             .collect();
         let output = empty(client, self.window[0].len() * size_of::<f32>());
 
         let output_plane = plane(&output, self.width, self.height);
-        weighted_sum(client, &sizing, &planes, &self.weights, output_plane);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        weighted_sum(client, &planes, &self.weights, output_plane).expect("weighted_sum should dispatch");
 
         read_f32(client, &output)
     }
@@ -74,9 +71,9 @@ fn tr0_matches_havsfunc() {
             let ceiling = peak(fixture);
             let (width, height) = (fixture.frames[0][0].width, fixture.frames[0][0].height);
 
-            for centre in 0..bobs.len() {
+            for (centre, wanted_frame) in wanted.frames.iter().enumerate().take(bobs.len()) {
                 let found = reference_tr0(bobs, centre, tr0, width, height);
-                let target = &wanted.frames[centre][0].samples;
+                let target = &wanted_frame[0].samples;
 
                 let label = format!("{} tr0 {tr0} centre {centre}", fixture.clip);
                 assert_fixture_within(&found, target, ceiling, |_| FIXTURE_TOLERANCE, &label);

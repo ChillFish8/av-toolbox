@@ -1,32 +1,18 @@
 use std::sync::Arc;
 
-use cubecl::prelude::Client;
-use cubecl_environment::stream::StreamId;
+use av_gpu_client::GpuClient;
 
 use crate::memory::{BufferPool, ClientAllocator};
-use crate::probe::{open_client, supported_device};
-use crate::{
-    Accelerator,
-    Capabilities,
-    Device,
-    FrameContext,
-    Retune,
-    RuntimeError,
-    StreamPolicy,
-    Tuning,
-    resolve,
-};
-
-/// The one stream every client of a [StreamPolicy::SharedStream] backend queues on.
-const SHARED_STREAM: StreamId = StreamId { value: 0 };
+use crate::probe::open_client_with_queues;
+use crate::{Accelerator, Capabilities, Device, FrameContext, Retune, RuntimeError, Tuning, resolve};
 
 /// What a stage is built against.
 ///
 /// It carries the client the stage will launch kernels on, what that device can do, and the pool its
 /// frames come from.
+#[derive(Clone)]
 pub struct BuildContext {
-    client: Client,
-    cubecl_device: cubecl::Device,
+    client: GpuClient,
     capabilities: Capabilities,
     pool: BufferPool,
     device: Device,
@@ -35,51 +21,14 @@ pub struct BuildContext {
 }
 
 impl BuildContext {
-    fn new(accelerator: Accelerator, device: Device, cubecl_device: cubecl::Device, client: Client) -> Self {
-        let policy = StreamPolicy::for_accelerator(accelerator);
-
-        Self::with_policy(accelerator, device, cubecl_device, client, policy)
-    }
-
-    /// A context whose clients keep work across threads in order by `policy`.
-    ///
-    /// Under [StreamPolicy::SharedStream] the client is pinned to one stream before anything
-    /// clones it, so every clone queues on that stream whichever thread uses it.
-    pub(crate) fn with_policy(
-        accelerator: Accelerator,
-        device: Device,
-        cubecl_device: cubecl::Device,
-        mut client: Client,
-        policy: StreamPolicy,
-    ) -> Self {
-        if policy == StreamPolicy::SharedStream {
-            // Safety: CubeCL gives no contract beyond warning against this. Every clone of this
-            // client is taken after this point, so all of them agree on the stream, and a stream
-            // shared between threads is ordered by the order work reaches it.
-            unsafe {
-                client.set_stream(SHARED_STREAM);
-            }
-        }
-
-        Self::assemble(accelerator, device, cubecl_device, client, policy)
-    }
-
-    fn assemble(
-        accelerator: Accelerator,
-        device: Device,
-        cubecl_device: cubecl::Device,
-        client: Client,
-        policy: StreamPolicy,
-    ) -> Self {
+    fn new(accelerator: Accelerator, device: Device, client: GpuClient) -> Self {
         let capabilities = Capabilities::from_properties(accelerator, client.properties());
-        let pool_client = client.clone();
-        let allocator = ClientAllocator::new(pool_client);
+        let allocator = ClientAllocator::new(client.clone());
         let shared_allocator = Arc::new(allocator);
-        let pool = BufferPool::new(shared_allocator, policy);
+        let pool = BufferPool::new(shared_allocator);
 
         Self {
             client,
-            cubecl_device,
             capabilities,
             pool,
             device,
@@ -88,13 +37,8 @@ impl BuildContext {
         }
     }
 
-    pub fn client(&self) -> &Client {
+    pub fn client(&self) -> &GpuClient {
         &self.client
-    }
-
-    /// The CubeCL device the client was opened on.
-    pub fn cubecl_device(&self) -> &cubecl::Device {
-        &self.cubecl_device
     }
 
     pub const fn capabilities(&self) -> &Capabilities {
@@ -120,13 +64,36 @@ impl BuildContext {
         self.retune
     }
 
-    pub fn stream_policy(&self) -> StreamPolicy {
-        self.pool.stream_policy()
-    }
-
     /// The context this stage's work runs against.
     pub fn frame_context(&self) -> FrameContext {
         FrameContext::new(self.pool.clone(), self.capabilities.clone())
+    }
+
+    /// How many independent compute queues the underlying device opened.
+    pub fn queue_count(&self) -> usize {
+        self.client.queue_count()
+    }
+
+    /// A context pinned to `worker`'s queue lane with its own lane-local buffer pool.
+    pub fn for_worker(&self, worker: usize) -> BuildContext {
+        let client = self.client.for_worker(worker);
+        let allocator = ClientAllocator::new(client.clone());
+        let shared_allocator = Arc::new(allocator);
+        let pool = BufferPool::new(shared_allocator).with_same_budget_as(&self.pool);
+
+        BuildContext {
+            client,
+            capabilities: self.capabilities.clone(),
+            pool,
+            device: self.device,
+            tuning: self.tuning,
+            retune: self.retune,
+        }
+    }
+
+    /// Runs `task` against this build context.
+    pub fn build<T: BuildTask>(&self, task: T) -> T::Output {
+        task.run(self)
     }
 }
 
@@ -137,7 +104,7 @@ pub trait BuildTask {
     fn run(self, context: &BuildContext) -> Self::Output;
 }
 
-/// Blocks until the work the calling thread queued on the device has finished.
+/// Blocks until the work queued on the device has finished.
 pub type DeviceSync = Arc<dyn Fn() -> Result<(), RuntimeError> + Send + Sync>;
 
 /// An opened accelerator, ready to build stages against.
@@ -146,58 +113,31 @@ pub struct Backend {
     context: BuildContext,
 }
 
-/// The selector naming the device a client opened on `selected` runs on.
-///
-/// CUDA and ROCm number their devices from zero, so their default is the first one. A wgpu
-/// default is asked of the adapters the backend lists, and a Metal one of the GPUs Metal counts.
-/// A device no selector can name stays [Device::Default].
-fn resolved_selector(selector: Device, selected: &cubecl::Device, overridden: Option<Device>) -> Device {
-    if selector != Device::Default {
-        return selector;
-    }
-
-    match selected {
-        cubecl::Device::Wgpu(wgpu_device) => resolve::wgpu_default(wgpu_device.backend, overridden),
-        cubecl::Device::Cuda(_) | cubecl::Device::Hip(_) => Device::Discrete { index: 0 },
-        #[cfg(feature = "metal")]
-        cubecl::Device::Metal(_) => {
-            let gpus = resolve::MetalGpus::count();
-            gpus.default_selector()
-        },
-        _ => Device::Default,
-    }
-}
-
 impl Backend {
-    /// Opens `accelerator` on `device`, or reports that it cannot run here.
-    ///
-    /// Unlike probing, the client is kept, because everything built against this backend launches
-    /// its kernels on it.
+    /// Opens `accelerator` on `device`, or returns `None` when it cannot run here.
     pub fn open(accelerator: Accelerator, device: Device) -> Option<Self> {
-        // CubeCL reads the override as the client opens, and only for the default device.
-        let wgpu_override = if device == Device::Default {
-            resolve::wgpu_override()
-        } else {
-            None
-        };
+        Self::open_with_queues(accelerator, device, 0)
+    }
 
-        let converted = device.to_cubecl(accelerator);
-        let selected = supported_device(converted)?;
-        let client = open_client(accelerator, device, &selected)?;
-        let resolved = resolved_selector(device, &selected, wgpu_override);
-        let context = BuildContext::new(accelerator, resolved, selected, client);
+    /// Opens `accelerator` on `device`, asking for up to `requested_queues` compute queues.
+    pub fn open_with_queues(accelerator: Accelerator, device: Device, requested_queues: u32) -> Option<Self> {
+        let client = open_client_with_queues(accelerator, device, requested_queues)?;
+        let resolved = resolve::resolved_selector(accelerator, device, client.properties());
+        let context = BuildContext::new(accelerator, resolved, client);
 
         Some(Self { accelerator, context })
     }
 
     /// Opens the first accelerator this build enables that starts on `device`.
-    ///
-    /// This is the same order [default_accelerators](crate::default_accelerators) gives, so a
-    /// caller that wants a particular backend names it and one that does not takes what works.
     pub fn open_default(device: Device) -> Option<Self> {
+        Self::open_default_with_queues(device, 0)
+    }
+
+    /// Opens the first accelerator this build enables on `device`, asking for `requested_queues`.
+    pub fn open_default_with_queues(device: Device, requested_queues: u32) -> Option<Self> {
         crate::default_accelerators()
             .into_iter()
-            .find_map(|accelerator| Self::open(accelerator, device))
+            .find_map(|accelerator| Self::open_with_queues(accelerator, device, requested_queues))
     }
 
     /// Has stages built against this backend pick their kernels by `tuning`.
@@ -216,14 +156,16 @@ impl Backend {
         self.accelerator
     }
 
+    pub fn client(&self) -> &GpuClient {
+        self.context.client()
+    }
+
     /// The context every stage built against this backend shares.
     pub const fn context(&self) -> &BuildContext {
         &self.context
     }
 
     /// The device this backend runs on, with [Device::Default] resolved to the one the backend picked.
-    ///
-    /// It stays [Device::Default] only when no selector can name the device picked.
     pub const fn device(&self) -> Device {
         self.context.device()
     }
@@ -233,30 +175,37 @@ impl Backend {
         self.context.capabilities()
     }
 
-    pub fn stream_policy(&self) -> StreamPolicy {
-        self.context.stream_policy()
-    }
-
     /// The context stages built against this backend do their work through.
     pub fn frame_context(&self) -> FrameContext {
         self.context.frame_context()
     }
 
-    /// A hook blocking until the work the calling thread queued on this device has finished.
+    /// How many independent compute queues this backend opened.
+    pub fn queue_count(&self) -> usize {
+        self.context.queue_count()
+    }
+
+    /// A build context pinned to `worker`'s queue lane with its own lane-local buffer pool.
+    pub fn for_worker(&self, worker: usize) -> BuildContext {
+        self.context.for_worker(worker)
+    }
+
+    /// A hook blocking until the work queued on every lane of this device has finished.
     pub fn device_sync(&self) -> DeviceSync {
         let client = self.context.client().clone();
 
         Arc::new(move || {
-            let pending = client.sync();
-            let synced = cubecl::future::block_on(pending);
+            for lane in 0..client.queue_count() {
+                client.for_worker(lane).sync().map_err(RuntimeError::Sync)?;
+            }
 
-            synced.map_err(RuntimeError::Sync)
+            Ok(())
         })
     }
 
     /// Runs `task` against this backend's context.
     pub fn build<T: BuildTask>(&self, task: T) -> T::Output {
-        task.run(&self.context)
+        self.context.build(task)
     }
 }
 
@@ -286,8 +235,6 @@ mod tests {
         assert_eq!(backend.accelerator(), TEST_ACCELERATOR);
         assert!(backend.capabilities().can_compute(crate::ElementType::F32));
 
-        /// Work that reports what it was handed, which is all this needs to prove the dispatch
-        /// reaches a real client.
         struct ReportAlignment;
 
         impl BuildTask for ReportAlignment {
@@ -316,7 +263,6 @@ mod tests {
     #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
     #[test]
     fn the_default_device_resolves_to_one_the_backend_lists() {
-        // Opening the default device would leave the GPU the tests are pinned to.
         if test_device() != Device::Default {
             return;
         }
@@ -390,5 +336,75 @@ mod tests {
         }
 
         assert_eq!(backend.build(ReserveTwice), 1024);
+    }
+
+    #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
+    #[test]
+    fn for_worker_gives_each_lane_its_own_pool_and_propagates_options() {
+        use crate::{FrameMeta, HostPlanes, LoadItem, MaskFormat, SampleFormat, StreamFormat};
+
+        let backend = Backend::open_with_queues(TEST_ACCELERATOR, test_device(), 4)
+            .expect("should open")
+            .with_tuning(Tuning::Off)
+            .with_retune(Retune::Families);
+
+        assert!(backend.queue_count() >= 1);
+
+        let lane_zero = backend.for_worker(0);
+        let lane_one = backend.for_worker(1);
+
+        assert_eq!(lane_zero.tuning(), Tuning::Off);
+        assert_eq!(lane_one.retune(), Retune::Families);
+        assert_eq!(lane_zero.device(), backend.device());
+
+        let ctx_zero = lane_zero.frame_context();
+        let ctx_one = lane_one.frame_context();
+        let format = MaskFormat {
+            frame_rate: None,
+            width: 16,
+            height: 16,
+            sample: SampleFormat::U8,
+            chroma: None,
+        };
+        let planes = HostPlanes::zeroed(&StreamFormat::Mask(format));
+        let item = LoadItem::new(&planes, FrameMeta::at(0));
+
+        let loaded_zero = ctx_zero.load_one(&item).expect("lane 0 loads");
+        let loaded_one = ctx_one.load_one(&item).expect("lane 1 loads");
+        ctx_zero.unload_host(loaded_zero).expect("lane 0 unloads");
+        ctx_one.unload_host(loaded_one).expect("lane 1 unloads");
+
+        let sync = backend.device_sync();
+        sync().expect("syncs every lane");
+    }
+
+    #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
+    #[test]
+    fn for_worker_isolates_free_lists_across_lanes_while_sharing_budget() {
+        use crate::{FrameBudget, FrameMeta, MaskFormat, SampleFormat};
+
+        let backend = Backend::open_with_queues(TEST_ACCELERATOR, test_device(), 2).expect("should open");
+        let budget = FrameBudget::new(1 << 20);
+        let ctx_zero = backend.for_worker(0).frame_context().with_budget(budget.clone());
+        let ctx_one = backend.for_worker(1).frame_context().with_budget(budget.clone());
+
+        let format = MaskFormat {
+            frame_rate: None,
+            width: 32,
+            height: 32,
+            sample: SampleFormat::U8,
+            chroma: None,
+        };
+        let mask_zero = ctx_zero.alloc_mask(&format, FrameMeta::at(0));
+        let mask_zero_id = mask_zero.plane().gpu_buffer().id();
+        assert_eq!(budget.outstanding(), format.bytes());
+        drop(mask_zero);
+        assert_eq!(budget.outstanding(), 0);
+
+        let mask_one = ctx_one.alloc_mask(&format, FrameMeta::at(1));
+        assert_ne!(mask_one.plane().gpu_buffer().id(), mask_zero_id);
+        assert_eq!(budget.outstanding(), format.bytes());
+        drop(mask_one);
+        assert_eq!(budget.outstanding(), 0);
     }
 }

@@ -20,6 +20,7 @@ use av_toolbox_core::{
     StageKind,
     StreamType,
 };
+use av_toolbox_gpu::test_kernels::{dispatch_brighten_in_place, dispatch_brighten_into, dispatch_fill_f32};
 use av_toolbox_gpu::{
     Backend,
     BuildContext,
@@ -34,6 +35,7 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -44,11 +46,10 @@ use av_toolbox_gpu::{
     Subsampling,
     test_device,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+const WORKGROUP_X: u32 = 64;
 
 /// What the input frame's luma holds before the filter runs.
 const LUMA_IN: f32 = 10.0;
@@ -60,33 +61,6 @@ const CHROMA_IN: f32 = 20.0;
 const STALE: f32 = 99.0;
 
 const AMOUNT: f32 = 0.25;
-
-#[cube(launch_unchecked)]
-fn brighten_in_place(plane: &mut [f32], amount: f32) {
-    if ABSOLUTE_POS >= plane.len() {
-        terminate!();
-    }
-
-    plane[ABSOLUTE_POS] += amount;
-}
-
-#[cube(launch_unchecked)]
-fn brighten_into(input: &[f32], output: &mut [f32], amount: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = input[ABSOLUTE_POS] + amount;
-}
-
-#[cube(launch_unchecked)]
-fn fill(plane: &mut [f32], value: f32) {
-    if ABSOLUTE_POS >= plane.len() {
-        terminate!();
-    }
-
-    plane[ABSOLUTE_POS] = value;
-}
 
 fn frame_format() -> FrameFormat {
     FrameFormat {
@@ -109,35 +83,39 @@ struct BrightenArgs {
 
 /// Adds a constant to a frame's luma, leaving its chroma as it found it.
 struct BrightenFilter {
-    client: Client,
+    client: GpuClient,
     format: FrameFormat,
     amount: f32,
 }
 
 impl BrightenFilter {
-    fn brighten_plane(&self, context: &FrameContext, plane: &Plane, amount: f32) {
-        let cubes = context.cube_count(plane.samples());
-        let shape = context.cube_dim();
-        let binding = plane.array::<f32>();
+    fn brighten_plane(&self, context: &FrameContext, plane: &Plane, amount: f32) -> Result<(), StageError> {
+        let count = plane.samples();
+        let groups = context.workgroups_for(count, WORKGROUP_X);
 
-        // Safety: the binding names exactly as many elements as the plane holds, and the kernel
-        // writes nothing past the length it is given.
-        unsafe {
-            brighten_in_place::launch_unchecked(&self.client, cubes, shape, binding, amount);
-        }
+        dispatch_brighten_in_place(&self.client, plane.as_range(), amount, count as u32, groups)
+            .map_err(|error| StageError::msg(error.to_string()))
     }
 
-    fn brighten_into_plane(&self, context: &FrameContext, source: &Plane, target: &Plane, amount: f32) {
-        let cubes = context.cube_count(target.samples());
-        let shape = context.cube_dim();
-        let read = source.array::<f32>();
-        let write = target.array::<f32>();
+    fn brighten_into_plane(
+        &self,
+        context: &FrameContext,
+        source: &Plane,
+        target: &Plane,
+        amount: f32,
+    ) -> Result<(), StageError> {
+        let count = target.samples();
+        let groups = context.workgroups_for(count, WORKGROUP_X);
 
-        // Safety: both bindings name exactly as many elements as their plane holds, and the kernel
-        // writes nothing past the length it is given.
-        unsafe {
-            brighten_into::launch_unchecked(&self.client, cubes, shape, read, write, amount);
-        }
+        dispatch_brighten_into(
+            &self.client,
+            source.as_range(),
+            target.as_range(),
+            amount,
+            count as u32,
+            groups,
+        )
+        .map_err(|error| StageError::msg(error.to_string()))
     }
 }
 
@@ -154,7 +132,7 @@ impl Filter for BrightenFilter {
                 let luma = writable
                     .plane(Channel::Y)
                     .ok_or_else(|| StageError::msg("the frame carries no luma"))?;
-                self.brighten_plane(context, luma, self.amount);
+                self.brighten_plane(context, luma, self.amount)?;
 
                 return Ok(vec![writable.freeze()]);
             },
@@ -173,7 +151,7 @@ impl Filter for BrightenFilter {
             // Output planes come from the pool holding whatever was last written there, so the
             // channels this filter does not brighten still have to be copied.
             let amount = if *channel == Channel::Y { self.amount } else { 0.0 };
-            self.brighten_into_plane(context, source, target, amount);
+            self.brighten_into_plane(context, source, target, amount)?;
         }
 
         Ok(vec![output])
@@ -291,16 +269,11 @@ fn filled_frame(build: &BuildContext, context: &FrameContext, luma: f32, chroma:
     for channel in frame.format().channels() {
         let plane = frame.plane(*channel).expect("the frame carries this channel");
         let value = if *channel == Channel::Y { luma } else { chroma };
+        let count = plane.samples();
+        let groups = context.workgroups_for(count, WORKGROUP_X);
 
-        let cubes = context.cube_count(plane.samples());
-        let shape = context.cube_dim();
-        let binding = plane.array::<f32>();
-
-        // Safety: the binding names exactly as many elements as the plane holds, and the kernel
-        // writes nothing past the length it is given.
-        unsafe {
-            fill::launch_unchecked(build.client(), cubes, shape, binding, value);
-        }
+        dispatch_fill_f32(build.client(), plane.as_range(), value, count as u32, groups)
+            .expect("the fill kernel should dispatch");
     }
 
     frame
@@ -319,12 +292,12 @@ fn only_frame(mut frames: Vec<Frame>) -> Frame {
 
 fn read_plane(build: &BuildContext, frame: &Frame, channel: Channel) -> Vec<f32> {
     let plane = frame.plane(channel).expect("the frame carries this channel");
-    let bytes = build
+    let samples = build
         .client()
-        .read_one(plane.buffer().handle().clone())
+        .read::<f32>(plane.gpu_buffer())
         .expect("the device should hand back what it was asked for");
 
-    f32::from_bytes(&bytes).to_vec()
+    samples[..plane.samples()].to_vec()
 }
 
 /// The samples of one run's output.

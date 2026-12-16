@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::ivtc as shader;
+use crate::{DevicePlane, assert_plane};
 
 /// The size of one half block of a plane, half of VDecimate's `blockx` and `blocky` scaled down by the
 /// plane's subsampling.
@@ -22,47 +23,22 @@ pub fn half_block_grid(width: u32, height: u32, half: HalfBlocks) -> (u32, u32) 
     (across, down)
 }
 
-#[cube(launch_unchecked)]
-fn half_block_differences_kernel(
-    previous: &[f32],
-    current: &[f32],
-    cells: &mut [u32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct HalfBlockDifferencesPush {
+    units: u32,
     width: u32,
     height: u32,
     half_x: u32,
     half_y: u32,
     across: u32,
-) {
-    if ABSOLUTE_POS >= cells.len() {
-        terminate!();
-    }
-
-    let unit = ABSOLUTE_POS as u32;
-    let row = unit / across;
-    let column = unit % across;
-    let start_x = u32::min(column * half_x, width);
-    let end_x = u32::min(start_x + half_x, width);
-    let start_y = u32::min(row * half_y, height);
-    let end_y = u32::min(start_y + half_y, height);
-
-    let mut total = 0u32;
-    for y in start_y..end_y {
-        let row_start = y * width;
-        for x in start_x..end_x {
-            let index = (row_start + x) as usize;
-            let previous_value = i32::cast_from(previous[index]);
-            let current_value = i32::cast_from(current[index]);
-            let difference = previous_value - current_value;
-            total += u32::cast_from(i32::abs(difference));
-        }
-    }
-
-    cells[ABSOLUTE_POS] = total;
+    row_stride: u32,
 }
 
 /// The two planes one half block difference compares and the cells it writes.
 ///
 /// `cells` holds one `u32` per cell of the luma grid, row by row.
+#[derive(Debug, Clone, Copy)]
 pub struct BlockPlanes<'a> {
     pub previous: DevicePlane<'a>,
     pub current: DevicePlane<'a>,
@@ -73,14 +49,14 @@ pub struct BlockPlanes<'a> {
 ///
 /// `across` is how many cells the luma grid has in each row. A cell past this plane's own grid is set to 0.
 pub fn half_block_differences(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: BlockPlanes<'_>,
     half: HalfBlocks,
     across: u32,
-) {
+) -> Result<(), GpuError> {
     let width = planes.previous.width();
     let height = planes.previous.height();
+    assert_plane(&planes.previous, width, height, "previous");
     assert_plane(&planes.current, width, height, "current");
     assert!(
         half.x > 0 && half.y > 0,
@@ -102,19 +78,25 @@ pub fn half_block_differences(
         "the plane has {plane_across}x{plane_down} half blocks, more than the {across}x{down} cells",
     );
 
-    let cubes = dispatch.cube_count(units);
-    let unit = dispatch.cube_dim();
-    let previous = planes.previous.array();
-    let current = planes.current.array();
-    let cells = planes.cells.array();
+    let kernel = &shader::HALF_BLOCK_DIFFERENCES;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(units, kernel.workgroup[0], max_workgroups);
+    let push = HalfBlockDifferencesPush {
+        units: units as u32,
+        width,
+        height,
+        half_x: half.x,
+        half_y: half.y,
+        across,
+        row_stride,
+    };
+    let bindings = [
+        planes.previous.range(),
+        planes.current.range(),
+        planes.cells.range(),
+    ];
 
-    // Safety: both planes hold `width * height` f32 values, each unit reads only the samples of its own
-    // half block clamped to the plane, and writes only its own cell.
-    unsafe {
-        half_block_differences_kernel::launch_unchecked(
-            client, cubes, unit, previous, current, cells, width, height, half.x, half.y, across,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// VDecimate's two measures of how much a frame differs from the one before.

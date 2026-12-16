@@ -14,11 +14,11 @@ use av_toolbox_cubek::lineart::{VinverseParams, VinversePlanes, vinverse};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
+    GpuClient,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -32,6 +32,7 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::{at_least, between_f32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -46,7 +47,6 @@ use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "lineart/vinverse";
 
@@ -196,7 +196,7 @@ impl FilterDefinition for Vinverse {
 
 /// Runs `lineart/vinverse` on every selected plane of a frame.
 struct Cleaner {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     params: VinverseParams,
 }
@@ -220,10 +220,7 @@ impl PlaneFilter for Cleaner {
             blurred: blurred.plane(),
             sbr: sbr.plane(),
         };
-        let sizing = Sizing(context);
-        vinverse(&self.client, &sizing, planes, &self.params);
-
-        Ok(())
+        vinverse(&self.client, planes, &self.params).map_err(|error| gpu_error(STAGE, error))
     }
 }
 

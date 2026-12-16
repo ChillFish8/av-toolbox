@@ -5,7 +5,7 @@ use av_toolbox_cubek::testing::reference_retinex;
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// What `on_device` reads back. `output` is the stretched result and `msr` is the log response
 /// before stretching.
@@ -26,8 +26,6 @@ impl BuildTask for Retinex {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let samples = self.input.len();
         let scratch_width = scratch_len(samples) as u32;
         let scratch_bytes = scratch_len(samples) * size_of::<f32>();
@@ -70,8 +68,8 @@ impl BuildTask for Retinex {
             high: high_plane,
         };
 
-        let blurs = RetinexBlurs::new(client, &self.settings);
-        retinex(client, &sizing, planes, &self.settings, &blurs);
+        let blurs = RetinexBlurs::new(client, &self.settings).expect("retinex blurs should build");
+        retinex(client, planes, &self.settings, &blurs).expect("retinex should dispatch");
 
         let output_values = read_f32(client, &output);
         let msr_values = read_f32(client, &msr);

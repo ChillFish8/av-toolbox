@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [vulkan, cuda, rocm]
+        backend: [vulkan]
     concurrency:
       group: release-images-${{ matrix.backend }}-${{ github.event.release.tag_name || inputs.version }}
       cancel-in-progress: false

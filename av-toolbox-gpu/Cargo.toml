@@ -7,9 +7,8 @@ repository.workspace = true
 description = "Accelerator selection and device management for av-toolbox."
 
 [dependencies]
-cubecl = { workspace = true }
-cubecl-common = { workspace = true }
-cubecl-environment = { workspace = true }
+av-gpu-client = { workspace = true }
+bytemuck = { workspace = true }
 etcetera = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
@@ -21,14 +20,10 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
-[build-dependencies]
-av-toolbox-build = { workspace = true }
-
 [features]
-vulkan = ["cubecl/vulkan"]
-metal = ["cubecl/metal"]
-cuda = ["cubecl/cuda"]
-rocm = ["cubecl/hip"]
+default = []
+vulkan = ["av-gpu-client/vulkan"]
+metal = ["av-gpu-client/metal"]
 # Tests that need a real device. Not enabled in CI, which has no accelerator.
 gpu-tests = []
 # Exposes a device-free context for crates above this one to test against.

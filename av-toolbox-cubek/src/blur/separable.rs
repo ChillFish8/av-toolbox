@@ -1,9 +1,8 @@
-use cubecl::prelude::{BufferArg, Client, CubeElement};
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
 
 use super::{FilterPlanes, Storage, plain, tiled};
 use crate::plane::are_distinct;
-use crate::{Dispatch, Edge, assert_plane_sized};
+use crate::{Edge, assert_plane_sized};
 
 /// The widest radius a [Separable](crate::blur::Separable) takes.
 pub const SEPARABLE_MAX_RADIUS: u32 = 3;
@@ -49,29 +48,22 @@ pub(super) fn checked_radius(weights: &[f32]) -> (u32, f32) {
 /// The weights are normalised to sum to 1.
 #[derive(Debug)]
 pub struct Separable {
-    weights: Handle,
+    weights: GpuBuffer,
     radius: u32,
 }
 
 impl Separable {
     /// Uploads `weights`, which hold `2r + 1` symmetric values for a radius `r` of at most
     /// [SEPARABLE_MAX_RADIUS].
-    pub fn new(client: &Client, weights: &[f32]) -> Self {
+    pub fn new(client: &GpuClient, weights: &[f32]) -> Result<Self, GpuError> {
         let (radius, total) = checked_radius(weights);
         let normalised: Vec<f32> = weights.iter().map(|weight| weight / total).collect();
+        let uploaded = client.upload_read_only(&normalised)?;
 
-        let bytes = f32::as_bytes(&normalised);
-        let weights = client.create_from_slice(bytes);
-
-        Self { weights, radius }
-    }
-
-    fn weights(&self) -> BufferArg {
-        let taps = 2 * self.radius as usize + 1;
-        let handle = self.weights.clone();
-
-        // Safety: the weights buffer was made from exactly `taps` f32 values.
-        unsafe { BufferArg::from_raw_parts(handle, taps) }
+        Ok(Self {
+            weights: uploaded,
+            radius,
+        })
     }
 
     /// Blurs `planes.input` into `planes.output`, reading past the edge as `edge` says.
@@ -79,15 +71,14 @@ impl Separable {
     /// Both planes hold samples of `storage` and must be distinct buffers. The sums stay f32 either way.
     pub fn apply_as(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         planes: FilterPlanes<'_>,
         edge: Edge,
         storage: Storage,
-    ) {
-        let handles = [planes.input.handle(), planes.output.handle()];
+    ) -> Result<(), GpuError> {
+        let ranges = [planes.input.range(), planes.output.range()];
         assert!(
-            are_distinct(&handles),
+            are_distinct(&ranges),
             "the blur input and output must be distinct buffers"
         );
 
@@ -97,12 +88,12 @@ impl Separable {
         assert_plane_sized(&planes.input, width, height, bytes, "blur input");
         assert_plane_sized(&planes.output, width, height, bytes, "blur output");
 
-        let weights = self.weights();
-        let fits_tiles = tiled::tile_cubes(width, height).is_some();
+        let weights = self.weights.whole();
+        let fits_tiles = tiled::tile_workgroups(width, height).is_some();
         if fits_tiles {
-            tiled::blur_tiled(client, weights, planes, self.radius, edge, storage);
+            tiled::blur_tiled(client, weights, planes, self.radius, edge, storage)
         } else {
-            plain::apply_in_one_pass(client, dispatch, weights, self.radius, planes, edge, storage);
+            plain::apply_in_one_pass(client, weights, self.radius, planes, edge, storage)
         }
     }
 }

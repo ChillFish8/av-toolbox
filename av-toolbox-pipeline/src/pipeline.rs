@@ -7,6 +7,7 @@ use av_toolbox_graph::{
     NodeId,
     NodeRole,
     OptimisationPass,
+    QueueEstimate,
     RenderOptions,
     SolvedFormats,
     Span,
@@ -99,6 +100,16 @@ impl<'r> Pipeline<'r> {
     /// Every written source in the graph whose input is a live stream.
     pub fn live_sources(&self) -> Vec<LiveSource<'_>> {
         live_sources(&self.graph, self.registry)
+    }
+
+    /// Pre-open estimate of how many compute queues this pipeline can use.
+    pub fn queue_estimate(&self) -> QueueEstimate {
+        self.graph.queue_estimate(self.registry)
+    }
+
+    /// How many compute queues to request when opening a backend for this pipeline.
+    pub fn requested_queues(&self) -> u32 {
+        self.queue_estimate().requested_queues
     }
 
     /// Brings each sink that wants it to the output depth, settles every edge's format, places the transfers and

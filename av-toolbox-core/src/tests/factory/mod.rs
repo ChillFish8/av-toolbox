@@ -172,9 +172,9 @@ pub(super) fn capabilities() -> Capabilities {
     Capabilities::builder(accelerator)
         .storable(every)
         .computable(every)
-        .plane_size(32, 32)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
+        .subgroup_size(32)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
         .build()
 }
 

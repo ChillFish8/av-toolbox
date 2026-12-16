@@ -27,13 +27,13 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     Depth as BitDepth,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -48,7 +48,7 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::accepts_integer_or_f32_frames;
 use crate::codes::sample_range;
-use crate::sizing::Sizing;
+use crate::dispatch::gpu_error;
 
 const STAGE: &str = "resample/depth";
 
@@ -285,9 +285,7 @@ impl FilterDefinition for Depth {
         let inputs = formats.inputs();
         let input = checked_input(STAGE, inputs)?;
         let output = settled_output(STAGE, formats)?;
-        let converter = converter(context, STAGE, input, output.sample, args.dither);
-
-        Ok(converter)
+        converter(context, STAGE, input, output.sample, args.dither)
     }
 }
 
@@ -298,7 +296,7 @@ pub(super) fn converter(
     input: FrameFormat,
     target: SampleFormat,
     dither: Dither,
-) -> Box<dyn Filter> {
+) -> Result<Box<dyn Filter>, StageError> {
     let output = FrameFormat {
         sample: target,
         ..input
@@ -308,7 +306,7 @@ pub(super) fn converter(
     let plan = plan_conversion(input, target);
     let thresholds = thresholds(dither, plan.lowering);
     let client = context.client().clone();
-    let pattern = upload_pattern(&client, &thresholds);
+    let pattern = upload_pattern(&client, &thresholds).map_err(|error| gpu_error(stage, error))?;
     let converter = Converter {
         client,
         stage,
@@ -319,7 +317,7 @@ pub(super) fn converter(
         identity,
     };
 
-    Box::new(converter)
+    Ok(Box::new(converter))
 }
 
 /// How each plane of a clip changes depth.
@@ -398,7 +396,7 @@ fn plan_conversion(input: FrameFormat, output: SampleFormat) -> ConversionPlan {
 
 /// Converts every plane of a frame from one bit depth to another.
 struct Converter {
-    client: Client,
+    client: GpuClient,
     stage: &'static str,
     output: FrameFormat,
     conversion: Conversion,
@@ -410,36 +408,26 @@ struct Converter {
 impl Converter {
     fn convert_plane(
         &self,
-        context: &FrameContext,
         input: &Plane,
         output: &Plane,
         channel: Channel,
         index: u32,
-    ) {
-        let (in_width, in_height) = input.dimensions();
-        let (out_width, out_height) = output.dimensions();
-
-        let input_handle = input.buffer().handle();
-        let output_handle = output.buffer().handle();
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let input_plane = unsafe { DevicePlane::new(input_handle, in_width, in_height) };
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let output_plane = unsafe { DevicePlane::new(output_handle, out_width, out_height) };
+    ) -> Result<(), StageError> {
+        let input_plane = DevicePlane::from_plane(input);
+        let output_plane = DevicePlane::from_plane(output);
 
         let planes = DepthPlanes {
             input: input_plane,
             output: output_plane,
         };
-        let sizing = Sizing(context);
         let shift = plane_shift(index);
         let conversion = match channel {
             Channel::U | Channel::V => &self.chroma_conversion,
             _ => &self.conversion,
         };
 
-        convert(&self.client, &sizing, planes, conversion, &self.pattern, shift);
+        convert(&self.client, planes, conversion, &self.pattern, shift)
+            .map_err(|error| gpu_error(self.stage, error))
     }
 }
 
@@ -467,7 +455,7 @@ impl Filter for Converter {
                 return Err(missing_channel(self.stage));
             };
 
-            self.convert_plane(context, input_plane, output_plane, *channel, index as u32);
+            self.convert_plane(input_plane, output_plane, *channel, index as u32)?;
         }
 
         Ok(vec![output])

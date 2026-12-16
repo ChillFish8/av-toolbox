@@ -19,7 +19,7 @@ use av_toolbox_core::{
     StageError,
     StageInstance,
 };
-use av_toolbox_gpu::{Backend, HostSide, ResolvedFormats};
+use av_toolbox_gpu::{Backend, BuildContext, HostSide, ResolvedFormats};
 
 use crate::demands::note_demanders;
 use crate::diagnostic::{args_path, stage_path};
@@ -181,7 +181,7 @@ impl CompiledGraph {
             let node = self.node(*id);
             let node_formats = formats.get(*id);
 
-            match build_stage(stage, backend, node_formats) {
+            match build_stage(stage, backend.context(), node_formats) {
                 Ok(stage_box) => built[id.index()] = Some(stage_box),
                 Err(error) => report(self, node, error, &mut diagnostics),
             }
@@ -241,6 +241,17 @@ impl CompiledGraph {
         formats: &SolvedFormats,
         region: &Region,
     ) -> Result<Vec<(NodeId, StageBox)>, Diagnostics> {
+        self.instantiate_region_on(registry, backend.context(), formats, region)
+    }
+
+    /// Builds one instance of every stage in `region` against `context`, in `region.nodes()` order.
+    pub fn instantiate_region_on(
+        &self,
+        registry: &PipelineRegistry,
+        context: &BuildContext,
+        formats: &SolvedFormats,
+        region: &Region,
+    ) -> Result<Vec<(NodeId, StageBox)>, Diagnostics> {
         let mut diagnostics = Diagnostics::new();
         let mut prepared: Vec<Option<PreparedStage>> = region.nodes().iter().map(|_| None).collect();
 
@@ -259,7 +270,7 @@ impl CompiledGraph {
             let node = self.node(*id);
             let node_formats = formats.get(*id);
 
-            match build_stage(stage, backend, node_formats) {
+            match build_stage(stage, context, node_formats) {
                 Ok(stage_box) => stages.push((*id, stage_box)),
                 Err(error) => report(self, node, error, &mut diagnostics),
             }
@@ -311,33 +322,33 @@ fn demanded_on(mut argument: InputArgument, node: &Node, edge: &Edge) -> InputAr
 
 fn build_stage(
     prepared: PreparedStage,
-    backend: &Backend,
+    context: &BuildContext,
     formats: &ResolvedFormats,
 ) -> Result<StageBox, BuildStageError> {
     let stage = match prepared {
-        PreparedStage::Source(prepared) => match prepared.build(backend, formats)? {
+        PreparedStage::Source(prepared) => match prepared.build_on(context, formats)? {
             Sided::Device(stage) => StageBox::Source(stage),
             Sided::Host(stage) => StageBox::HostSource(stage),
         },
-        PreparedStage::Filter(prepared) => match prepared.build(backend, formats)? {
+        PreparedStage::Filter(prepared) => match prepared.build_on(context, formats)? {
             Sided::Device(stage) => StageBox::Filter(stage),
             Sided::Host(stage) => StageBox::HostFilter(stage),
         },
-        PreparedStage::Mask(prepared) => match prepared.build(backend, formats)? {
+        PreparedStage::Mask(prepared) => match prepared.build_on(context, formats)? {
             Sided::Device(stage) => StageBox::Mask(stage),
             Sided::Host(stage) => StageBox::HostMask(stage),
         },
-        PreparedStage::Provider(prepared) => match prepared.build(backend, formats)? {
+        PreparedStage::Provider(prepared) => match prepared.build_on(context, formats)? {
             BuiltProvider::Device(stage) => StageBox::Provider(stage),
             BuiltProvider::Host(stage) => StageBox::HostProvider(stage),
             BuiltProvider::Meta(stage) => StageBox::MetaProvider(stage),
         },
-        PreparedStage::Sink(prepared) => match prepared.build(backend, formats)? {
+        PreparedStage::Sink(prepared) => match prepared.build_on(context, formats)? {
             Sided::Device(stage) => StageBox::Sink(stage),
             Sided::Host(stage) => StageBox::HostSink(stage),
         },
         PreparedStage::MetaSink(prepared) => {
-            let stage = prepared.build(backend, formats)?;
+            let stage = prepared.build_on(context, formats)?;
 
             StageBox::MetaSink(stage)
         },

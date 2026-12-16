@@ -1,8 +1,6 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use super::confidence::confidence_of;
 use super::subpel::refine_half_pel;
 use super::{
     BlockGrid,
@@ -14,299 +12,40 @@ use super::{
     assert_field,
     assert_scores_match,
     assert_whole_pel_field,
-    clamp_i32,
 };
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::dispatch::launch_groups;
+use crate::shaders::motion as motion_shaders;
+use crate::{DevicePlane, assert_plane};
 
-/// Loads the block at `origin_x`, `origin_y` of `centre`, clamped to the level, into `tile`.
-#[cube]
-fn load_centre(
-    centre: &[f32],
-    tile: &mut Shared<[f32]>,
-    origin_x: i32,
-    origin_y: i32,
-    #[comptime] width: u32,
-    #[comptime] height: u32,
-    #[comptime] blksize: u32,
-) {
-    let block_pixels = comptime!(blksize * blksize);
-
-    let mut pixel = UNIT_POS;
-    while pixel < block_pixels {
-        let px = pixel % blksize;
-        let py = pixel / blksize;
-        let cx_c = clamp_i32(origin_x + px as i32, width as i32);
-        let cy_c = clamp_i32(origin_y + py as i32, height as i32);
-        tile[pixel as usize] = centre[(cy_c * width as i32 + cx_c) as usize];
-        pixel += CUBE_DIM;
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CoarsePush {
+    level_width: u32,
+    level_height: u32,
+    blksize: u32,
+    step: u32,
+    search_radius: u32,
+    level_scale: u32,
+    fine_across: u32,
+    fine_down: u32,
+    fine_step: u32,
+    coarse_across: u32,
+    coarse_down: u32,
 }
 
-/// Scores every candidate of the window centred on `seed_x`, `seed_y` into `scratch`, the candidates
-/// shared between the cube's units.
-///
-/// Each candidate sums its absolute differences row by row, in one unit.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a kernel helper takes each plane and setting as its own argument"
-)]
-#[cube]
-fn score_candidates(
-    tile: &Shared<[f32]>,
-    neighbour: &[f32],
-    scratch: &mut Shared<[f32]>,
-    origin_x: i32,
-    origin_y: i32,
-    seed_x: i32,
-    seed_y: i32,
-    #[comptime] width: u32,
-    #[comptime] height: u32,
-    #[comptime] blksize: u32,
-    #[comptime] search_radius: u32,
-) {
-    let window_side = comptime!(2 * search_radius + 1);
-    let candidates = comptime!(window_side * window_side);
-
-    let mut candidate = UNIT_POS;
-    while candidate < candidates {
-        let dy = candidate / window_side;
-        let dx = candidate % window_side;
-        let mvx = seed_x + (dx as i32 - search_radius as i32);
-        let mvy = seed_y + (dy as i32 - search_radius as i32);
-
-        let mut sad = 0.0f32;
-        for iy in 0..blksize {
-            for ix in 0..blksize {
-                let cx = origin_x + ix as i32;
-                let cy = origin_y + iy as i32;
-                let centre_value = tile[(iy * blksize + ix) as usize];
-                let nx = clamp_i32(cx + mvx, width as i32);
-                let ny = clamp_i32(cy + mvy, height as i32);
-                let neighbour_value = neighbour[(ny * width as i32 + nx) as usize];
-                let diff = centre_value - neighbour_value;
-                let abs_diff = if diff < 0.0f32 { -diff } else { diff };
-                sad += abs_diff;
-            }
-        }
-
-        scratch[candidate as usize] = sad;
-        candidate += CUBE_DIM;
-    }
-}
-
-/// Searches one block of the coarsest level per cube, and seeds every full resolution block inside
-/// it with the winner scaled by `level_scale`.
-///
-/// An exact tie goes to zero motion, so a flat block never seeds a shift no comparison preferred.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a kernel takes each plane and setting as its own argument"
-)]
-#[cube(launch_unchecked)]
-fn block_match_coarse_kernel(
-    centre: &[f32],
-    neighbour: &[f32],
-    vectors: &mut [i32],
-    #[comptime] level_width: u32,
-    #[comptime] level_height: u32,
-    #[comptime] blksize: u32,
-    #[comptime] step: u32,
-    #[comptime] search_radius: u32,
-    #[comptime] level_scale: u32,
-    #[comptime] fine_across: u32,
-    #[comptime] fine_down: u32,
-    #[comptime] fine_step: u32,
-) {
-    let bx = CUBE_POS_X;
-    let by = CUBE_POS_Y;
-    let origin_x = bx as i32 * step as i32;
-    let origin_y = by as i32 * step as i32;
-
-    let window_side = comptime!(2 * search_radius + 1);
-    let candidates = comptime!(window_side * window_side);
-    let block_pixels = comptime!(blksize * blksize);
-    let mut scratch = Shared::<[f32]>::new_slice(candidates as usize);
-    let mut tile = Shared::<[f32]>::new_slice(block_pixels as usize);
-
-    load_centre(
-        centre,
-        &mut tile,
-        origin_x,
-        origin_y,
-        level_width,
-        level_height,
-        blksize,
-    );
-    sync_cube();
-
-    score_candidates(
-        &tile,
-        neighbour,
-        &mut scratch,
-        origin_x,
-        origin_y,
-        0i32,
-        0i32,
-        level_width,
-        level_height,
-        blksize,
-        search_radius,
-    );
-    sync_cube();
-
-    if UNIT_POS != 0 {
-        terminate!();
-    }
-
-    let mut best_sad = 1.0e30f32;
-    let mut best_dx = 0i32;
-    let mut best_dy = 0i32;
-    for dy in 0..window_side {
-        for dx in 0..window_side {
-            let sad = scratch[(dy * window_side + dx) as usize];
-            if sad < best_sad {
-                best_sad = sad;
-                best_dx = dx as i32 - search_radius as i32;
-                best_dy = dy as i32 - search_radius as i32;
-            }
-        }
-    }
-
-    let zero_sad = scratch[(search_radius * window_side + search_radius) as usize];
-    if zero_sad <= best_sad {
-        best_dx = 0i32;
-        best_dy = 0i32;
-    }
-
-    // A coarse block covers the fine blocks whose origin falls inside its own span, scaled to full
-    // resolution. The last block of each axis reaches the fine grid's edge, which the two grids'
-    // rounding can leave short.
-    let mvx_fine = best_dx * level_scale as i32;
-    let mvy_fine = best_dy * level_scale as i32;
-
-    let fbx_start = u32::min(bx * step * level_scale / fine_step, fine_across);
-    let mut fbx_end = u32::min((bx + 1) * step * level_scale / fine_step, fine_across);
-    if bx == CUBE_COUNT_X - 1 {
-        fbx_end = fine_across;
-    }
-
-    let fby_start = u32::min(by * step * level_scale / fine_step, fine_down);
-    let mut fby_end = u32::min((by + 1) * step * level_scale / fine_step, fine_down);
-    if by == CUBE_COUNT_Y - 1 {
-        fby_end = fine_down;
-    }
-
-    let mut fby = fby_start;
-    while fby < fby_end {
-        let mut fbx = fbx_start;
-        while fbx < fbx_end {
-            let index = ((fby * fine_across + fbx) * 2) as usize;
-            vectors[index] = mvx_fine;
-            vectors[index + 1] = mvy_fine;
-            fbx += 1;
-        }
-        fby += 1;
-    }
-}
-
-/// Searches one full resolution block per cube, around its seed in `vectors` when `use_seed` is 1 and
-/// around zero motion otherwise.
-///
-/// An exact tie goes to the seed. The winner and its SAD replace the block's entries, and its
-/// confidence is written when `write_confidence` is set.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a kernel takes each plane and setting as its own argument"
-)]
-#[cube(launch_unchecked)]
-fn block_match_fine_kernel(
-    centre: &[f32],
-    neighbour: &[f32],
-    vectors: &mut [i32],
-    sads: &mut [f32],
-    confidence: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct FinePush {
+    width: u32,
+    height: u32,
+    blksize: u32,
+    step: u32,
+    search_radius: u32,
+    across: u32,
+    use_seed: u32,
+    write_confidence: u32,
     noise_floor: f32,
     thsad: f32,
-    use_seed: u32,
-    #[comptime] write_confidence: bool,
-    #[comptime] width: u32,
-    #[comptime] height: u32,
-    #[comptime] blksize: u32,
-    #[comptime] step: u32,
-    #[comptime] search_radius: u32,
-    #[comptime] across: u32,
-) {
-    let bx = CUBE_POS_X;
-    let by = CUBE_POS_Y;
-    let block = by * across + bx;
-    let slot = (block * 2) as usize;
-
-    let mut seed_dx = 0i32;
-    let mut seed_dy = 0i32;
-    if use_seed == 1u32 {
-        seed_dx = vectors[slot];
-        seed_dy = vectors[slot + 1];
-    }
-
-    let origin_x = bx as i32 * step as i32;
-    let origin_y = by as i32 * step as i32;
-
-    let window_side = comptime!(2 * search_radius + 1);
-    let candidates = comptime!(window_side * window_side);
-    let block_pixels = comptime!(blksize * blksize);
-    let mut scratch = Shared::<[f32]>::new_slice(candidates as usize);
-    let mut tile = Shared::<[f32]>::new_slice(block_pixels as usize);
-
-    load_centre(centre, &mut tile, origin_x, origin_y, width, height, blksize);
-    sync_cube();
-
-    score_candidates(
-        &tile,
-        neighbour,
-        &mut scratch,
-        origin_x,
-        origin_y,
-        seed_dx,
-        seed_dy,
-        width,
-        height,
-        blksize,
-        search_radius,
-    );
-    sync_cube();
-
-    if UNIT_POS != 0 {
-        terminate!();
-    }
-
-    let mut best_sad = 1.0e30f32;
-    let mut best_dx = seed_dx;
-    let mut best_dy = seed_dy;
-    for dy in 0..window_side {
-        for dx in 0..window_side {
-            let sad = scratch[(dy * window_side + dx) as usize];
-            if sad < best_sad {
-                best_sad = sad;
-                best_dx = seed_dx + (dx as i32 - search_radius as i32);
-                best_dy = seed_dy + (dy as i32 - search_radius as i32);
-            }
-        }
-    }
-
-    let seed_sad = scratch[(search_radius * window_side + search_radius) as usize];
-    if seed_sad <= best_sad {
-        best_sad = seed_sad;
-        best_dx = seed_dx;
-        best_dy = seed_dy;
-    }
-
-    vectors[slot] = best_dx;
-    vectors[slot + 1] = best_dy;
-    sads[block as usize] = best_sad;
-
-    if write_confidence {
-        confidence[block as usize] = confidence_of(best_sad, noise_floor, thsad);
-    }
 }
 
 /// One full resolution search over the grid of `field`.
@@ -325,68 +64,51 @@ const UNUSED_SCORES: ConfidenceScores = ConfidenceScores {
     thsad: 1.0,
 };
 
-fn launch_fine(client: &Client, dispatch: &impl Dispatch, search: FineSearch<'_, '_>) {
+fn launch_fine(client: &GpuClient, search: FineSearch<'_, '_>) -> Result<(), GpuError> {
     let grid = &search.field.grid;
-    let cubes = CubeCount::Static(grid.across, grid.down, 1);
-    let unit = dispatch.cube_dim();
-    let use_seed = u32::from(search.use_seed);
-
-    let write_confidence = search.scores.is_some();
     let scores = search.scores.unwrap_or(UNUSED_SCORES);
-    let confidence = match &search.field.planes.confidence {
-        Some(plane) => plane.array(),
-        None => {
-            // Without confidence the kernel never reads its confidence argument, so a single value
-            // stands in.
-            let placeholder = client.empty(size_of::<f32>());
-
-            // Safety: the placeholder holds one f32 and is never indexed.
-            unsafe { BufferArg::from_raw_parts(placeholder, 1) }
-        },
+    let confidence_range = match &search.field.planes.confidence {
+        Some(plane) => plane.range(),
+        None => client.dummy_buffer().whole(),
     };
+    let push = FinePush {
+        width: search.centre.width(),
+        height: search.centre.height(),
+        blksize: grid.blksize,
+        step: grid.step,
+        search_radius: search.search_radius,
+        across: grid.across,
+        use_seed: u32::from(search.use_seed),
+        write_confidence: u32::from(search.scores.is_some()),
+        noise_floor: scores.noise_floor,
+        thsad: scores.thsad,
+    };
+    let bindings = [
+        search.centre.range(),
+        search.neighbour.range(),
+        search.field.planes.vectors.range(),
+        search.field.planes.sads.range(),
+        confidence_range,
+    ];
 
-    let centre = search.centre.array();
-    let neighbour = search.neighbour.array();
-    let vectors = search.field.planes.vectors.array();
-    let sads = search.field.planes.sads.array();
-    let width = search.centre.width();
-    let height = search.centre.height();
-
-    // Safety: one cube per block of `grid`, each reading its block and window clamped to the planes, and
-    // writing only its own block's entries.
-    unsafe {
-        block_match_fine_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            centre,
-            neighbour,
-            vectors,
-            sads,
-            confidence,
-            scores.noise_floor,
-            scores.thsad,
-            use_seed,
-            write_confidence,
-            width,
-            height,
-            grid.blksize,
-            grid.step,
-            search.search_radius,
-            grid.across,
-        );
-    }
+    launch_groups(
+        client,
+        &motion_shaders::BLOCK_MATCH_FINE,
+        &[],
+        &push,
+        &bindings,
+        [grid.across, grid.down, 1],
+    )
 }
 
 /// The coarse search over the coarsest level, seeding every block of `field`.
 fn launch_coarse(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     centre: &DevicePlane<'_>,
     neighbour: &DevicePlane<'_>,
     field: &MotionField<'_>,
     settings: &MotionSettings,
-) {
+) -> Result<(), GpuError> {
     let grid = &field.grid;
     let coarse_level = settings.pyramid_levels - 1;
     let level_scale = 1u32 << coarse_level;
@@ -395,33 +117,29 @@ fn launch_coarse(
     let across = centre.width().div_ceil(step).max(1);
     let down = centre.height().div_ceil(step).max(1);
 
-    let cubes = CubeCount::Static(across, down, 1);
-    let unit = dispatch.cube_dim();
-    let centre_array = centre.array();
-    let neighbour_array = neighbour.array();
-    let vectors = field.planes.vectors.array();
+    let push = CoarsePush {
+        level_width: centre.width(),
+        level_height: centre.height(),
+        blksize,
+        step,
+        search_radius: settings.search_radius,
+        level_scale,
+        fine_across: grid.across,
+        fine_down: grid.down,
+        fine_step: grid.step,
+        coarse_across: across,
+        coarse_down: down,
+    };
+    let bindings = [centre.range(), neighbour.range(), field.planes.vectors.range()];
 
-    // Safety: one cube per coarse block, each reading its block and window clamped to the level, and
-    // writing the fine blocks inside its span, which no other coarse block reaches.
-    unsafe {
-        block_match_coarse_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            centre_array,
-            neighbour_array,
-            vectors,
-            centre.width(),
-            centre.height(),
-            blksize,
-            step,
-            settings.search_radius,
-            level_scale,
-            grid.across,
-            grid.down,
-            grid.step,
-        );
-    }
+    launch_groups(
+        client,
+        &motion_shaders::BLOCK_MATCH_COARSE,
+        &[],
+        &push,
+        &bindings,
+        [across, down, 1],
+    )
 }
 
 /// Asserts that `scores`, when given, can score a block.
@@ -460,14 +178,13 @@ pub(super) fn assert_pyramids(centre: &Pyramid<'_>, neighbour: &Pyramid<'_>, lev
 /// `field.pel` must equal `settings.pel`. With `pel` 2 the result is then refined to half pixels, as
 /// [refine_half_pel] does. `scores` is given exactly when `field` has a confidence plane.
 pub fn search(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     centre: &Pyramid<'_>,
     neighbour: &Pyramid<'_>,
     field: &MotionField<'_>,
     settings: &MotionSettings,
     scores: Option<ConfidenceScores>,
-) {
+) -> Result<(), GpuError> {
     debug_assert_eq!(settings.validate(), Ok(()));
     assert_pyramids(centre, neighbour, settings.pyramid_levels);
     assert_field(field);
@@ -486,7 +203,7 @@ pub fn search(
         let coarse_level = settings.pyramid_levels as usize - 1;
         let coarse_centre = &centre.levels[coarse_level];
         let coarse_neighbour = &neighbour.levels[coarse_level];
-        launch_coarse(client, dispatch, coarse_centre, coarse_neighbour, field, settings);
+        launch_coarse(client, coarse_centre, coarse_neighbour, field, settings)?;
     }
 
     let whole_pixels = MotionField { pel: 1, ..*field };
@@ -498,11 +215,13 @@ pub fn search(
         use_seed: seeded,
         scores,
     };
-    launch_fine(client, dispatch, fine);
+    launch_fine(client, fine)?;
 
     if settings.pel == 2 {
-        refine_half_pel(client, dispatch, centre, neighbour, &whole_pixels);
+        refine_half_pel(client, centre, neighbour, &whole_pixels)?;
     }
+
+    Ok(())
 }
 
 /// Searches `refine_radius` pixels around the seed already in `field` at full resolution, writing the
@@ -511,14 +230,13 @@ pub fn search(
 /// `field` must have `pel` 1 and keeps it. For half pixels, follow it with [refine_half_pel]. `scores` is
 /// given exactly when `field` has a confidence plane.
 pub fn refine_seed(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     centre: &Pyramid<'_>,
     neighbour: &Pyramid<'_>,
     field: &MotionField<'_>,
     refine_radius: u32,
     scores: Option<ConfidenceScores>,
-) {
+) -> Result<(), GpuError> {
     assert_pyramids(centre, neighbour, 1);
     assert_field(field);
     assert_whole_pel_field(field, "refine_seed");
@@ -537,5 +255,5 @@ pub fn refine_seed(
         use_seed: true,
         scores,
     };
-    launch_fine(client, dispatch, fine);
+    launch_fine(client, fine)
 }

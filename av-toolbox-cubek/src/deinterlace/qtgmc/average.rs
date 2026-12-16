@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::deinterlace as shader;
+use crate::{DevicePlane, assert_plane};
 
 /// The largest number of planes one weighted sum takes.
 pub const MAX_AVERAGED: usize = 5;
@@ -54,38 +55,27 @@ pub fn tr0_taps(tr0: u32) -> Vec<(i32, f32)> {
         .collect()
 }
 
-#[cube(launch_unchecked)]
-fn weighted_sum_kernel(
-    planes: &Sequence<Box<[f32]>>,
-    weights: &Sequence<f32>,
-    output: &mut [f32],
-    #[comptime] count: u32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let mut total = 0.0f32;
-
-    #[unroll]
-    for plane in 0..count {
-        let index = plane as usize;
-        total += planes.index(index)[ABSOLUTE_POS] * *weights.index(index);
-    }
-
-    output[ABSOLUTE_POS] = total;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct WeightedSumPush {
+    samples: u32,
+    row_stride: u32,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    w3: f32,
+    w4: f32,
 }
 
 /// Writes `Σ weights[i] × planes[i]` into `output`.
 ///
 /// The same plane may appear more than once, to weigh it again.
 pub fn weighted_sum(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: &[DevicePlane<'_>],
     weights: &[f32],
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     assert!(
         (1..=MAX_AVERAGED).contains(&planes.len()),
         "{} planes, expected 1..={MAX_AVERAGED}",
@@ -103,30 +93,35 @@ pub fn weighted_sum(
     let height = output.height();
     assert_plane(&output, width, height, "output");
 
-    let mut plane_args = SequenceArg::<Box<[f32]>>::new();
-    let mut weight_args = SequenceArg::<f32>::new();
-    for (plane, weight) in planes.iter().zip(weights) {
+    let mut padded_weights = [0.0f32; MAX_AVERAGED];
+    let mut padded_ranges = [planes[0].range(); MAX_AVERAGED];
+    for (index, (plane, weight)) in planes.iter().zip(weights).enumerate() {
         assert_plane(plane, width, height, "plane");
-
-        plane_args.push(plane.array());
-        weight_args.push(*weight);
+        padded_ranges[index] = plane.range();
+        padded_weights[index] = *weight;
     }
 
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::WEIGHTED_SUM;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = WeightedSumPush {
+        samples: samples as u32,
+        row_stride,
+        w0: padded_weights[0],
+        w1: padded_weights[1],
+        w2: padded_weights[2],
+        w3: padded_weights[3],
+        w4: padded_weights[4],
+    };
+    let bindings = [
+        padded_ranges[0],
+        padded_ranges[1],
+        padded_ranges[2],
+        padded_ranges[3],
+        padded_ranges[4],
+        output.range(),
+    ];
 
-    // Safety: every plane and the output hold `width` by `height` f32 samples, and each unit reads and
-    // writes only its own sample.
-    unsafe {
-        weighted_sum_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            plane_args,
-            weight_args,
-            output_array,
-            planes.len() as u32,
-        );
-    }
+    launch_groups(client, kernel, &[planes.len() as u32], &push, &bindings, groups)
 }

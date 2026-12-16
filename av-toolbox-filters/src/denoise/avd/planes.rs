@@ -1,6 +1,6 @@
 use av_denoise_core::{ChromaLayout, ChromaSiting, Geometry};
 use av_toolbox_core::StageError;
-use av_toolbox_gpu::{ChromaLocation, FrameFormat, FrameLayout, SampleFormat, Subsampling};
+use av_toolbox_gpu::{ChromaLocation, ColourRange, FrameFormat, FrameLayout, SampleFormat, Subsampling};
 
 use crate::planes::ChannelName;
 use crate::selection::{PlaneDefault, selected_planes};
@@ -98,6 +98,7 @@ pub(crate) fn engine_geometry(input: &FrameFormat) -> Geometry {
         input: engine_sample(input.sample),
         output: av_denoise_core::SampleFormat::F32,
         chroma_siting,
+        full_range: input.colour.range == ColourRange::Full,
     }
 }
 

@@ -41,8 +41,8 @@ use super::cache::{FieldCache, FieldState, Motion, Neighbour, Place, Progress, R
 use crate::deinterlace::qtgmc::{Input, STAGE};
 use crate::deinterlace::rebuild::{FieldRebuilder, channel_plane};
 use crate::deinterlace::spatial::Predictor;
+use crate::dispatch::gpu_error;
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 /// The weight of `edi` in TR1 at a radius of 1.
 const TR1_EDI_WEIGHT_1: f32 = 0.25;
@@ -175,17 +175,16 @@ impl Chain {
         frame: DevicePlane<'_>,
         plane: usize,
         parity: Parity,
-    ) -> Scratch {
+    ) -> Result<Scratch, StageError> {
         let output = self.scratch(context, plane);
-        let sizing = Sizing(context);
         let planes = BobPlanes {
             frame,
             output: output.plane(),
         };
         let weights = self.tables.bob(plane, parity);
-        bob(self.rebuilder.client(), &sizing, planes, weights);
+        bob(self.rebuilder.client(), planes, weights).map_err(|error| gpu_error(STAGE, error))?;
 
-        output
+        Ok(output)
     }
 
     /// The `edi` of both fields of one plane of a widened frame, the top field first.
@@ -196,12 +195,12 @@ impl Chain {
         plane: usize,
     ) -> Result<[Scratch; 2], StageError> {
         if let Predictor::Cubic = self.predictor {
-            let top = self.bobbed(context, frame, plane, Parity::Top);
-            let bottom = self.bobbed(context, frame, plane, Parity::Bottom);
+            let top = self.bobbed(context, frame, plane, Parity::Top)?;
+            let bottom = self.bobbed(context, frame, plane, Parity::Bottom)?;
             return Ok([top, bottom]);
         }
 
-        let rebuilt = self.rebuilder.both_fields(context, plane, frame);
+        let rebuilt = self.rebuilder.both_fields(context, plane, frame)?;
         match <[Scratch; 2]>::try_from(rebuilt) {
             Ok(fields) => Ok(fields),
             Err(_) => Err(no_prediction(plane)),
@@ -224,11 +223,12 @@ impl Chain {
 
         for (plane, channel) in self.input.channels().iter().enumerate() {
             let source = channel_plane(STAGE, frame, *channel)?;
-            let widened = self.rebuilder.widened(context, source, *channel);
+            let widened = self.rebuilder.widened(context, source, *channel)?;
 
             if plane == 0 {
-                let bobbed = parities.map(|parity| self.bobbed(context, widened.plane(), 0, parity));
-                bobs = Some(bobbed);
+                let first_bob = self.bobbed(context, widened.plane(), 0, parities[0])?;
+                let second_bob = self.bobbed(context, widened.plane(), 0, parities[1])?;
+                bobs = Some([first_bob, second_bob]);
             }
 
             let [top, bottom] = self.interpolated(context, widened.plane(), plane)?;
@@ -288,7 +288,6 @@ impl Chain {
         }
 
         let client = self.rebuilder.client();
-        let sizing = Sizing(context);
         let centre_bob = held(&state.bob, "bob", field)?.plane();
 
         let mut bob_planes = Vec::with_capacity(sources.len());
@@ -300,7 +299,8 @@ impl Chain {
 
         let weights: Vec<f32> = taps.iter().map(|(_, weight)| *weight).collect();
         let averaged = self.scratch(context, 0);
-        weighted_sum(client, &sizing, &bob_planes, &weights, averaged.plane());
+        weighted_sum(client, &bob_planes, &weights, averaged.plane())
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let [difference, first, positive_choke, negative_choke] = self.scratches(context, 0);
         let repaired = self.scratch(context, 0);
@@ -313,7 +313,7 @@ impl Chain {
             negative_choke: negative_choke.plane(),
             output: repaired.plane(),
         };
-        shimmer(client, &sizing, repair, self.bits);
+        shimmer(client, repair, self.bits).map_err(|error| gpu_error(STAGE, error))?;
 
         let [spread, merged] = self.scratches(context, 0);
         let search_clip = self.scratch(context, 0);
@@ -326,9 +326,10 @@ impl Chain {
             },
             output: search_clip.plane(),
         };
-        search_clip_from_repaired(client, &sizing, &self.tables, searching, self.bits);
+        search_clip_from_repaired(client, &self.tables, searching, self.bits)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
-        let pyramid = self.pyramid(context, search_clip.plane());
+        let pyramid = self.pyramid(context, search_clip.plane())?;
 
         let Some(state) = cache.field_mut(field) else {
             return Err(lost_slot("state", field));
@@ -340,9 +341,12 @@ impl Chain {
     }
 
     /// The normalised `search_clip` at every level the search reads.
-    fn pyramid(&self, context: &FrameContext, search_clip: DevicePlane<'_>) -> Vec<Scratch> {
+    fn pyramid(
+        &self,
+        context: &FrameContext,
+        search_clip: DevicePlane<'_>,
+    ) -> Result<Vec<Scratch>, StageError> {
         let client = self.rebuilder.client();
-        let sizing = Sizing(context);
         let luma = self.shapes[0];
 
         let levels: Vec<Scratch> = (0..self.settings.motion.pyramid_levels)
@@ -351,13 +355,14 @@ impl Chain {
                 Scratch::new::<f32>(context, width, height)
             })
             .collect();
-        normalise(client, &sizing, search_clip, levels[0].plane(), self.bits);
+        normalise(client, search_clip, levels[0].plane(), self.bits)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let planes = levels.iter().map(Scratch::plane).collect();
         let pyramid = Pyramid { levels: planes };
-        build_pyramid(client, &sizing, &pyramid);
+        build_pyramid(client, &pyramid).map_err(|error| gpu_error(STAGE, error))?;
 
-        levels
+        Ok(levels)
     }
 
     /// The neighbours of `field` up to `max_tr` away that exist, as `(delta, field)`, or `None` while
@@ -395,7 +400,7 @@ impl Chain {
     /// The search to the next field is the repair's, when the repair ran one.
     pub(super) fn find_motion(
         &self,
-        context: &FrameContext,
+        _context: &FrameContext,
         cache: &mut FieldCache,
         field: usize,
     ) -> Result<bool, StageError> {
@@ -414,13 +419,20 @@ impl Chain {
         let mut reused = state.next_search.take();
 
         let client = self.rebuilder.client();
-        let sizing = Sizing(context);
         let settings = &self.settings.motion;
         let fresh_count = found.len() - usize::from(reused.is_some());
-        let mut fresh = cache.take_buffers(client, &self.grid, fresh_count).into_iter();
+        let mut fresh = cache
+            .take_buffers(client, &self.grid, fresh_count)
+            .map_err(|error| gpu_error(STAGE, error))?
+            .into_iter();
         let flags = match found.len() {
             0 => None,
-            count => Some(cache.take_flags(client, count)),
+            count => {
+                let taken = cache
+                    .take_flags(client, count)
+                    .map_err(|error| gpu_error(STAGE, error))?;
+                Some(taken)
+            },
         };
 
         let state = state_of(cache, field)?;
@@ -454,7 +466,8 @@ impl Chain {
             };
 
             let motion_field = buffers.field(settings.pel, false);
-            search(client, &sizing, &centre, &searched, &motion_field, settings, None);
+            search(client, &centre, &searched, &motion_field, settings, None)
+                .map_err(|error| gpu_error(STAGE, error))?;
 
             neighbours.push(Neighbour {
                 delta,
@@ -468,7 +481,8 @@ impl Chain {
                 .iter()
                 .map(|neighbour| neighbour.buffers.field(settings.pel, false))
                 .collect();
-            scene_change_flags(client, &fields, flags.plane(), self.settings.scene_change);
+            scene_change_flags(client, &fields, flags.plane(), self.settings.scene_change)
+                .map_err(|error| gpu_error(STAGE, error))?;
         }
 
         let Some(state) = cache.field_mut(field) else {
@@ -521,23 +535,22 @@ impl Chain {
         neighbours: &[DegrainNeighbour<'_>],
         settings: &DegrainSettings,
         plane: usize,
-    ) -> Scratch {
+    ) -> Result<Scratch, StageError> {
         let output = self.scratch(context, plane);
-        let sizing = Sizing(context);
         let scale = self.shapes[plane].scale;
         let client = self.rebuilder.client();
         degrain(
             client,
-            &sizing,
             centre,
             neighbours,
             output.plane(),
             settings,
             scale,
             plane > 0,
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
-        output
+        Ok(output)
     }
 
     fn merged(
@@ -547,19 +560,12 @@ impl Chain {
         second: DevicePlane<'_>,
         weight: f32,
         plane: usize,
-    ) -> Scratch {
+    ) -> Result<Scratch, StageError> {
         let output = self.scratch(context, plane);
-        let sizing = Sizing(context);
-        merge(
-            self.rebuilder.client(),
-            &sizing,
-            first,
-            second,
-            output.plane(),
-            weight,
-        );
+        merge(self.rebuilder.client(), first, second, output.plane(), weight)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
-        output
+        Ok(output)
     }
 
     /// The upper and lower temporal limits of `edi`, from its neighbours at ±1 compensated onto it.
@@ -572,7 +578,6 @@ impl Chain {
         plane: usize,
     ) -> Result<(Scratch, Scratch), StageError> {
         let client = self.rebuilder.client();
-        let sizing = Sizing(context);
         let pel = self.settings.motion.pel;
         let scale = self.shapes[plane].scale;
 
@@ -595,7 +600,8 @@ impl Chain {
             };
             let motion_field = neighbour.buffers.field(pel, false);
             let flag = flags.flag(index as u32);
-            compensate(client, &sizing, planes, &motion_field, flag, scale);
+            compensate(client, planes, &motion_field, flag, scale)
+                .map_err(|error| gpu_error(STAGE, error))?;
 
             compensated.push(output);
         }
@@ -603,14 +609,8 @@ impl Chain {
         let upper = self.scratch(context, plane);
         let lower = self.scratch(context, plane);
         let neighbour_planes: Vec<_> = compensated.iter().map(Scratch::plane).collect();
-        temporal_limits(
-            client,
-            &sizing,
-            edi,
-            &neighbour_planes,
-            upper.plane(),
-            lower.plane(),
-        );
+        temporal_limits(client, edi, &neighbour_planes, upper.plane(), lower.plane())
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok((upper, lower))
     }
@@ -630,25 +630,31 @@ impl Chain {
 
         let settings = &self.settings.tr1_degrain;
         let near = self.degrain_neighbours(cache, motion, |delta| delta.abs() == 1, edi_of, plane)?;
-        let first = self.degrained(context, edi, &near, settings, plane);
+        let first = self.degrained(context, edi, &near, settings, plane)?;
         if self.settings.tr1 == 1 {
-            let smoothed = self.merged(context, first.plane(), edi, TR1_EDI_WEIGHT_1, plane);
+            let smoothed = self.merged(context, first.plane(), edi, TR1_EDI_WEIGHT_1, plane)?;
             return Ok(Some(smoothed));
         }
 
         let far = self.degrain_neighbours(cache, motion, |delta| delta.abs() == 2, edi_of, plane)?;
-        let second = self.degrained(context, edi, &far, settings, plane);
-        let blended = self.merged(context, first.plane(), second.plane(), TR1_SECOND_WEIGHT, plane);
-        let smoothed = self.merged(context, blended.plane(), edi, TR1_EDI_WEIGHT_2, plane);
+        let second = self.degrained(context, edi, &far, settings, plane)?;
+        let blended = self.merged(context, first.plane(), second.plane(), TR1_SECOND_WEIGHT, plane)?;
+        let smoothed = self.merged(context, blended.plane(), edi, TR1_EDI_WEIGHT_2, plane)?;
 
         Ok(Some(smoothed))
     }
 
     /// The resharpen and, on luma, the back-blend of `smoothed`, `None` when sharpening is off.
-    fn sharpened(&self, context: &FrameContext, smoothed: DevicePlane<'_>, plane: usize) -> Option<Scratch> {
-        let strength = self.settings.strength?;
+    fn sharpened(
+        &self,
+        context: &FrameContext,
+        smoothed: DevicePlane<'_>,
+        plane: usize,
+    ) -> Result<Option<Scratch>, StageError> {
+        let Some(strength) = self.settings.strength else {
+            return Ok(None);
+        };
         let client = self.rebuilder.client();
-        let sizing = Sizing(context);
 
         let [first, second] = self.scratches(context, plane);
         let resharpened = self.scratch(context, plane);
@@ -658,16 +664,16 @@ impl Chain {
         };
         smode2_resharpen(
             client,
-            &sizing,
             smoothed,
             scratch,
             resharpened.plane(),
             strength,
             self.bits,
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
         if plane > 0 {
-            return Some(resharpened);
+            return Ok(Some(resharpened));
         }
 
         let back_blended = self.scratch(context, plane);
@@ -680,9 +686,9 @@ impl Chain {
             },
             output: back_blended.plane(),
         };
-        back_blend(client, &sizing, &self.tables, planes, self.bits);
+        back_blend(client, &self.tables, planes, self.bits).map_err(|error| gpu_error(STAGE, error))?;
 
-        Some(back_blended)
+        Ok(Some(back_blended))
     }
 
     /// The temporal limits, TR1, resharpen, back-blend and limit of one plane of `field`.
@@ -701,19 +707,18 @@ impl Chain {
         let (upper, lower) = self.limits(context, cache, motion, edi, plane)?;
         let smoothed = self.smoothed(context, cache, motion, edi, plane)?;
         let smoothed_plane = smoothed.as_ref().map_or(edi, Scratch::plane);
-        let sharpened = self.sharpened(context, smoothed_plane, plane);
+        let sharpened = self.sharpened(context, smoothed_plane, plane)?;
         let sharpened_plane = sharpened.as_ref().map_or(smoothed_plane, Scratch::plane);
 
         let limited = self.scratch(context, plane);
-        let sizing = Sizing(context);
         clamp_between(
             self.rebuilder.client(),
-            &sizing,
             sharpened_plane,
             upper.plane(),
             lower.plane(),
             limited.plane(),
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok(limited)
     }
@@ -800,14 +805,13 @@ impl Chain {
                 let within = |delta: i32| delta.abs() <= radius;
                 let neighbours = self.degrain_neighbours(cache, motion, within, limited_of, plane)?;
                 let settings = &self.settings.tr2_degrain;
-                let degrained = self.degrained(context, limited, &neighbours, settings, plane);
+                let degrained = self.degrained(context, limited, &neighbours, settings, plane)?;
                 Some(degrained)
             },
         };
         let stable_plane = stable.as_ref().map_or(limited, Scratch::plane);
 
         let client = self.rebuilder.client();
-        let sizing = Sizing(context);
         let [difference, first, positive_choke, negative_choke] = self.scratches(context, plane);
         let output = self.scratch(context, plane);
         let repair = ShimmerPlanes {
@@ -819,7 +823,7 @@ impl Chain {
             negative_choke: negative_choke.plane(),
             output: output.plane(),
         };
-        shimmer(client, &sizing, repair, self.bits);
+        shimmer(client, repair, self.bits).map_err(|error| gpu_error(STAGE, error))?;
 
         let channel = self.input.channels()[plane];
 

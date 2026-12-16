@@ -12,11 +12,15 @@ use av_toolbox_core::{
     StreamType,
 };
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_cubek::dehalo::edge_clean::{EdgeCleanParams, levels, offset_difference, threshold_mask};
-use av_toolbox_cubek::dehalo::fine::RampPlanes;
-use av_toolbox_cubek::dehalo::{DifferencePlanes, MergePlanes, merge_masked};
+use av_toolbox_cubek::dehalo::edge_clean::{
+    EdgeCleanParams,
+    PrewittBoxMergePlanes,
+    offset_diff_levels,
+    prewitt_threshold_box_merge,
+    prewitt_threshold_merge,
+};
+use av_toolbox_cubek::dehalo::{DifferencePlanes, MergePlanes};
 use av_toolbox_cubek::depth::Element;
-use av_toolbox_cubek::neighbourhood::{NeighbourPlanes, Smooth, prewitt, smooth};
 use av_toolbox_cubek::rgvs::{
     GrainBorder,
     RemoveGrainMode,
@@ -29,12 +33,13 @@ use av_toolbox_cubek::rgvs::{
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -48,12 +53,12 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::{accepts_integer_or_f32_frames, between_u32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::padded_warp::padded_warp;
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "dehalo/edge_clean";
 
@@ -129,14 +134,13 @@ pub(crate) fn edge_clean_params(
 /// Runs havsfunc's EdgeCleaner particle-cleaning pass into `output`, merging `input` back in
 /// wherever small bright particles are found in `result`.
 fn smode_clean(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     input: DevicePlane<'_>,
     result: DevicePlane<'_>,
     output: DevicePlane<'_>,
     params: &EdgeCleanParams,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let peak = params.peak();
@@ -149,40 +153,31 @@ fn smode_clean(
     };
     remove_grain(
         client,
-        &sizing,
         smooth_planes,
         RemoveGrainMode::Seventeen,
         GrainBorder::Copy,
-    );
-
-    let diff = Scratch::new::<f32>(context, width, height);
-    let diff_plane = diff.plane();
-    let neutral = params.scale(128.0);
-    let diff_planes = DifferencePlanes {
-        first: input,
-        second: smoothed_plane,
-        output: diff_plane,
-    };
-    offset_difference(client, &sizing, diff_planes, neutral);
+    )?;
 
     let brightened = Scratch::new::<f32>(context, width, height);
     let brightened_plane = brightened.plane();
+    let neutral = params.scale(128.0);
     let levels_low = params.scale(40.0);
     let levels_span = params.scale(128.0);
     let exponent = 1.0 / 0.35;
-    let levels_planes = RampPlanes {
-        input: diff_plane,
+    let diff_planes = DifferencePlanes {
+        first: input,
+        second: smoothed_plane,
         output: brightened_plane,
     };
-    levels(
+    offset_diff_levels(
         client,
-        &sizing,
-        levels_planes,
+        diff_planes,
+        neutral,
         levels_low,
         levels_span,
         exponent,
         peak,
-    );
+    )?;
 
     let cleaned = Scratch::new::<f32>(context, width, height);
     let cleaned_plane = cleaned.plane();
@@ -190,59 +185,28 @@ fn smode_clean(
         input: brightened_plane,
         output: cleaned_plane,
     };
-    remove_grain(
-        client,
-        &sizing,
-        clean_planes,
-        RemoveGrainMode::Seven,
-        GrainBorder::Copy,
-    );
+    remove_grain(client, clean_planes, RemoveGrainMode::Seven, GrainBorder::Copy)?;
 
-    let particle_edges = Scratch::new::<f32>(context, width, height);
-    let particle_edges_plane = particle_edges.plane();
-    let particle_edge_planes = NeighbourPlanes {
-        input: cleaned_plane,
-        output: particle_edges_plane,
-    };
-    prewitt(client, &sizing, particle_edge_planes, peak);
-
-    let particles = Scratch::new::<f32>(context, width, height);
-    let particles_plane = particles.plane();
     let threshold_low = params.scale(4.0);
     let particle_high = params.scale(16.0);
-    let particle_planes = RampPlanes {
-        input: particle_edges_plane,
-        output: particles_plane,
-    };
-    threshold_mask(
-        client,
-        &sizing,
-        particle_planes,
-        threshold_low,
-        particle_high,
-        peak,
-        false,
-    );
-
     let merge_planes = MergePlanes {
         clip: result,
         filtered: input,
-        mask: particles_plane,
+        mask: cleaned_plane,
         output,
     };
-    merge_masked(client, &sizing, merge_planes, peak);
+    prewitt_threshold_merge(client, merge_planes, threshold_low, particle_high, peak, false)
 }
 
 /// Runs havsfunc's EdgeCleaner on one f32 plane, warp-sharpening then repairing away from strong
 /// edges.
 fn edge_clean(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     params: &EdgeCleanParams,
-) {
-    let sizing = Sizing(context);
+) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
     let peak = params.peak();
@@ -250,7 +214,7 @@ fn edge_clean(
     let warped = Scratch::new::<f32>(context, width, height);
     let warped_plane = warped.plane();
     let warp_params = params.warp_params();
-    padded_warp(client, context, input, warped_plane, &warp_params);
+    padded_warp(client, context, input, warped_plane, &warp_params)?;
 
     let repaired_scratch = if params.rep {
         let repaired = Scratch::new::<f32>(context, width, height);
@@ -260,7 +224,7 @@ fn edge_clean(
             reference: input,
             output: repaired_plane,
         };
-        repair(client, &sizing, main_repair_planes, params.rmode);
+        repair(client, main_repair_planes, params.rmode)?;
 
         Some(repaired)
     } else {
@@ -272,40 +236,6 @@ fn edge_clean(
         None => warped_plane,
     };
 
-    let edges = Scratch::new::<f32>(context, width, height);
-    let edges_plane = edges.plane();
-    let edge_planes = NeighbourPlanes {
-        input,
-        output: edges_plane,
-    };
-    prewitt(client, &sizing, edge_planes, peak);
-
-    let thresholded = Scratch::new::<f32>(context, width, height);
-    let thresholded_plane = thresholded.plane();
-    let threshold_low = params.scale(4.0);
-    let threshold_high = params.scale(32.0);
-    let threshold_planes = RampPlanes {
-        input: edges_plane,
-        output: thresholded_plane,
-    };
-    threshold_mask(
-        client,
-        &sizing,
-        threshold_planes,
-        threshold_low,
-        threshold_high,
-        peak,
-        true,
-    );
-
-    let mask = Scratch::new::<f32>(context, width, height);
-    let mask_plane = mask.plane();
-    let mask_planes = NeighbourPlanes {
-        input: thresholded_plane,
-        output: mask_plane,
-    };
-    smooth(client, &sizing, mask_planes, Smooth::Box);
-
     let merged_scratch = if params.hot || params.smode {
         Some(Scratch::new::<f32>(context, width, height))
     } else {
@@ -316,13 +246,14 @@ fn edge_clean(
         Some(scratch) => scratch.plane(),
         None => output,
     };
-    let merge_planes = MergePlanes {
+    let threshold_low = params.scale(4.0);
+    let threshold_high = params.scale(32.0);
+    let merge_planes = PrewittBoxMergePlanes {
         clip: input,
         filtered: main_plane,
-        mask: mask_plane,
         output: merge_target,
     };
-    merge_masked(client, &sizing, merge_planes, peak);
+    prewitt_threshold_box_merge(client, merge_planes, threshold_low, threshold_high, peak, true)?;
 
     let hot_scratch = if params.hot && params.smode {
         Some(Scratch::new::<f32>(context, width, height))
@@ -340,7 +271,7 @@ fn edge_clean(
             reference: input,
             output: hot_target,
         };
-        repair(client, &sizing, hot_repair_planes, RepairMode::Two);
+        repair(client, hot_repair_planes, RepairMode::Two)?;
 
         hot_target
     } else {
@@ -348,8 +279,10 @@ fn edge_clean(
     };
 
     if params.smode {
-        smode_clean(client, context, input, after_hot, output, params);
+        smode_clean(client, context, input, after_hot, output, params)?;
     }
+
+    Ok(())
 }
 
 fn not_frames() -> StageError {
@@ -473,7 +406,7 @@ impl FilterDefinition for EdgeClean {
 
 /// Runs `dehalo/edge_clean` on every selected plane of a frame.
 struct Cleaner {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     params: EdgeCleanParams,
 }
@@ -486,9 +419,8 @@ impl PlaneFilter for Cleaner {
         input: DevicePlane<'_>,
         output: DevicePlane<'_>,
     ) -> Result<(), StageError> {
-        edge_clean(&self.client, context, input, output, &self.params);
-
-        Ok(())
+        edge_clean(&self.client, context, input, output, &self.params)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use cubecl::prelude::{CubeCount, CubeDim};
-
 #[cfg(test)]
 use crate::DeviceAllocator;
 use crate::batch::{PendingBatch, PlaneMap};
@@ -23,7 +21,7 @@ use crate::frame::{
     StreamItem,
 };
 use crate::memory::{BufferPool, FrameBudget, HostPool, Ring, RingSpec, RuntimeError};
-use crate::{Attachments, Capabilities, MetaRecord, StreamPolicy};
+use crate::{Attachments, Capabilities, MetaRecord};
 
 /// One item to put on the device.
 ///
@@ -99,7 +97,7 @@ impl FrameContext {
     /// A context over a fake allocator, for tests that need no device.
     #[cfg(test)]
     fn for_testing(allocator: Arc<dyn DeviceAllocator>, capabilities: Capabilities) -> Self {
-        let pool = BufferPool::new(allocator, StreamPolicy::SharedStream);
+        let pool = BufferPool::new(allocator);
 
         Self::new(pool, capabilities)
     }
@@ -126,6 +124,11 @@ impl FrameContext {
     /// The budget this context charges its allocations to, if it has one.
     pub fn budget(&self) -> Option<&Arc<FrameBudget>> {
         self.pool.budget()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_free_buffers(&self) -> usize {
+        self.host.free_buffers()
     }
 
     /// A frame of `format`, carrying `meta`.
@@ -221,37 +224,35 @@ impl FrameContext {
 
     /// Starts reading every plane of every item back from the device.
     ///
-    /// Nothing is converted on the way out. A frame already sits in the format its consumer
-    /// negotiated for, so this is a straight readback. The map that will later cut the read apart
-    /// is built first, and handles are pulled from `items` by walking that same map, so the two
-    /// can never disagree on where a plane belongs. The items go to the batch, which holds them
-    /// until the read lands, so nothing the read is about to copy from is recycled under it.
-    pub fn unload(&self, items: Vec<StreamItem>) -> PendingBatch {
+    /// The items stay alive inside the returned [PendingBatch] until the read completes or drops,
+    /// preventing their backing buffers from recycling while the transfer is in flight.
+    pub fn unload(&self, items: Vec<StreamItem>) -> Result<PendingBatch, RuntimeError> {
         let map = PlaneMap::for_items(&items);
+        if map.shapes().is_empty() {
+            return Ok(PendingBatch::new(None, map, items, self.host.clone()));
+        }
 
-        let handles = map
+        let ranges: Vec<_> = map
             .shapes()
             .iter()
             .map(|shape| {
-                items[shape.item]
+                let plane = items[shape.item]
                     .plane(shape.channel)
-                    .expect("the map only names channels the item's format carries")
-                    .buffer()
-                    .handle()
-                    .clone()
+                    .expect("the map only names channels the item's format carries");
+                (
+                    plane.buffer().device_buffer().clone(),
+                    plane.offset(),
+                    plane.bytes(),
+                )
             })
             .collect();
-        let read = self.pool.read(handles);
+        let read = self.pool.read(&ranges)?;
 
-        PendingBatch::new(read, map, items)
+        Ok(PendingBatch::new(Some(read), map, items, self.host.clone()))
     }
 
     /// The batch of one: unloads `item` and hands back the single result.
-    ///
-    /// This carries no readback logic of its own, so a fix to
-    /// [FrameContext::unload](crate::FrameContext::unload) never has a second copy left behind
-    /// here to drift from it.
-    pub fn unload_one(&self, item: StreamItem) -> PendingBatch {
+    pub fn unload_one(&self, item: StreamItem) -> Result<PendingBatch, RuntimeError> {
         self.unload(vec![item])
     }
 
@@ -276,17 +277,7 @@ impl FrameContext {
     /// Reads a device item back as a host item in the same place in the stream, waiting for it to
     /// land.
     pub fn unload_host(&self, item: StreamItem) -> Result<HostStreamItem, RuntimeError> {
-        let landed = self
-            .unload_one(item)
-            .wait()?
-            .into_iter()
-            .next()
-            .expect("a batch of one item lands as exactly one item");
-
-        let meta = landed.meta().clone();
-        let (format, planes) = landed.into_planes().into_parts();
-
-        Ok(HostPool::adopt_item(format, planes, meta))
+        self.unload_one(item)?.wait_host()
     }
 
     /// Memory for one step's working set, returned to the pool when it drops.
@@ -305,53 +296,85 @@ impl FrameContext {
         &self.capabilities
     }
 
-    pub fn stream_policy(&self) -> StreamPolicy {
-        self.pool.stream_policy()
+    /// Computes workgroup counts covering `elements` with `workgroup_x` threads per group,
+    /// spreading across Y and Z when needed to stay within this device's limits.
+    pub fn workgroups_for(&self, elements: usize, workgroup_x: u32) -> [u32; 3] {
+        workgroups_1d(elements, workgroup_x, self.capabilities.max_workgroups)
     }
 
-    /// Submits the work this thread has queued, so another thread can safely use or reuse the
-    /// buffers it touched.
-    ///
-    /// It does nothing under [StreamPolicy::SharedStream], where every thread already queues on
-    /// one stream.
-    pub fn flush(&self) {
-        self.pool.flush();
+    /// Computes 2D workgroup counts covering `width` by `height` for a kernel with `workgroup`.
+    pub fn workgroups_2d(&self, width: u32, height: u32, workgroup: [u32; 3]) -> [u32; 3] {
+        workgroups_2d(width, height, workgroup)
     }
 
-    /// How many cubes cover `samples`, given [FrameContext::cube_dim](crate::FrameContext::cube_dim).
-    ///
-    /// A device refuses a launch that overruns any one axis of its cube count, so a count too
-    /// large for the first axis spreads into the second and then the third, rounding up. Every axis
-    /// is capped at what the device reports, so a count past all three caps multiplied together is
-    /// truncated rather than covered.
-    pub fn cube_count(&self, samples: usize) -> CubeCount {
-        let units_per_cube = self.cube_dim().num_elems() as usize;
-        let cubes = samples.div_ceil(units_per_cube);
+    /// Computes 3D workgroup counts covering `width`, `height`, and `depth` for `workgroup`.
+    pub fn workgroups_3d(&self, width: u32, height: u32, depth: u32, workgroup: [u32; 3]) -> [u32; 3] {
+        workgroups_3d(width, height, depth, workgroup)
+    }
+}
 
-        let (max_x, max_y, max_z) = self.capabilities.max_cube_count;
-
-        let x = cubes.min(max_x as usize);
-        let rows = cubes.div_ceil(x.max(1));
-        let y = rows.min(max_y as usize).max(1);
-        let layers = cubes.div_ceil((x * y).max(1));
-        let z = layers.min(max_z as usize).max(1);
-
-        CubeCount::Static(x as u32, y as u32, z as u32)
+/// Spreads `groups` workgroups across `[x, y, z]` without exceeding `max_workgroups`.
+///
+/// Returns `[0, 0, 0]` when `groups` is zero.
+pub fn spread_workgroups(groups: u64, max_workgroups: [u32; 3]) -> [u32; 3] {
+    if groups == 0 {
+        return [0, 0, 0];
     }
 
-    /// The cube shape kernels launch with, sized to what the device reports.
-    ///
-    /// The safe minimum plane width is squared into a two-dimensional cube, then both axes are
-    /// clamped so the total never exceeds `max_units_per_cube`.
-    pub fn cube_dim(&self) -> CubeDim {
-        let plane_width = self.capabilities.plane_size.0;
-        let max_units = self.capabilities.max_units_per_cube;
+    let max_x = u64::from(max_workgroups[0].max(1));
+    let max_y = u64::from(max_workgroups[1].max(1));
+    let max_z = u64::from(max_workgroups[2].max(1));
 
-        let width = plane_width.min(max_units);
-        let rows = (max_units / width).min(plane_width);
+    let x = groups.min(max_x);
+    let rows = groups.div_ceil(x);
+    let y = rows.min(max_y).max(1);
+    let layers = groups.div_ceil(x.saturating_mul(y).max(1));
+    let z = layers.min(max_z).max(1);
 
-        CubeDim::new_2d(width, rows)
+    [x as u32, y as u32, z as u32]
+}
+
+/// Computes workgroup counts covering `elements` with `workgroup_x` threads per workgroup.
+///
+/// Returns `[0, 0, 0]` when `elements` is zero.
+pub fn workgroups_1d(elements: usize, workgroup_x: u32, max_workgroups: [u32; 3]) -> [u32; 3] {
+    if elements == 0 {
+        return [0, 0, 0];
     }
+
+    debug_assert!(workgroup_x > 0, "workgroup_x must be positive");
+    let groups = (elements as u64).div_ceil(u64::from(workgroup_x));
+    spread_workgroups(groups, max_workgroups)
+}
+
+/// Computes 2D workgroup counts covering `width` by `height` for `workgroup`.
+pub fn workgroups_2d(width: u32, height: u32, workgroup: [u32; 3]) -> [u32; 3] {
+    if width == 0 || height == 0 {
+        return [0, 0, 0];
+    }
+
+    debug_assert!(
+        workgroup[0] > 0 && workgroup[1] > 0,
+        "2D workgroup dimensions must be positive"
+    );
+    [width.div_ceil(workgroup[0]), height.div_ceil(workgroup[1]), 1]
+}
+
+/// Computes 3D workgroup counts covering `width`, `height`, and `depth` for `workgroup`.
+pub fn workgroups_3d(width: u32, height: u32, depth: u32, workgroup: [u32; 3]) -> [u32; 3] {
+    if width == 0 || height == 0 || depth == 0 {
+        return [0, 0, 0];
+    }
+
+    debug_assert!(
+        workgroup[0] > 0 && workgroup[1] > 0 && workgroup[2] > 0,
+        "3D workgroup dimensions must be positive"
+    );
+    [
+        width.div_ceil(workgroup[0]),
+        height.div_ceil(workgroup[1]),
+        depth.div_ceil(workgroup[2]),
+    ]
 }
 
 /// A context has to move into whichever worker thread runs its stage.
@@ -398,30 +421,18 @@ mod tests {
 
     fn capabilities() -> Capabilities {
         Capabilities::builder(any_accelerator())
-            .plane_size(16, 16)
-            .max_units_per_cube(1024)
-            .max_cube_count(65535, 65535, 65535)
+            .subgroup_size(16)
+            .max_workgroup_invocations(1024)
+            .max_workgroups([65535, 65535, 65535])
             .build()
     }
 
-    /// A table whose cube count limits are small enough to bite, so a launch sized against it is
-    /// spread rather than piled onto the first axis.
-    ///
-    /// The cube is 16x16, so every cube covers 256 samples and each axis holds at most four.
     fn tight_capabilities() -> Capabilities {
         Capabilities::builder(any_accelerator())
-            .plane_size(16, 16)
-            .max_units_per_cube(1024)
-            .max_cube_count(4, 4, 4)
+            .subgroup_size(16)
+            .max_workgroup_invocations(1024)
+            .max_workgroups([4, 4, 4])
             .build()
-    }
-
-    /// The axes of a static count, which carries no `PartialEq` to compare whole.
-    fn axes(count: CubeCount) -> (u32, u32, u32) {
-        match count {
-            CubeCount::Static(x, y, z) => (x, y, z),
-            CubeCount::Dynamic(_) => panic!("expected a static cube count"),
-        }
     }
 
     fn frame_format() -> FrameFormat {
@@ -465,35 +476,6 @@ mod tests {
 
         assert_eq!(frame.meta().index, 7);
         assert_eq!(allocator.count(), 3, "one per plane of a yuv frame");
-    }
-
-    #[test]
-    fn flushing_a_flush_at_hand_off_context_submits_its_work() {
-        let counting = CountingAllocator::new(64);
-        let allocator = Arc::new(counting);
-        let shared = allocator.clone();
-        let pool = BufferPool::new(shared, StreamPolicy::FlushAtHandOff);
-        let device = capabilities();
-        let context = FrameContext::new(pool, device);
-
-        context.flush();
-
-        assert_eq!(context.stream_policy(), StreamPolicy::FlushAtHandOff);
-        assert_eq!(allocator.flushes(), 1);
-    }
-
-    #[test]
-    fn flushing_a_shared_stream_context_does_nothing() {
-        let counting = CountingAllocator::new(64);
-        let allocator = Arc::new(counting);
-        let shared = allocator.clone();
-        let device = capabilities();
-        let context = FrameContext::for_testing(shared, device);
-
-        context.flush();
-
-        assert_eq!(context.stream_policy(), StreamPolicy::SharedStream);
-        assert_eq!(allocator.flushes(), 0);
     }
 
     /// The carried-forward defect: a stage that is not one frame in, one frame out must not
@@ -595,7 +577,11 @@ mod tests {
             StreamItem::Mask(context.alloc_mask(&mask_format(), FrameMeta::at(1))),
         ];
 
-        let landed = context.unload(items).wait().expect("the fake lands");
+        let landed = context
+            .unload(items)
+            .expect("the fake starts")
+            .wait()
+            .expect("the fake lands");
 
         assert_eq!(landed.len(), 2);
         assert_eq!(landed[0].len(), 3);
@@ -610,6 +596,7 @@ mod tests {
 
         let landed = context
             .unload_one(StreamItem::Mask(mask))
+            .expect("the fake starts")
             .wait()
             .expect("the fake lands");
 
@@ -637,7 +624,11 @@ mod tests {
             StreamItem::Mask(context.alloc_mask(&smaller_mask, FrameMeta::at(1))),
         ];
 
-        let landed = context.unload(items).wait().expect("the fake lands");
+        let landed = context
+            .unload(items)
+            .expect("the fake starts")
+            .wait()
+            .expect("the fake lands");
 
         let luma = landed[0].plane(Channel::Y).expect("a yuv frame carries luma");
         let blue = landed[0].plane(Channel::U).expect("a yuv frame carries U");
@@ -663,7 +654,9 @@ mod tests {
         let context = FrameContext::for_testing(allocator.clone(), capabilities());
         let frame = context.alloc_frame(&frame_format(), FrameMeta::at(0));
 
-        let batch = context.unload_one(StreamItem::Frame(frame));
+        let batch = context
+            .unload_one(StreamItem::Frame(frame))
+            .expect("the fake starts");
         let _next = context.alloc_frame(&frame_format(), FrameMeta::at(1));
 
         assert_eq!(
@@ -691,7 +684,11 @@ mod tests {
             StreamItem::Mask(context.alloc_mask(&mask_format(), FrameMeta::at(13))),
         ];
 
-        let landed = context.unload(items).wait().expect("the fake lands");
+        let landed = context
+            .unload(items)
+            .expect("the fake starts")
+            .wait()
+            .expect("the fake lands");
 
         assert_eq!(landed[0].meta(), &stamped);
         assert_eq!(landed[1].meta().index, 13);
@@ -708,26 +705,31 @@ mod tests {
             context.alloc_frame(&frame_format(), stamped.clone()),
         )];
 
-        let landed = context.unload(items).wait().expect("the fake lands");
+        let landed = context
+            .unload(items)
+            .expect("the fake starts")
+            .wait()
+            .expect("the fake lands");
 
         assert_eq!(landed[0].meta(), &stamped);
     }
 
-    // A `HostPlanes` that disagrees with the format it loads as is no longer representable here:
-    // `LoadItem` takes its format from the planes, so there is nothing left to disagree with.
-    // `BufferPool::load_frame` and `load_mask` still take format and planes as separate
-    // arguments, so the mismatch this used to cover is tested directly against them instead, in
-    // `memory::pool::tests`.
-
-    /// Whatever axes a launch is spread across, it has to cover every sample and stay inside every
-    /// limit the device reported.
     #[test]
-    fn cube_count_covers_every_sample() {
+    fn workgroups_for_returns_zero_for_empty_input() {
+        let context = FrameContext::for_testing(Arc::new(CountingAllocator::new(64)), tight_capabilities());
+
+        assert_eq!(context.workgroups_for(0, 256), [0, 0, 0]);
+        assert_eq!(workgroups_2d(0, 10, [16, 16, 1]), [0, 0, 0]);
+        assert_eq!(workgroups_3d(10, 0, 2, [8, 8, 1]), [0, 0, 0]);
+    }
+
+    #[test]
+    fn workgroups_for_covers_every_sample_within_limits() {
         let allocator = Arc::new(CountingAllocator::new(64));
         let context = FrameContext::for_testing(allocator, tight_capabilities());
 
         for samples in [1, 1000, 256 * 5, 256 * 17, 256 * 64] {
-            let (x, y, z) = axes(context.cube_count(samples));
+            let [x, y, z] = context.workgroups_for(samples, 256);
 
             assert!(x <= 4 && y <= 4 && z <= 4, "{samples} samples ran past a limit");
             assert!(
@@ -737,62 +739,23 @@ mod tests {
         }
     }
 
-    /// A plane small enough to fit the first axis launches exactly as it always has.
     #[test]
-    fn cube_count_stays_in_one_dimension_while_it_fits() {
+    fn workgroups_for_spreads_across_axes_when_limits_are_exceeded() {
         let allocator = Arc::new(CountingAllocator::new(64));
         let context = FrameContext::for_testing(allocator, tight_capabilities());
 
-        assert_eq!(axes(context.cube_count(1000)), (4, 1, 1));
+        assert_eq!(context.workgroups_for(1000, 256), [4, 1, 1]);
+        assert_eq!(context.workgroups_for(256 * 6, 256), [4, 2, 1]);
+        assert_eq!(context.workgroups_for(256 * 20, 256), [4, 4, 2]);
     }
 
     #[test]
-    fn cube_count_spreads_into_the_second_dimension_once_the_first_is_full() {
-        let allocator = Arc::new(CountingAllocator::new(64));
-        let context = FrameContext::for_testing(allocator, tight_capabilities());
-
-        assert_eq!(axes(context.cube_count(256 * 6)), (4, 2, 1));
-    }
-
-    #[test]
-    fn cube_count_spreads_into_the_third_dimension_once_the_first_two_are_full() {
-        let allocator = Arc::new(CountingAllocator::new(64));
-        let context = FrameContext::for_testing(allocator, tight_capabilities());
-
-        assert_eq!(axes(context.cube_count(256 * 20)), (4, 4, 2));
-    }
-
-    #[test]
-    fn cube_dim_squares_the_plane_size() {
+    fn workgroups_2d_and_3d_round_up_per_axis() {
         let context = FrameContext::for_testing(Arc::new(CountingAllocator::new(64)), capabilities());
 
-        assert_eq!(context.cube_dim(), CubeDim::new_2d(16, 16));
-    }
-
-    #[test]
-    fn cube_dim_shrinks_to_fit_a_tighter_unit_cap() {
-        let capabilities = Capabilities::builder(any_accelerator())
-            .plane_size(16, 16)
-            .max_units_per_cube(64)
-            .max_cube_count(65535, 65535, 65535)
-            .build();
-        let context = FrameContext::for_testing(Arc::new(CountingAllocator::new(64)), capabilities);
-
-        assert_eq!(context.cube_dim(), CubeDim::new_2d(16, 4));
-    }
-
-    /// A cap tighter than the plane width has to shrink the first axis too, or the cube still
-    /// overruns it.
-    #[test]
-    fn cube_dim_clamps_both_axes_when_the_cap_is_tighter_than_the_plane_width() {
-        let capabilities = Capabilities::builder(any_accelerator())
-            .plane_size(16, 16)
-            .max_units_per_cube(8)
-            .max_cube_count(65535, 65535, 65535)
-            .build();
-        let context = FrameContext::for_testing(Arc::new(CountingAllocator::new(64)), capabilities);
-
-        assert_eq!(context.cube_dim(), CubeDim::new_2d(8, 1));
+        assert_eq!(context.workgroups_2d(32, 32, [16, 16, 1]), [2, 2, 1]);
+        assert_eq!(context.workgroups_2d(33, 17, [16, 16, 1]), [3, 2, 1]);
+        assert_eq!(context.workgroups_3d(33, 17, 5, [16, 8, 2]), [3, 3, 3]);
     }
 
     #[test]
@@ -914,19 +877,28 @@ mod tests {
     }
 
     #[test]
-    fn unloaded_frames_free_their_memory_rather_than_filling_the_host_pool() {
+    fn unloaded_frames_recycle_their_buffers_through_the_host_pool() {
         let allocator = Arc::new(CountingAllocator::new(64));
         let context = FrameContext::for_testing(allocator, capabilities());
+        let mut first_luma_ptr = None;
 
         for index in 0..100 {
             let frame = context.alloc_frame(&frame_format(), FrameMeta::at(index));
             let landed = context
                 .unload_host(StreamItem::Frame(frame))
                 .expect("the fake lands");
-            drop(landed);
+            let host_frame = landed.into_frame().expect("a frame came back");
+            let luma_ptr = host_frame.plane(Channel::Y).expect("luma").bytes().as_ptr();
+
+            match first_luma_ptr {
+                Some(expected) => assert_eq!(luma_ptr, expected),
+                None => first_luma_ptr = Some(luma_ptr),
+            }
+
+            drop(host_frame);
         }
 
-        assert_eq!(context.host.free_buffers(), 0);
+        assert_eq!(context.host.free_buffers(), 3);
     }
 
     #[test]
@@ -1065,7 +1037,11 @@ mod tests {
         let second = context.alloc_mask(&format, second_meta);
         let items = vec![StreamItem::Mask(first), StreamItem::Mask(second)];
 
-        let landed = context.unload(items).wait().expect("the fake lands");
+        let landed = context
+            .unload(items)
+            .expect("the fake starts")
+            .wait()
+            .expect("the fake lands");
 
         for (index, item) in landed.iter().enumerate() {
             let full = item.plane(Channel::Y).expect("a mask carries its full plane");

@@ -863,3 +863,214 @@ fn a_crossing_with_one_exit_per_region_plans_as_before() {
     let summary = region_summary(&graph, &plan);
     assert_eq!(summary, expected);
 }
+
+#[test]
+fn an_upload_feeding_one_widened_gpu_stage_joins_its_region_as_head() {
+    let source = testing::spec(StageKind::Source, "input", "test/host-file");
+    let wide = widened("wide", "input", 4);
+    let mut out = testing::spec(StageKind::Sink, "out", "test/host-stdout");
+    out.inputs = vec![testing::positional("wide")];
+
+    let (graph, plan) = placed_graph_and_plan_of(&[source, wide, out]);
+
+    let upload_id = node_named(&graph, "upload(input)");
+    let wide_id = node_named(&graph, "wide");
+    let unload_id = node_named(&graph, "unload(wide)");
+    let region_id = plan.node(wide_id).region();
+    let region = plan.region(region_id);
+
+    assert_eq!(plan.node(upload_id).region(), region_id);
+    assert_eq!(plan.node(upload_id).width(), 4);
+    assert_eq!(region.head(), upload_id);
+    assert_eq!(region.nodes(), &[upload_id, wide_id, unload_id]);
+    assert!(region.has_disperse());
+    assert!(region.has_aggregate());
+    assert_eq!(region.chunk_authority(), Some(0));
+}
+
+#[test]
+fn an_upload_after_a_host_provider_joins_a_chunked_widened_region() {
+    let source = testing::spec(StageKind::Source, "input", "test/host-file");
+    let mut filter = demanding("denoise", "input", json!({ "host_cuts": true }));
+    filter.workers = Some(2);
+    let mut out = testing::spec(StageKind::Sink, "out", "test/host-stdout");
+    out.inputs = vec![testing::positional("denoise")];
+
+    let (graph, plan) = provided_graph_and_plan_of(&[source, filter, out]);
+
+    let denoise_id = node_named(&graph, "denoise");
+    let upload_id = graph.node(denoise_id).inputs()[0].source();
+    assert_eq!(plan.node(upload_id).region(), plan.node(denoise_id).region());
+    assert_eq!(plan.node(upload_id).width(), 2);
+}
+
+#[test]
+fn a_fan_out_upload_feeding_two_widened_stages_is_not_promoted() {
+    let source = testing::spec(StageKind::Source, "input", "test/host-file");
+    let left = widened("left", "input", 4);
+    let right = widened("right", "input", 4);
+    let mut out_l = testing::spec(StageKind::Sink, "out_l", "test/host-stdout");
+    out_l.inputs = vec![testing::positional("left")];
+    let mut out_r = testing::spec(StageKind::Sink, "out_r", "test/host-stdout");
+    out_r.inputs = vec![testing::positional("right")];
+
+    let (graph, plan) = placed_graph_and_plan_of(&[source, left, right, out_l, out_r]);
+
+    let upload_id = node_named(&graph, "upload(input)");
+    assert_eq!(plan.node(upload_id).width(), 1);
+    assert_ne!(
+        plan.node(upload_id).region(),
+        plan.node(node_named(&graph, "left")).region()
+    );
+    assert_ne!(
+        plan.node(upload_id).region(),
+        plan.node(node_named(&graph, "right")).region()
+    );
+}
+
+#[test]
+fn uploads_feeding_a_multi_input_widened_stage_are_not_promoted() {
+    let left = testing::spec(StageKind::Source, "left", "test/host-file");
+    let right = testing::spec(StageKind::Source, "right", "test/host-file");
+    let mut merge = testing::spec(StageKind::Mask, "merge", "test/temporal-merge");
+    merge.inputs = vec![testing::positional("left"), testing::positional("right")];
+    merge.args = Spanned::unknown(json!({ "radius": 0 }));
+    merge.workers = Some(4);
+    let mut out = testing::spec(StageKind::Sink, "out", "test/host-stdout");
+    out.inputs = vec![testing::positional("merge")];
+
+    let (graph, plan) = placed_graph_and_plan_of(&[left, right, merge, out]);
+
+    assert_eq!(plan.node(node_named(&graph, "upload(left)")).width(), 1);
+    assert_eq!(plan.node(node_named(&graph, "upload(right)")).width(), 1);
+}
+
+#[test]
+fn queue_estimate_propagates_widths_handles_deferred_stages_and_avoids_double_counting() {
+    use crate::QueueEstimate;
+
+    let registry = testing::registry();
+
+    let host_source = || testing::spec(StageKind::Source, "input", "test/host-file");
+    let host_sink = |from: &str| {
+        let mut spec = testing::spec(StageKind::Sink, "out", "test/host-stdout");
+        spec.inputs = vec![testing::positional(from)];
+        spec
+    };
+    let host_filter = |name: &str, from: &str, workers: Option<usize>| {
+        let mut spec = testing::spec(StageKind::Filter, name, "test/host-join");
+        spec.inputs = vec![testing::positional(from)];
+        spec.workers = workers;
+        spec
+    };
+    let gpu_filter = |name: &str, from: &str, workers: Option<usize>| {
+        let mut spec = temporal(name, from, 0);
+        spec.workers = workers;
+        spec
+    };
+
+    let single = build(
+        &registry,
+        &[host_source(), gpu_filter("gpu", "input", None), host_sink("gpu")],
+    )
+    .expect("should build")
+    .into_graph();
+    assert_eq!(
+        single.queue_estimate(&registry),
+        QueueEstimate {
+            requested_queues: 0,
+            widenable_gpu_heads: 1,
+        }
+    );
+
+    let chained = build(
+        &registry,
+        &[
+            host_source(),
+            gpu_filter("denoise", "input", Some(4)),
+            gpu_filter("deband", "denoise", Some(4)),
+            host_sink("deband"),
+        ],
+    )
+    .expect("should build")
+    .into_graph();
+    assert_eq!(
+        chained.queue_estimate(&registry),
+        QueueEstimate {
+            requested_queues: 4,
+            widenable_gpu_heads: 1,
+        }
+    );
+
+    let inherited = build(
+        &registry,
+        &[
+            host_source(),
+            host_filter("host", "input", Some(4)),
+            gpu_filter("gpu", "host", None),
+            host_sink("gpu"),
+        ],
+    )
+    .expect("should build")
+    .into_graph();
+    assert_eq!(
+        inherited.queue_estimate(&registry),
+        QueueEstimate {
+            requested_queues: 4,
+            widenable_gpu_heads: 1,
+        }
+    );
+
+    let mut deferred_gpu = testing::spec(StageKind::Filter, "gpu", "test/blur");
+    deferred_gpu.inputs = vec![testing::positional("input")];
+    deferred_gpu.workers = Some(4);
+    deferred_gpu.deferred = vec![testing::deferred("/sigma", "{{input.width}}")];
+    let deferred = build(&registry, &[host_source(), deferred_gpu, host_sink("gpu")])
+        .expect("should build")
+        .into_graph();
+    assert_eq!(
+        deferred.queue_estimate(&registry),
+        QueueEstimate {
+            requested_queues: 4,
+            widenable_gpu_heads: 1,
+        }
+    );
+
+    let two_zones = build(
+        &registry,
+        &[
+            host_source(),
+            gpu_filter("gpu_a", "input", Some(1)),
+            host_filter("bridge", "gpu_a", Some(1)),
+            gpu_filter("gpu_b", "bridge", Some(3)),
+            host_sink("gpu_b"),
+        ],
+    )
+    .expect("should build")
+    .into_graph();
+    assert_eq!(
+        two_zones.queue_estimate(&registry),
+        QueueEstimate {
+            requested_queues: 4,
+            widenable_gpu_heads: 2,
+        }
+    );
+
+    let host_only = build(
+        &registry,
+        &[
+            host_source(),
+            host_filter("host", "input", Some(4)),
+            host_sink("host"),
+        ],
+    )
+    .expect("should build")
+    .into_graph();
+    assert_eq!(
+        host_only.queue_estimate(&registry),
+        QueueEstimate {
+            requested_queues: 0,
+            widenable_gpu_heads: 0,
+        }
+    );
+}

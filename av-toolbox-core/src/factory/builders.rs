@@ -1,5 +1,4 @@
 use av_toolbox_gpu::{
-    Backend,
     BuildContext,
     BuildTask,
     Capabilities,
@@ -118,9 +117,9 @@ macro_rules! impl_stage_factory {
                 <D::Side as StageSide>::RESIDENCY
             }
 
-            fn build(
+            fn build_on(
                 self: Box<Self>,
-                backend: &Backend,
+                context: &BuildContext,
                 formats: &ResolvedFormats,
             ) -> Result<$built, BuildStageError> {
                 let identifier = self.identifier;
@@ -130,7 +129,7 @@ macro_rules! impl_stage_factory {
                     formats,
                 };
 
-                backend
+                context
                     .build(task)
                     .map_err(|source| BuildStageError::Build { identifier, source })
             }
@@ -215,9 +214,9 @@ macro_rules! impl_source_factory {
                 <D::Side as StageSide>::RESIDENCY
             }
 
-            fn build(
+            fn build_on(
                 self: Box<Self>,
-                backend: &Backend,
+                context: &BuildContext,
                 formats: &ResolvedFormats,
             ) -> Result<BuiltSource, BuildStageError> {
                 let identifier = self.identifier;
@@ -236,7 +235,7 @@ macro_rules! impl_source_factory {
                     formats,
                 };
 
-                backend
+                context
                     .build(task)
                     .map_err(|source| BuildStageError::Build { identifier, source })
             }
@@ -327,9 +326,9 @@ macro_rules! impl_sink_factory {
                 <D::Side as StageSide>::RESIDENCY
             }
 
-            fn build(
+            fn build_on(
                 self: Box<Self>,
-                backend: &Backend,
+                context: &BuildContext,
                 formats: &ResolvedFormats,
             ) -> Result<BuiltSink, BuildStageError> {
                 let identifier = self.identifier;
@@ -339,7 +338,7 @@ macro_rules! impl_sink_factory {
                     formats,
                 };
 
-                backend
+                context
                     .build(task)
                     .map_err(|source| BuildStageError::Build { identifier, source })
             }

@@ -5,10 +5,10 @@ use av_toolbox_cubek::lineart::{MergePlanes, clamped_merge, merge};
 use av_toolbox_cubek::values::widen;
 use av_toolbox_gpu::{
     Channel,
-    Client,
     FormatSet,
     FrameContext,
     FrameFormat,
+    GpuClient,
     Mask,
     MaskFormat,
     SampleFormat,
@@ -17,9 +17,9 @@ use av_toolbox_gpu::{
 
 use crate::checks::accepts_integer_or_f32_frames;
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::planewise::PlaneFilter;
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 /// The slot of the frames a masked stage filters.
 pub(crate) const INPUT: usize = 0;
@@ -193,7 +193,7 @@ fn missing_mask_plane(stage: &str, channel: Channel) -> StageError {
 /// The mask's full plane serves a full size plane and its chroma plane a subsampled one. A mask plane
 /// that is not `plane_size` is refused.
 pub(crate) fn mask_weights(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     stage: &str,
     format: &FrameFormat,
@@ -215,15 +215,11 @@ pub(crate) fn mask_weights(
         ));
     }
 
-    let sizing = Sizing(context);
-    let mask_handle = mask_plane.buffer().handle();
-
-    // Safety: a mask's plane holds exactly `width * height` U8 samples.
-    let mask_samples = unsafe { DevicePlane::new(mask_handle, width, height) };
+    let mask_samples = DevicePlane::from_plane(mask_plane);
 
     let weight = Scratch::new::<f32>(context, width, height);
     let weight_plane = weight.plane();
-    widen(client, &sizing, mask_samples, weight_plane, Element::U8);
+    widen(client, mask_samples, weight_plane, Element::U8).map_err(|error| gpu_error(stage, error))?;
 
     Ok(weight)
 }
@@ -239,7 +235,7 @@ pub(crate) fn mask_weights(
 /// The merge reads `input` after the inner filter runs, so the inner filter must leave `input`
 /// unchanged.
 pub(crate) struct MaskedFilter<'a, F> {
-    pub(crate) client: &'a Client,
+    pub(crate) client: &'a GpuClient,
     pub(crate) stage: &'static str,
     /// The format of the frame being filtered.
     pub(crate) format: &'a FrameFormat,
@@ -281,17 +277,17 @@ impl<F: PlaneFilter> PlaneFilter for MaskedFilter<'_, F> {
         )?;
         let weight_plane = weight.plane();
 
-        let sizing = Sizing(context);
         let planes = MergePlanes {
             input,
             filtered: output,
             weight: weight_plane,
         };
         if self.codes.output_sample() == SampleFormat::F32 {
-            merge(self.client, &sizing, planes, MASK_PEAK);
+            merge(self.client, planes, MASK_PEAK).map_err(|error| gpu_error(self.stage, error))?;
         } else {
             let peak = self.codes.peak();
-            clamped_merge(self.client, &sizing, planes, MASK_PEAK, peak);
+            clamped_merge(self.client, planes, MASK_PEAK, peak)
+                .map_err(|error| gpu_error(self.stage, error))?;
         }
 
         Ok(())

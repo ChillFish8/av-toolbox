@@ -24,8 +24,6 @@ av-toolbox-gpu = { workspace = true, features = ["test-support"] }
 [features]
 vulkan = ["av-toolbox-gpu/vulkan"]
 metal = ["av-toolbox-gpu/metal"]
-cuda = ["av-toolbox-gpu/cuda"]
-rocm = ["av-toolbox-gpu/rocm"]
 gpu-tests = ["av-toolbox-gpu/gpu-tests"]
 
 [package.metadata.docs.rs]

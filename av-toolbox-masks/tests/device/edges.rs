@@ -383,15 +383,14 @@ impl BuildTask for StoreMaskClamp {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let context = build.frame_context();
-        let input_handle = upload_f32(client, &[self.value]);
-        let output_handle = empty(client, 1);
-        let input_plane = plane(&input_handle, 1, 1);
-        let output_plane = plane(&output_handle, 1, 1);
+        let input_buffer = upload_f32(client, &[self.value]);
+        let output_buffer = empty(client, 1);
+        let input_plane = plane(&input_buffer, 1, 1);
+        let output_plane = plane(&output_buffer, 1, 1);
 
-        store_mask(client, &context, input_plane, output_plane, self.peak);
+        store_mask(client, input_plane, output_plane, self.peak).expect("store_mask should dispatch");
 
-        read_u8(client, &output_handle)
+        read_u8(client, &output_buffer, 1)
     }
 }
 

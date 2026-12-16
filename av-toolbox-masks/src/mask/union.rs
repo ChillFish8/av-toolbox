@@ -17,6 +17,7 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
     Mask as GpuMask,
     MaskFormat,
     Offered,
@@ -24,13 +25,13 @@ use av_toolbox_gpu::{
     ResolvedFormats,
     StreamFormat,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{accepts_mask, produces_mask};
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::shaders::combine as combine_shaders;
 
 const NAME: &str = "mask/union";
 
@@ -46,28 +47,15 @@ fn missing_mask() -> StageError {
 #[serde(deny_unknown_fields)]
 pub(crate) struct UnionArgs {}
 
-#[cube(launch_unchecked)]
-fn copy_mask(input: &[u8], output: &mut [u8]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-}
-
-#[cube(launch_unchecked)]
-fn keep_largest(input: &[u8], output: &mut [u8]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    if input[ABSOLUTE_POS] > output[ABSOLUTE_POS] {
-        output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MaskWordsPush {
+    words: u32,
+    row_stride: u32,
 }
 
 struct UnionMask {
-    client: Client,
+    client: GpuClient,
 }
 
 impl StageInstance for UnionMask {}
@@ -84,31 +72,46 @@ impl Mask for UnionMask {
 
         let output = context.alloc_mask(&format, meta);
         let samples = output.plane().samples();
+        let words = samples.div_ceil(4);
+        let max_workgroups = self.client.properties().max_workgroups;
 
-        let read = first.plane().array::<u8>();
-        let write = output.plane().array::<u8>();
-        let cubes = context.cube_count(samples);
-        let shape = context.cube_dim();
+        let copy_kernel = &combine_shaders::COPY_MASK;
+        let (copy_groups, copy_stride) = row_stride_1d(words, copy_kernel.workgroup[0], max_workgroups);
+        let copy_push = MaskWordsPush {
+            words: words as u32,
+            row_stride: copy_stride,
+        };
+        let copy_bindings = [first.plane().as_range(), output.plane().as_range()];
+        launch_groups(
+            &self.client,
+            copy_kernel,
+            &[],
+            &copy_push,
+            &copy_bindings,
+            copy_groups,
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
-        // Safety: both bindings name exactly as many elements as their plane holds, and the kernel
-        // writes nothing past the length it is given.
-        unsafe {
-            copy_mask::launch_unchecked(&self.client, cubes, shape, read, write);
-        }
+        let largest_kernel = &combine_shaders::KEEP_LARGEST;
+        let (largest_groups, largest_stride) =
+            row_stride_1d(words, largest_kernel.workgroup[0], max_workgroups);
+        let largest_push = MaskWordsPush {
+            words: words as u32,
+            row_stride: largest_stride,
+        };
 
         for index in 1..inputs.len() {
             let input = inputs.take_mask(index).ok_or_else(missing_mask)?;
-
-            let read = input.plane().array::<u8>();
-            let write = output.plane().array::<u8>();
-            let cubes = context.cube_count(samples);
-            let shape = context.cube_dim();
-
-            // Safety: both bindings name exactly as many elements as their plane holds, and the
-            // kernel writes nothing past the length it is given.
-            unsafe {
-                keep_largest::launch_unchecked(&self.client, cubes, shape, read, write);
-            }
+            let bindings = [input.plane().as_range(), output.plane().as_range()];
+            launch_groups(
+                &self.client,
+                largest_kernel,
+                &[],
+                &largest_push,
+                &bindings,
+                largest_groups,
+            )
+            .map_err(|error| gpu_error(NAME, error))?;
         }
 
         Ok(output)

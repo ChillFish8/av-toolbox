@@ -119,11 +119,7 @@ impl BuildTask for ConvertOnce {
         assert_eq!(frame.format(), &self.output);
 
         let plane = frame.plane(Channel::Y).expect("a grey frame has a Y plane");
-        let handle = plane.buffer().handle().clone();
-        let bytes = build
-            .client()
-            .read_one(handle)
-            .expect("the device should hand back the plane");
+        let bytes = crate::support::read_plane_bytes(build, plane);
         let (words, _) = bytes.as_chunks::<4>();
         let values = words.iter().map(|word| f32::from_le_bytes(*word)).collect();
 

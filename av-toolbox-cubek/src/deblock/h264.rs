@@ -1,11 +1,13 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
+
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::matrix::MatrixSamples;
 use crate::plane::assert_holds;
-use crate::{DevicePlane, Dispatch, mirror};
+use crate::shaders::deblock as shaders;
 
 /// The largest index of the threshold tables.
 pub const MAX_INDEX: i32 = 60;
@@ -126,6 +128,74 @@ pub fn padded_frame(width: u32, height: u32) -> (u32, u32) {
 /// its alpha, beta, c0 and c1.
 const REGION_VALUES: usize = 7;
 
+const SUPER_W_BLOCKS: i32 = 16;
+const SUPER_H_BLOCKS: i32 = 8;
+const MAX_PERSISTENT_WORKGROUPS: u32 = 32;
+const MAX_PERSISTENT_WORKGROUPS_W32: u32 = 64;
+
+#[cfg(feature = "vulkan")]
+fn supports_subgroup_size_32(client: &GpuClient) -> bool {
+    let properties = client.properties();
+    if let Some(sizes) = properties.pinnable_subgroup_sizes {
+        return sizes.min <= 32 && sizes.max >= 32;
+    }
+
+    properties.subgroup_size == 32
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn supports_subgroup_size_32(_client: &GpuClient) -> bool {
+    false
+}
+
+fn super_tile_grid(width: u32, height: u32) -> (i32, i32) {
+    let across = (width / 4) as i32;
+    let down = (height / 4) as i32;
+    let tiles_y = (down + SUPER_H_BLOCKS - 1) / SUPER_H_BLOCKS;
+    let max_skew = (down - 1).min(SUPER_H_BLOCKS - 1);
+    let tiles_x = (across + max_skew + SUPER_W_BLOCKS - 1) / SUPER_W_BLOCKS;
+
+    (tiles_x, tiles_y)
+}
+
+fn build_super_tile_schedule(regions: &[PlaneRegion]) -> (Vec<u32>, u32, u32) {
+    let mut grids = Vec::with_capacity(regions.len());
+    let mut schedule = Vec::with_capacity(regions.len());
+    let mut ready_base = 1u32;
+    let mut max_super_steps = 0i32;
+
+    for region in regions {
+        let (tiles_x, tiles_y) = super_tile_grid(region.width, region.height);
+        let steps = tiles_x + 2 * tiles_y - 2;
+        max_super_steps = max_super_steps.max(steps);
+        schedule.push(ready_base);
+        ready_base += (tiles_x * tiles_y) as u32;
+        grids.push((tiles_x, tiles_y));
+    }
+
+    let total_tiles = ready_base - 1;
+    let mut max_parallel_tiles = 1u32;
+    schedule.reserve(total_tiles as usize);
+
+    for step in 0..max_super_steps {
+        let step_start = schedule.len();
+        for (plane_idx, &(tiles_x, tiles_y)) in grids.iter().enumerate() {
+            let first_tile_row = ((step - tiles_x + 2) / 2).max(0);
+            let last_tile_row = (step / 2).min(tiles_y - 1);
+            for tile_row in first_tile_row..=last_tile_row {
+                let tile_col = step - 2 * tile_row;
+                let packed = ((plane_idx as u32) << 24) | ((tile_row as u32) << 12) | (tile_col as u32);
+                schedule.push(packed);
+            }
+        }
+
+        let step_tiles = (schedule.len() - step_start) as u32;
+        max_parallel_tiles = max_parallel_tiles.max(step_tiles);
+    }
+
+    (schedule, total_tiles, max_parallel_tiles)
+}
+
 /// Where one padded plane sits in the scratch, in samples, and its padded size.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 struct PlaneRegion {
@@ -189,7 +259,13 @@ const WORD_BYTES: usize = size_of::<u32>();
 pub struct DeblockLayout {
     regions: Vec<PlaneRegion>,
     thresholds: Vec<Thresholds>,
-    values: Handle,
+    values: GpuBuffer,
+    schedule: GpuBuffer,
+    state: GpuBuffer,
+    total_tiles: u32,
+    workgroups: u32,
+    use_wave32: bool,
+    frame_counter: AtomicU32,
 }
 
 impl DeblockLayout {
@@ -202,21 +278,13 @@ impl DeblockLayout {
     pub fn bytes(&self) -> usize {
         self.samples() * WORD_BYTES
     }
-
-    fn values(&self) -> BufferArg {
-        let handle = self.values.clone();
-        let count = self.regions.len() * REGION_VALUES;
-
-        // Safety: the buffer was made from exactly `REGION_VALUES` u32 values for each region.
-        unsafe { BufferArg::from_raw_parts(handle, count) }
-    }
 }
 
 /// Lays `planes` out back to back in one scratch, and uploads where each one sits and what it is filtered
 /// against.
 ///
 /// Every padded side must be a whole number of 4 sample blocks. Two planes may hold the same input.
-pub fn upload_layout(client: &Client, planes: &[LayoutPlane]) -> DeblockLayout {
+pub fn upload_layout(client: &GpuClient, planes: &[LayoutPlane]) -> Result<DeblockLayout, GpuError> {
     assert!(!planes.is_empty(), "a deblocking layout needs at least one plane");
 
     for plane in planes {
@@ -238,14 +306,30 @@ pub fn upload_layout(client: &Client, planes: &[LayoutPlane]) -> DeblockLayout {
         .zip(&thresholds)
         .flat_map(|(region, plane_thresholds)| region_values(*region, *plane_thresholds))
         .collect();
-    let bytes = u32::as_bytes(&flattened);
-    let values = client.create_from_slice(bytes);
+    let values = client.upload_read_only(&flattened)?;
+    let (schedule_words, total_tiles, max_parallel_tiles) = build_super_tile_schedule(&regions);
+    let use_wave32 = supports_subgroup_size_32(client);
+    let max_workgroups = if use_wave32 {
+        MAX_PERSISTENT_WORKGROUPS_W32
+    } else {
+        MAX_PERSISTENT_WORKGROUPS
+    };
+    let workgroups = max_parallel_tiles.min(max_workgroups).min(total_tiles);
+    let schedule = client.upload_read_only(&schedule_words)?;
+    let zero_state = vec![0u32; 1 + total_tiles as usize];
+    let state = client.upload(&zero_state)?;
 
-    DeblockLayout {
+    Ok(DeblockLayout {
         regions,
         thresholds,
         values,
-    }
+        schedule,
+        state,
+        total_tiles,
+        workgroups,
+        use_wave32,
+        frame_counter: AtomicU32::new(0),
+    })
 }
 
 /// The planes one deblock reads and the planes it writes, in the order of the layout's regions.
@@ -255,334 +339,51 @@ pub struct DeblockPlanes<'a> {
     pub outputs: &'a [DevicePlane<'a>],
 }
 
-/// What a line of integer samples is filtered against.
-#[derive(CubeType)]
-struct IntegerLimits {
-    alpha: i32,
-    beta: i32,
-    c0: i32,
-    c1: i32,
-    peak: i32,
-}
-
-/// What a line of float samples is filtered against.
-#[derive(CubeType)]
-struct FloatLimits {
-    alpha: f32,
-    beta: f32,
-    c0: f32,
-    c1: f32,
-}
-
-#[cube]
-fn load_integer(samples: &[Atomic<u32>], index: usize) -> i32 {
-    let word = samples[index].load();
-
-    i32::cast_from(word)
-}
-
-#[cube]
-fn store_integer(samples: &[Atomic<u32>], index: usize, value: i32) {
-    let word = u32::cast_from(value);
-
-    samples[index].store(word);
-}
-
-#[cube]
-fn load_float(samples: &[Atomic<u32>], index: usize) -> f32 {
-    let word = samples[index].load();
-
-    f32::reinterpret(word)
-}
-
-#[cube]
-fn store_float(samples: &[Atomic<u32>], index: usize, value: f32) {
-    let word = u32::reinterpret(value);
-
-    samples[index].store(word);
-}
-
-/// The scratch word for `value`, its bits for a float and its value for an integer.
-#[cube]
-fn to_word<E: Scalar>(value: E, #[comptime] float: bool) -> u32 {
-    if float {
-        u32::reinterpret(value)
-    } else {
-        u32::cast_from(value)
-    }
-}
-
-/// The sample `word` holds, the inverse of [to_word].
-#[cube]
-fn from_word<E: Scalar>(word: u32, #[comptime] float: bool) -> E {
-    if float {
-        E::reinterpret(word)
-    } else {
-        E::cast_from(word)
-    }
-}
-
-/// Filters the line of integer samples whose first sample past the edge is `first_after`, its taps `stride`
-/// apart.
-#[cube]
-fn filter_integer_line(samples: &[Atomic<u32>], first_after: u32, stride: u32, limits: &IntegerLimits) {
-    let p0_index = (first_after - stride) as usize;
-    let p1_index = (first_after - 2 * stride) as usize;
-    let p2_index = (first_after - 3 * stride) as usize;
-    let q0_index = first_after as usize;
-    let q1_index = (first_after + stride) as usize;
-    let q2_index = (first_after + 2 * stride) as usize;
-
-    let p0 = load_integer(samples, p0_index);
-    let p1 = load_integer(samples, p1_index);
-    let p2 = load_integer(samples, p2_index);
-    let q0 = load_integer(samples, q0_index);
-    let q1 = load_integer(samples, q1_index);
-    let q2 = load_integer(samples, q2_index);
-
-    let edge_passes = i32::abs(p0 - q0) < limits.alpha;
-    let sides_pass = i32::abs(p1 - p0) < limits.beta && i32::abs(q1 - q0) < limits.beta;
-    if edge_passes && sides_pass {
-        let p_flat = i32::abs(p2 - p0) < limits.beta;
-        let q_flat = i32::abs(q2 - q0) < limits.beta;
-        let mut limit = limits.c0;
-        if p_flat {
-            limit += limits.c1;
-        }
-
-        if q_flat {
-            limit += limits.c1;
-        }
-
-        let average = (p0 + q0 + 1i32) >> 1i32;
-        let raw_delta = (((q0 - p0) << 2i32) + p1 - q1 + 4i32) >> 3i32;
-        let delta = i32::clamp(raw_delta, -limit, limit);
-        let new_p0 = i32::clamp(p0 + delta, 0, limits.peak);
-        let new_q0 = i32::clamp(q0 - delta, 0, limits.peak);
-        store_integer(samples, p0_index, new_p0);
-        store_integer(samples, q0_index, new_q0);
-
-        if p_flat {
-            let raw_p1 = (p2 + average - (p1 << 1i32)) >> 1i32;
-            let delta_p1 = i32::clamp(raw_p1, -limits.c0, limits.c0);
-            let new_p1 = i32::clamp(p1 + delta_p1, 0, limits.peak);
-            store_integer(samples, p1_index, new_p1);
-        }
-
-        if q_flat {
-            let raw_q1 = (q2 + average - (q1 << 1i32)) >> 1i32;
-            let delta_q1 = i32::clamp(raw_q1, -limits.c0, limits.c0);
-            let new_q1 = i32::clamp(q1 + delta_q1, 0, limits.peak);
-            store_integer(samples, q1_index, new_q1);
-        }
-    }
-}
-
-/// Filters the line of float samples whose first sample past the edge is `first_after`, its taps `stride`
-/// apart.
-///
-/// Nothing is rounded or clamped to a range.
-#[cube]
-fn filter_float_line(samples: &[Atomic<u32>], first_after: u32, stride: u32, limits: &FloatLimits) {
-    let p0_index = (first_after - stride) as usize;
-    let p1_index = (first_after - 2 * stride) as usize;
-    let p2_index = (first_after - 3 * stride) as usize;
-    let q0_index = first_after as usize;
-    let q1_index = (first_after + stride) as usize;
-    let q2_index = (first_after + 2 * stride) as usize;
-
-    let p0 = load_float(samples, p0_index);
-    let p1 = load_float(samples, p1_index);
-    let p2 = load_float(samples, p2_index);
-    let q0 = load_float(samples, q0_index);
-    let q1 = load_float(samples, q1_index);
-    let q2 = load_float(samples, q2_index);
-
-    let edge_passes = f32::abs(p0 - q0) < limits.alpha;
-    let sides_pass = f32::abs(p1 - p0) < limits.beta && f32::abs(q1 - q0) < limits.beta;
-    if edge_passes && sides_pass {
-        let p_flat = f32::abs(p2 - p0) < limits.beta;
-        let q_flat = f32::abs(q2 - q0) < limits.beta;
-        let mut limit = limits.c0;
-        if p_flat {
-            limit += limits.c1;
-        }
-
-        if q_flat {
-            limit += limits.c1;
-        }
-
-        let average = (p0 + q0) * 0.5;
-        let raw_delta = ((q0 - p0) * 4.0 + p1 - q1) * 0.125;
-        let delta = f32::clamp(raw_delta, -limit, limit);
-        store_float(samples, p0_index, p0 + delta);
-        store_float(samples, q0_index, q0 - delta);
-
-        if p_flat {
-            let raw_p1 = (p2 + average - p1 * 2.0) * 0.5;
-            let delta_p1 = f32::clamp(raw_p1, -limits.c0, limits.c0);
-            store_float(samples, p1_index, p1 + delta_p1);
-        }
-
-        if q_flat {
-            let raw_q1 = (q2 + average - q1 * 2.0) * 0.5;
-            let delta_q1 = f32::clamp(raw_q1, -limits.c0, limits.c0);
-            store_float(samples, q1_index, q1 + delta_q1);
-        }
-    }
-}
-
-#[cube]
-fn filter_line(
-    samples: &[Atomic<u32>],
-    first_after: u32,
-    stride: u32,
-    integer_limits: &IntegerLimits,
-    float_limits: &FloatLimits,
-    #[comptime] float: bool,
-) {
-    if float {
-        filter_float_line(samples, first_after, stride, float_limits);
-    } else {
-        filter_integer_line(samples, first_after, stride, integer_limits);
-    }
-}
-
-/// Filters every plane of the layout in place, one cube to a plane, each against its own thresholds.
-///
-/// Block `(i, j)` runs at step `i + 2j`. Each step filters its blocks' top edges, then their left edges, and
-/// no two edges of one phase touch the same sample, so the cube's units share each phase's lines. Every unit
-/// meets the others after each phase, which gives the same result as filtering the blocks in raster order.
-///
-/// The waves of a cube pass samples to each other through the scratch, so every access to it is atomic. A
-/// barrier makes atomic writes visible to every wave of a cube, but not plain ones.
-#[cube(launch_unchecked)]
-fn wavefront_kernel(samples: &mut [Atomic<u32>], layout: &[u32], peak: f32, #[comptime] float: bool) {
-    let entry = CUBE_POS * REGION_VALUES;
-    let offset = layout[entry];
-    let width = layout[entry + 1];
-    let height = layout[entry + 2];
-    let alpha = f32::reinterpret(layout[entry + 3]);
-    let beta = f32::reinterpret(layout[entry + 4]);
-    let c0 = f32::reinterpret(layout[entry + 5]);
-    let c1 = f32::reinterpret(layout[entry + 6]);
-    let across = (width / 4) as i32;
-    let down = (height / 4) as i32;
-    let steps = (across + 2 * down - 2) as u32;
-    let units = CUBE_DIM as i32;
-
-    let integer_limits = IntegerLimits {
-        alpha: i32::cast_from(alpha),
-        beta: i32::cast_from(beta),
-        c0: i32::cast_from(c0),
-        c1: i32::cast_from(c1),
-        peak: i32::cast_from(peak),
-    };
-    let float_limits = FloatLimits { alpha, beta, c0, c1 };
-
-    for step_index in 0..steps {
-        let step = step_index as i32;
-        let first_row = i32::max((step - across + 2) / 2, 0);
-        let last_row = i32::min(step / 2, down - 1);
-        let lines = (last_row - first_row + 1) * 4;
-
-        let mut top_line = UNIT_POS as i32;
-        while top_line < lines {
-            let row = first_row + top_line / 4;
-            let column = step - 2 * row;
-
-            if row > 0 {
-                let x = (column * 4 + top_line % 4) as u32;
-                let y = (row * 4) as u32;
-                let first_after = offset + y * width + x;
-                filter_line(
-                    &*samples,
-                    first_after,
-                    width,
-                    &integer_limits,
-                    &float_limits,
-                    float,
-                );
-            }
-
-            top_line += units;
-        }
-
-        sync_storage();
-
-        let mut left_line = UNIT_POS as i32;
-        while left_line < lines {
-            let row = first_row + left_line / 4;
-            let column = step - 2 * row;
-
-            if column > 0 {
-                let x = (column * 4) as u32;
-                let y = (row * 4 + left_line % 4) as u32;
-                let first_after = offset + y * width + x;
-                filter_line(
-                    &*samples,
-                    first_after,
-                    1u32,
-                    &integer_limits,
-                    &float_limits,
-                    float,
-                );
-            }
-
-            left_line += units;
-        }
-
-        sync_storage();
-    }
-}
-
-#[cube(launch_unchecked)]
-fn pad_kernel<E: Scalar>(
-    input: &[E],
-    samples: &mut [Atomic<u32>],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct H264PadPush {
     input_width: u32,
     input_height: u32,
     offset: u32,
     padded_width: u32,
-    padded_samples: u32,
-    #[comptime] float: bool,
-) {
-    if ABSOLUTE_POS >= padded_samples as usize {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = (position % padded_width) as i32;
-    let row = (position / padded_width) as i32;
-    let source_column = mirror(column, input_width as i32);
-    let source_row = mirror(row, input_height as i32);
-    let source = source_row as u32 * input_width + source_column as u32;
-
-    let value = input[source as usize];
-    let word = to_word::<E>(value, float);
-    samples[(offset + position) as usize].store(word);
+    padded_height: u32,
 }
 
-#[cube(launch_unchecked)]
-fn crop_kernel<E: Scalar>(
-    samples: &[Atomic<u32>],
-    output: &mut [E],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct H264SuperTilePush {
+    peak: f32,
+    ticket_base: u32,
+    total_tiles: u32,
+    epoch: u32,
+    num_planes: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct H264CropPush {
+    output_samples: u32,
+    row_stride: u32,
     offset: u32,
     padded_width: u32,
     output_width: u32,
-    #[comptime] float: bool,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct H264Crop2dPush {
+    offset: u32,
+    padded_width: u32,
+    output_width: u32,
+    output_height: u32,
+}
+
+const fn sample_kind_spec(samples: MatrixSamples) -> u32 {
+    match samples {
+        MatrixSamples::U8 => 0,
+        MatrixSamples::U16 { .. } => 1,
+        MatrixSamples::F32 => 2,
     }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % output_width;
-    let row = position / output_width;
-    let source = offset + row * padded_width + column;
-
-    let word = samples[source as usize].load();
-    output[ABSOLUTE_POS] = from_word::<E>(word, float);
 }
 
 fn mismatched_planes(count: usize, inputs: usize, outputs: usize) -> String {
@@ -624,20 +425,18 @@ fn assert_fits(planes: DeblockPlanes<'_>, layout: &DeblockLayout) {
 /// Deblocks every plane of `planes` into its output with H.264's in-loop filter, in one wavefront launch.
 ///
 /// Each input is padded with its mirror into its region of `scratch`, filtered there against its region's
-/// thresholds, and cropped into its output. One cube runs each plane, so `dispatch`'s cube size sets how many
-/// units share its lines.
+/// thresholds, and cropped into its output.
 ///
 /// # Panics
 ///
 /// Panics when any plane's thresholds were not made for `samples` by the `thresholds` function.
 pub fn deblock(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: DeblockPlanes<'_>,
-    scratch: &Handle,
+    scratch: &GpuBuffer,
     layout: &DeblockLayout,
     samples: MatrixSamples,
-) {
+) -> Result<(), GpuError> {
     assert_fits(planes, layout);
 
     let peak = peak_of(samples);
@@ -650,134 +449,148 @@ pub fn deblock(
     }
 
     let bytes = layout.bytes();
-    assert_holds(scratch, bytes, "deblocking scratch");
+    assert_holds(scratch.whole(), bytes, "deblocking scratch");
 
-    match samples {
-        MatrixSamples::U8 => launch::<u8>(client, dispatch, planes, scratch, layout, peak, false),
-        MatrixSamples::U16 { .. } => launch::<u16>(client, dispatch, planes, scratch, layout, peak, false),
-        MatrixSamples::F32 => launch::<f32>(client, dispatch, planes, scratch, layout, peak, true),
-    }
-}
-
-fn launch<E: Scalar>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    planes: DeblockPlanes<'_>,
-    scratch: &Handle,
-    layout: &DeblockLayout,
-    peak: f32,
-    float: bool,
-) {
-    let total = layout.samples();
+    let sample_kind = sample_kind_spec(samples);
+    let is_float = u32::from(samples == MatrixSamples::F32);
 
     let inputs = planes.inputs.iter().zip(&layout.regions);
     for (input, region) in inputs {
-        launch_pad::<E>(client, dispatch, *input, scratch, total, *region, float);
+        launch_pad(client, *input, scratch, *region, sample_kind)?;
     }
 
-    launch_wavefront(client, dispatch, scratch, layout, peak, float);
+    launch_wavefront(client, scratch, layout, peak, is_float)?;
 
     let outputs = planes.outputs.iter().zip(&layout.regions);
     for (output, region) in outputs {
-        launch_crop::<E>(client, dispatch, scratch, total, *region, *output, float);
+        launch_crop(client, scratch, *region, *output, sample_kind)?;
     }
+
+    Ok(())
 }
 
-fn launch_pad<E: Scalar>(
-    client: &Client,
-    dispatch: &impl Dispatch,
+fn launch_pad(
+    client: &GpuClient,
     input: DevicePlane<'_>,
-    scratch: &Handle,
-    total: usize,
+    scratch: &GpuBuffer,
     region: PlaneRegion,
-    float: bool,
-) {
-    let input_array = input.array();
-    let handle = scratch.clone();
+    sample_kind: u32,
+) -> Result<(), GpuError> {
+    let groups_x = region.width.div_ceil(shaders::H264_PAD.workgroup[0]);
+    let groups_y = region.height.div_ceil(shaders::H264_PAD.workgroup[1]);
+    let groups = [groups_x, groups_y, 1];
+    let push = H264PadPush {
+        input_width: input.width(),
+        input_height: input.height(),
+        offset: region.offset,
+        padded_width: region.width,
+        padded_height: region.height,
+    };
+    let spec = [sample_kind];
+    let bindings = [input.range(), scratch.whole()];
 
-    // Safety: `deblock` checked the scratch holds `total` words.
-    let scratch_array = unsafe { BufferArg::from_raw_parts(handle, total) };
-    let samples = region.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-
-    // Safety: every write lands in the region, which the layout placed inside the scratch, and every read is
-    // mirrored into the input, which holds `width * height` samples of `E` as `DevicePlane::new` requires.
-    unsafe {
-        pad_kernel::launch_unchecked::<E>(
-            client,
-            cubes,
-            unit,
-            input_array,
-            scratch_array,
-            input.width(),
-            input.height(),
-            region.offset,
-            region.width,
-            samples as u32,
-            float,
-        );
-    }
+    launch_groups(client, &shaders::H264_PAD, &spec, &push, &bindings, groups)
 }
 
 fn launch_wavefront(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    scratch: &Handle,
+    client: &GpuClient,
+    scratch: &GpuBuffer,
     layout: &DeblockLayout,
     peak: f32,
-    float: bool,
-) {
-    let total = layout.samples();
-    let handle = scratch.clone();
+    is_float: u32,
+) -> Result<(), GpuError> {
+    let frame = layout.frame_counter.fetch_add(1, Ordering::Relaxed);
+    let ticket_stride = layout.total_tiles + layout.workgroups;
+    let ticket_base = frame.wrapping_mul(ticket_stride);
+    let epoch = (frame % (u32::MAX - 1)) + 1;
+    let groups = [layout.workgroups, 1, 1];
+    let push = H264SuperTilePush {
+        peak,
+        ticket_base,
+        total_tiles: layout.total_tiles,
+        epoch,
+        num_planes: layout.regions.len() as u32,
+    };
+    let spec = [is_float];
+    let bindings = [
+        scratch.whole(),
+        layout.values.whole(),
+        layout.schedule.whole(),
+        layout.state.whole(),
+    ];
 
-    // Safety: `deblock` checked the scratch holds `total` words.
-    let samples = unsafe { BufferArg::from_raw_parts(handle, total) };
-    let regions = layout.values();
-    let planes = layout.regions.len() as u32;
-    let cubes = CubeCount::Static(planes, 1, 1);
-    let unit = dispatch.cube_dim();
+    let kernel = if layout.use_wave32 {
+        #[cfg(feature = "vulkan")]
+        {
+            &shaders::H264_SUPERTILE_WAVEFRONT_W32
+        }
 
-    // Safety: cube `k` reads region `k`, and every tap of every line it filters lies inside that region,
-    // since a region is whole 4 by 4 blocks and only edges with three samples on each side are filtered.
-    unsafe {
-        wavefront_kernel::launch_unchecked(client, cubes, unit, samples, regions, peak, float);
-    }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            &shaders::H264_SUPERTILE_WAVEFRONT
+        }
+    } else {
+        &shaders::H264_SUPERTILE_WAVEFRONT
+    };
+
+    launch_groups(client, kernel, &spec, &push, &bindings, groups)
 }
 
-fn launch_crop<E: Scalar>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    scratch: &Handle,
-    total: usize,
+fn launch_crop(
+    client: &GpuClient,
+    scratch: &GpuBuffer,
     region: PlaneRegion,
     output: DevicePlane<'_>,
-    float: bool,
-) {
-    let handle = scratch.clone();
+    sample_kind: u32,
+) -> Result<(), GpuError> {
+    let output_width = output.width();
+    let output_height = output.height();
+    let max_workgroups = client.properties().max_workgroups;
+    let aligned_2d = (sample_kind == 0 && output_width.is_multiple_of(4))
+        || (sample_kind == 1 && output_width.is_multiple_of(2))
+        || sample_kind == 2;
 
-    // Safety: `deblock` checked the scratch holds `total` words.
-    let scratch_array = unsafe { BufferArg::from_raw_parts(handle, total) };
-    let output_array = output.array();
-    let samples = output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    if aligned_2d {
+        let words_per_row = match sample_kind {
+            0 => output_width / 4,
+            1 => output_width / 2,
+            _ => output_width,
+        };
+        let groups_x = words_per_row.div_ceil(shaders::H264_CROP_2D.workgroup[0]);
+        let groups_y = output_height.div_ceil(shaders::H264_CROP_2D.workgroup[1]);
+        if groups_x <= max_workgroups[0] && groups_y <= max_workgroups[1] {
+            let push = H264Crop2dPush {
+                offset: region.offset,
+                padded_width: region.width,
+                output_width,
+                output_height,
+            };
+            let spec = [sample_kind];
+            let bindings = [scratch.whole(), output.range()];
+            let groups = [groups_x, groups_y, 1];
 
-    // Safety: `deblock` checked the output fits inside its region, so every read lands in the region, and the
-    // output holds `width * height` samples of `E` as `DevicePlane::new` requires.
-    unsafe {
-        crop_kernel::launch_unchecked::<E>(
-            client,
-            cubes,
-            unit,
-            scratch_array,
-            output_array,
-            region.offset,
-            region.width,
-            output.width(),
-            float,
-        );
+            return launch_groups(client, &shaders::H264_CROP_2D, &spec, &push, &bindings, groups);
+        }
     }
+
+    let output_samples = output.samples();
+    let words = match sample_kind {
+        0 => output_samples.div_ceil(4),
+        1 => output_samples.div_ceil(2),
+        _ => output_samples,
+    };
+    let (groups, row_stride) = row_stride_1d(words, shaders::H264_CROP.workgroup[0], max_workgroups);
+    let push = H264CropPush {
+        output_samples: output_samples as u32,
+        row_stride,
+        offset: region.offset,
+        padded_width: region.width,
+        output_width,
+    };
+    let spec = [sample_kind];
+    let bindings = [scratch.whole(), output.range()];
+
+    launch_groups(client, &shaders::H264_CROP, &spec, &push, &bindings, groups)
 }
 
 #[cfg(test)]

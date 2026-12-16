@@ -1,120 +1,82 @@
-use cubecl::device::MetalDevice;
+use av_gpu_client::{DeviceProperties, EnumeratedDevice, GpuFeatures};
 
 use crate::Device;
-use crate::resolve::{MetalGpus, MetalRefusal};
+use crate::resolve::match_enumerated;
+
+fn properties(vendor_id: u32, device_id: u32, name: &str) -> DeviceProperties {
+    DeviceProperties {
+        name: name.to_string(),
+        vendor_id,
+        device_id,
+        driver_version: 1,
+        subgroup_size: 32,
+        pinnable_subgroup_sizes: None,
+        supports_f16: false,
+        enabled_features: GpuFeatures::none(),
+        cooperative_matrices: Vec::new(),
+        max_workgroups: [65535, 65535, 65535],
+        max_shared_bytes: 32768,
+        max_workgroup_invocations: 1024,
+        max_workgroup_size: [1024, 1024, 64],
+        host_mapped_device_memory: false,
+        device_memory_bytes: 0,
+        storage_offset_alignment: 16,
+    }
+}
+
+fn enumerated(
+    selector: av_gpu_client::Device,
+    vendor_id: u32,
+    device_id: u32,
+    name: &str,
+) -> EnumeratedDevice {
+    EnumeratedDevice {
+        selector,
+        name: name.to_string(),
+        vendor_id,
+        device_id,
+        is_discrete: matches!(selector, av_gpu_client::Device::Discrete { .. }),
+        device_memory_bytes: 0,
+    }
+}
 
 #[test]
-fn metal_counts_discrete_gpus_before_integrated_ones() {
-    let gpus = MetalGpus {
-        discrete: 2,
-        integrated: 1,
-    };
-    let cases = [
-        (Device::Default, MetalDevice::DefaultDevice),
-        (Device::Discrete { index: 0 }, MetalDevice::DiscreteGpu(0)),
-        (Device::Discrete { index: 1 }, MetalDevice::DiscreteGpu(1)),
-        (Device::Discrete { index: 2 }, MetalDevice::IntegratedGpu(0)),
+fn matching_vendor_device_and_name_resolves_to_enumerated_selector() {
+    let listed = [
+        enumerated(
+            av_gpu_client::Device::Integrated { index: 0 },
+            0x8086,
+            0x1111,
+            "iGPU",
+        ),
+        enumerated(
+            av_gpu_client::Device::Discrete { index: 0 },
+            0x1002,
+            0x2222,
+            "dGPU",
+        ),
     ];
+    let props = properties(0x1002, 0x2222, "dGPU");
 
-    for (selector, expected) in cases {
-        let mapped = gpus
-            .device(selector)
-            .expect("metal names the default and every index");
-        assert_eq!(mapped, expected, "{selector}");
-    }
+    assert_eq!(match_enumerated(&listed, &props), Device::Discrete { index: 0 });
 }
 
 #[test]
-fn the_one_gpu_on_apple_silicon_is_discrete_0() {
-    let gpus = MetalGpus {
-        discrete: 0,
-        integrated: 1,
-    };
+fn unmatched_properties_stay_default() {
+    let listed = [enumerated(
+        av_gpu_client::Device::Discrete { index: 0 },
+        0x1002,
+        0x2222,
+        "dGPU",
+    )];
+    let props = properties(0x10de, 0x9999, "Other GPU");
 
-    let mapped = gpus.device(Device::Discrete { index: 0 });
-
-    assert_eq!(mapped, Ok(MetalDevice::IntegratedGpu(0)));
+    assert_eq!(match_enumerated(&listed, &props), Device::Default);
 }
 
 #[test]
-fn metal_refuses_an_index_past_its_gpus() {
-    let gpus = MetalGpus {
-        discrete: 0,
-        integrated: 1,
-    };
+fn empty_enumerated_list_stays_default() {
+    let props = properties(0x1002, 0x2222, "dGPU");
 
-    let refused = gpus.device(Device::Discrete { index: 1 });
-
-    assert_eq!(refused, Err(MetalRefusal::PastTheEnd { available: 1 }));
-}
-
-#[test]
-fn metal_refuses_the_kinds_it_cannot_name() {
-    let gpus = MetalGpus {
-        discrete: 1,
-        integrated: 1,
-    };
-    let unsupported = [
-        Device::Integrated { index: 0 },
-        Device::Virtual { index: 1 },
-        Device::Cpu,
-    ];
-
-    for selector in unsupported {
-        let refused = gpus.device(selector);
-        assert_eq!(refused, Err(MetalRefusal::UnsupportedKind), "{selector}");
-    }
-}
-
-#[test]
-fn metal_lists_an_index_for_every_gpu() {
-    let gpus = MetalGpus {
-        discrete: 1,
-        integrated: 1,
-    };
-
-    let listed = gpus.selectors();
-
-    let expected = [Device::Discrete { index: 0 }, Device::Discrete { index: 1 }];
-    assert_eq!(listed, expected);
-
-    for selector in listed {
-        let mapped = gpus.device(selector);
-        assert!(mapped.is_ok(), "{selector} is listed but does not resolve");
-    }
-}
-
-#[test]
-fn a_machine_without_metal_gpus_lists_none() {
-    let gpus = MetalGpus {
-        discrete: 0,
-        integrated: 0,
-    };
-
-    assert!(gpus.selectors().is_empty());
-}
-
-#[test]
-fn the_metal_default_resolves_to_the_first_gpu_counted() {
-    let mixed = MetalGpus {
-        discrete: 1,
-        integrated: 1,
-    };
-    let apple_silicon = MetalGpus {
-        discrete: 0,
-        integrated: 1,
-    };
-
-    assert_eq!(mixed.default_selector(), Device::Discrete { index: 0 });
-    assert_eq!(apple_silicon.default_selector(), Device::Discrete { index: 0 });
-}
-
-#[test]
-fn the_metal_default_stays_default_without_gpus() {
-    let gpus = MetalGpus {
-        discrete: 0,
-        integrated: 0,
-    };
-
-    assert_eq!(gpus.default_selector(), Device::Default);
+    assert_eq!(match_enumerated(&[], &props), Device::Default);
 }

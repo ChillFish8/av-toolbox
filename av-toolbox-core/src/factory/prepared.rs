@@ -1,5 +1,6 @@
 use av_toolbox_gpu::{
     Backend,
+    BuildContext,
     Capabilities,
     FormatSet,
     Offered,
@@ -50,11 +51,19 @@ pub trait PreparedSource: Send + Sync {
 
     fn residency(&self) -> Residency;
 
+    fn build_on(
+        self: Box<Self>,
+        context: &BuildContext,
+        formats: &ResolvedFormats,
+    ) -> Result<BuiltSource, BuildStageError>;
+
     fn build(
         self: Box<Self>,
         backend: &Backend,
         formats: &ResolvedFormats,
-    ) -> Result<BuiltSource, BuildStageError>;
+    ) -> Result<BuiltSource, BuildStageError> {
+        self.build_on(backend.context(), formats)
+    }
 }
 
 /// A filter whose arguments are deserialized and whose inputs are bound.
@@ -94,11 +103,19 @@ pub trait PreparedFilter: Send + Sync {
 
     fn residency(&self) -> Residency;
 
+    fn build_on(
+        self: Box<Self>,
+        context: &BuildContext,
+        formats: &ResolvedFormats,
+    ) -> Result<BuiltFilter, BuildStageError>;
+
     fn build(
         self: Box<Self>,
         backend: &Backend,
         formats: &ResolvedFormats,
-    ) -> Result<BuiltFilter, BuildStageError>;
+    ) -> Result<BuiltFilter, BuildStageError> {
+        self.build_on(backend.context(), formats)
+    }
 }
 
 /// A mask whose arguments are deserialized and whose inputs are bound.
@@ -138,11 +155,19 @@ pub trait PreparedMask: Send + Sync {
 
     fn residency(&self) -> Residency;
 
+    fn build_on(
+        self: Box<Self>,
+        context: &BuildContext,
+        formats: &ResolvedFormats,
+    ) -> Result<BuiltMask, BuildStageError>;
+
     fn build(
         self: Box<Self>,
         backend: &Backend,
         formats: &ResolvedFormats,
-    ) -> Result<BuiltMask, BuildStageError>;
+    ) -> Result<BuiltMask, BuildStageError> {
+        self.build_on(backend.context(), formats)
+    }
 }
 
 /// A provider whose demands are deserialized and whose input is bound.
@@ -167,11 +192,19 @@ pub trait PreparedProvider: Send + Sync {
 
     fn residency(&self) -> Residency;
 
+    fn build_on(
+        self: Box<Self>,
+        context: &BuildContext,
+        formats: &ResolvedFormats,
+    ) -> Result<BuiltProvider, BuildStageError>;
+
     fn build(
         self: Box<Self>,
         backend: &Backend,
         formats: &ResolvedFormats,
-    ) -> Result<BuiltProvider, BuildStageError>;
+    ) -> Result<BuiltProvider, BuildStageError> {
+        self.build_on(backend.context(), formats)
+    }
 }
 
 /// A sink whose arguments are deserialized and whose inputs are bound.
@@ -205,11 +238,19 @@ pub trait PreparedSink: Send + Sync {
 
     fn residency(&self) -> Residency;
 
+    fn build_on(
+        self: Box<Self>,
+        context: &BuildContext,
+        formats: &ResolvedFormats,
+    ) -> Result<BuiltSink, BuildStageError>;
+
     fn build(
         self: Box<Self>,
         backend: &Backend,
         formats: &ResolvedFormats,
-    ) -> Result<BuiltSink, BuildStageError>;
+    ) -> Result<BuiltSink, BuildStageError> {
+        self.build_on(backend.context(), formats)
+    }
 }
 
 /// A metadata-only sink whose arguments are deserialized and whose inputs are bound.
@@ -241,12 +282,21 @@ pub trait PreparedMetaSink: Send + Sync {
         inputs: &[Offered],
     ) -> Result<FormatSet, StageError>;
 
+    /// Builds the instance against a build context. A metadata-only sink has no side to build for.
+    fn build_on(
+        self: Box<Self>,
+        context: &BuildContext,
+        formats: &ResolvedFormats,
+    ) -> Result<Box<dyn MetaSink>, BuildStageError>;
+
     /// Builds the instance against a real backend. A metadata-only sink has no side to build for.
     fn build(
         self: Box<Self>,
         backend: &Backend,
         formats: &ResolvedFormats,
-    ) -> Result<Box<dyn MetaSink>, BuildStageError>;
+    ) -> Result<Box<dyn MetaSink>, BuildStageError> {
+        self.build_on(backend.context(), formats)
+    }
 }
 
 /// An artefact sink whose arguments are deserialized.

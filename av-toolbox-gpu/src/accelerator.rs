@@ -1,43 +1,50 @@
+use av_gpu_client::GpuApi;
 use strum_macros::{Display, EnumIter, EnumString};
 
 /// A hardware backend that kernels can run on.
 ///
-/// Only the backends whose crate feature is enabled exist at compile time, so a build without
-/// the `cuda` feature has no `Accelerator::Cuda` variant at all.
+/// Only the backends whose crate feature is enabled exist at compile time.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, EnumString, EnumIter, Display)]
 #[strum(serialize_all = "snake_case")]
 pub enum Accelerator {
-    /// Runs kernels through the Nvidia CUDA backend.
-    ///
-    /// Nvidia GPUs only.
-    #[cfg(any(feature = "cuda", docsrs))]
-    #[cfg_attr(docsrs, doc(cfg(feature = "cuda")))]
-    Cuda,
-    /// Runs kernels through the wgpu Vulkan backend.
-    ///
-    /// This works on any platform and GPU that supports basic compute shaders.
-    #[cfg(any(feature = "vulkan", docsrs))]
-    #[cfg_attr(docsrs, doc(cfg(feature = "vulkan")))]
-    Vulkan,
-    /// Runs kernels through CubeCL's native Metal runtime.
+    /// Runs kernels through the native Metal backend.
     ///
     /// Apple GPUs only, and needs Metal 3.
     #[cfg(any(feature = "metal", docsrs))]
     #[cfg_attr(docsrs, doc(cfg(feature = "metal")))]
     Metal,
-    /// Runs kernels through the AMD ROCm backend.
+    /// Runs kernels through the Vulkan backend.
     ///
-    /// AMD GPUs only. Vulkan is usually faster on AMD hardware and hits fewer driver problems.
-    #[cfg(any(feature = "rocm", docsrs))]
-    #[cfg_attr(docsrs, doc(cfg(feature = "rocm")))]
-    Rocm,
+    /// Works on any platform and GPU with Vulkan compute support.
+    #[cfg(any(feature = "vulkan", docsrs))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "vulkan")))]
+    Vulkan,
+}
+
+impl Accelerator {
+    /// Maps this accelerator onto the [GpuApi] used by `av-gpu-client`.
+    pub fn to_gpu_api(self) -> GpuApi {
+        match self {
+            #[cfg(feature = "metal")]
+            Self::Metal => GpuApi::Metal,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan => GpuApi::Vulkan,
+            #[cfg(docsrs)]
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// Every accelerator this build enables, in the order to try them.
+///
+/// Metal is preferred first on Apple targets when enabled, followed by Vulkan.
 pub fn default_accelerators() -> Vec<Accelerator> {
-    use strum::IntoEnumIterator;
-
-    Accelerator::iter().collect()
+    vec![
+        #[cfg(feature = "metal")]
+        Accelerator::Metal,
+        #[cfg(feature = "vulkan")]
+        Accelerator::Vulkan,
+    ]
 }
 
 #[cfg(test)]

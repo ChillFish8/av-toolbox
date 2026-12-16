@@ -405,7 +405,7 @@ impl Deinterlacer {
             return Ok(source.clone());
         }
 
-        let values = self.rebuilder.widened(context, source, channel);
+        let values = self.rebuilder.widened(context, source, channel)?;
         self.rebuilder.stored(context, &values, frame.meta(), channel)
     }
 

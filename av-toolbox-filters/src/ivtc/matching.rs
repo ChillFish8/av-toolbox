@@ -52,12 +52,12 @@ use crate::deinterlace::spatial::{
     checked_predictor,
     checked_predictor_planes,
 };
+use crate::dispatch::gpu_error;
 use crate::ivtc::checks::checked_block;
 use crate::ivtc::decision::{C, Decision};
 use crate::ivtc::metrics::{Gathered, MetricGatherer, MetricSettings, WindowPlanes, match_pairing};
 use crate::masked::{INPUT, checked_input, missing_input};
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 pub(crate) const STAGE: &str = "ivtc/match";
 
@@ -525,7 +525,7 @@ impl Matcher {
         let mut planes = Vec::new();
         for channel in self.input.channels() {
             let source = channel_plane(STAGE, frame, *channel)?;
-            let widened = widened_plane(client, context, source, self.codes, *channel);
+            let widened = widened_plane(STAGE, client, context, source, self.codes, *channel)?;
             planes.push(widened);
         }
 
@@ -557,7 +557,6 @@ impl Matcher {
         let (matching_frame, other_frame, matching_parity) =
             match_pairing(frames, matched, self.gatherer.field());
         let meta = window.current.meta();
-        let sizing = Sizing(context);
 
         let mut planes = Vec::with_capacity(self.input.channels().len());
         for channel in self.input.channels() {
@@ -573,19 +572,13 @@ impl Matcher {
             let target = context.alloc_frame(&plane_format, meta.clone());
             let output = channel_plane(STAGE, &target, Channel::Y)?;
 
-            let matching_handle = matching.buffer().handle();
-            let other_handle = other.buffer().handle();
-            let output_handle = output.buffer().handle();
-
-            // Safety: each F32 plane holds exactly `width * height` f32 samples.
-            let weave_planes = unsafe {
-                WeavePlanes {
-                    matching: DevicePlane::new(matching_handle, width, height),
-                    other: DevicePlane::new(other_handle, width, height),
-                    output: DevicePlane::new(output_handle, width, height),
-                }
+            let weave_planes = WeavePlanes {
+                matching: DevicePlane::from_plane(matching),
+                other: DevicePlane::from_plane(other),
+                output: DevicePlane::from_plane(output),
             };
-            weave(self.rebuilder.client(), &sizing, weave_planes, matching_parity);
+            weave(self.rebuilder.client(), weave_planes, matching_parity)
+                .map_err(|error| gpu_error(STAGE, error))?;
 
             planes.push(output.clone());
         }

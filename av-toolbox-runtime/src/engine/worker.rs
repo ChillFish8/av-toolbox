@@ -1,9 +1,10 @@
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
-use av_toolbox_gpu::{AnyItem, ChunkRoute};
+use av_toolbox_gpu::{AnyItem, ChunkRoute, FrameContext};
 
 use super::region::WorkerSlot;
 use crate::chunks::chunk_in;
+use crate::worker::{RegionRunner, WorkerOutput};
 use crate::{Flow, RunError, WorkItem, WorkResult};
 
 /// Runs one worker of an exchanged region, one unit at a time.
@@ -38,8 +39,19 @@ pub(crate) fn run_worker(worker: WorkerSlot) -> Result<(), RunError> {
     let mut chunk_in_hand = None;
 
     loop {
-        match work_receiver.recv() {
-            Ok(WorkItem::Bundle(bundle)) => {
+        let Some(item) = recv_work(
+            &work_receiver,
+            &mut runner,
+            &mut context,
+            &result_sender,
+            chunk_in_hand,
+        )?
+        else {
+            break;
+        };
+
+        match item {
+            WorkItem::Bundle(bundle) => {
                 if !started {
                     runner.start(&mut context)?;
                     started = true;
@@ -53,7 +65,7 @@ pub(crate) fn run_worker(worker: WorkerSlot) -> Result<(), RunError> {
                     break;
                 }
             },
-            Ok(WorkItem::Unit(unit, bundle)) => {
+            WorkItem::Unit(unit, bundle) => {
                 if !started {
                     runner.start(&mut context)?;
                     started = true;
@@ -61,26 +73,22 @@ pub(crate) fn run_worker(worker: WorkerSlot) -> Result<(), RunError> {
 
                 chunk_in_hand = bundle_chunk(&bundle, route);
 
-                let run = runner.run(&mut context, bundle);
+                let run = runner.run_unit(&mut context, unit, bundle);
                 let produced = run.map_err(|error| named_chunk(error, chunk_in_hand))?;
-                if send_results(&result_sender, produced).is_err() {
-                    break;
-                }
-
-                if result_sender.send(WorkResult::EndOfUnit(unit)).is_err() {
+                if send_outputs(&result_sender, produced).is_err() {
                     break;
                 }
             },
-            Ok(WorkItem::Records(records)) => runner.offer_records(records),
-            Ok(WorkItem::EndOfChunk(chunk)) => {
+            WorkItem::Records(records) => runner.offer_records(records),
+            WorkItem::EndOfChunk(chunk) => {
                 chunk_in_hand = Some(chunk);
 
                 if started {
-                    let end = runner.end(&mut context, Some(chunk));
+                    let end = runner.end_unit(&mut context, Some(chunk));
                     let flushed = end.map_err(|error| error.in_chunk(chunk))?;
                     started = false;
 
-                    if send_results(&result_sender, flushed).is_err() {
+                    if send_outputs(&result_sender, flushed).is_err() {
                         break;
                     }
                 }
@@ -89,18 +97,44 @@ pub(crate) fn run_worker(worker: WorkerSlot) -> Result<(), RunError> {
                     break;
                 }
             },
-            Ok(WorkItem::EndOfStream) | Err(_) => break,
+            WorkItem::EndOfStream => break,
         }
     }
 
     if started {
-        let end = runner.end(&mut context, chunk_in_hand);
+        let end = runner.end_unit(&mut context, chunk_in_hand);
         let flushed = end.map_err(|error| named_chunk(error, chunk_in_hand))?;
-        send_results(&result_sender, flushed).ok();
+        send_outputs(&result_sender, flushed).ok();
     }
 
     result_sender.send(WorkResult::EndOfStream).ok();
     Ok(())
+}
+
+/// Receives the next work item, draining pending async unloads before blocking when the queue is empty.
+fn recv_work(
+    work_receiver: &Receiver<WorkItem>,
+    runner: &mut RegionRunner,
+    context: &mut FrameContext,
+    result_sender: &SyncSender<WorkResult>,
+    chunk_in_hand: Option<u64>,
+) -> Result<Option<WorkItem>, RunError> {
+    if runner.has_pending_unloads() {
+        match work_receiver.try_recv() {
+            Ok(item) => return Ok(Some(item)),
+            Err(TryRecvError::Disconnected) => return Ok(None),
+            Err(TryRecvError::Empty) => {
+                let drained = runner
+                    .drain_unit_unloads(context)
+                    .map_err(|error| named_chunk(error, chunk_in_hand))?;
+                if send_outputs(result_sender, drained).is_err() {
+                    return Ok(None);
+                }
+            },
+        }
+    }
+
+    Ok(work_receiver.recv().ok())
 }
 
 /// The chunk a bundle belongs to on `route`, taken from the first slot carrying an item.
@@ -123,6 +157,19 @@ fn send_results(result_sender: &SyncSender<WorkResult>, flows: Vec<Flow>) -> Res
         let result = match flow {
             Flow::Item(item) => WorkResult::Item(item),
             Flow::Record(record) => WorkResult::Record(record),
+        };
+        result_sender.send(result).map_err(|_| ())?;
+    }
+
+    Ok(())
+}
+
+fn send_outputs(result_sender: &SyncSender<WorkResult>, outputs: Vec<WorkerOutput>) -> Result<(), ()> {
+    for output in outputs {
+        let result = match output {
+            WorkerOutput::Flow(Flow::Item(item)) => WorkResult::Item(item),
+            WorkerOutput::Flow(Flow::Record(record)) => WorkResult::Record(record),
+            WorkerOutput::EndOfUnit(unit) => WorkResult::EndOfUnit(unit),
         };
         result_sender.send(result).map_err(|_| ())?;
     }

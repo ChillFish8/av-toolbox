@@ -22,22 +22,24 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
+    GpuError,
     Mask as GpuMask,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use self::shadows::{ShadowRecovery, remove_specks};
 use super::arguments::{finite_positive, reachable_sigma};
+use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
 use crate::luma::{Luma, accepts_luma, load_luma, produces_luma_mask};
-use crate::sizing::{Scratch, Sizing, mask_plane};
+use crate::shaders::lines as lines_shaders;
+use crate::sizing::{Scratch, mask_plane};
 
 const NAME: &str = "lines/adaptive";
 
@@ -162,21 +164,16 @@ pub(crate) fn block_sigma(block_size: u32) -> f32 {
     0.3 * ((block_size as f32 - 1.0) * 0.5 - 1.0) + 0.8
 }
 
-#[cube(launch_unchecked)]
-fn below_local_mean(smoothed: &[f32], mean: &[f32], output: &mut [u8], offset: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    if smoothed[ABSOLUTE_POS] <= mean[ABSOLUTE_POS] - offset {
-        output[ABSOLUTE_POS] = u8::cast_from(255u32);
-    } else {
-        output[ABSOLUTE_POS] = u8::cast_from(0u32);
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BelowLocalMeanPush {
+    samples: u32,
+    row_stride: u32,
+    offset: f32,
 }
 
 struct AdaptiveMask {
-    client: Client,
+    client: GpuClient,
     luma: Luma,
     smooth: Gaussian,
     local: Gaussian,
@@ -190,10 +187,9 @@ impl AdaptiveMask {
     fn threshold(
         &self,
         context: &FrameContext,
-        sizing: &Sizing<'_>,
         plane: DevicePlane<'_>,
         output: DevicePlane<'_>,
-    ) {
+    ) -> Result<(), GpuError> {
         let width = self.luma.width;
         let height = self.luma.height;
         let samples = self.luma.samples();
@@ -207,34 +203,27 @@ impl AdaptiveMask {
             scratch: temporary.plane(),
             output: smoothed.plane(),
         };
-        self.smooth.apply(&self.client, sizing, smooth_planes);
+        self.smooth.apply(&self.client, smooth_planes)?;
 
         let local_planes = BlurPlanes {
             input: smoothed.plane(),
             scratch: temporary.plane(),
             output: mean.plane(),
         };
-        self.local.apply(&self.client, sizing, local_planes);
+        self.local.apply(&self.client, local_planes)?;
 
-        let smoothed_read = smoothed.plane().array();
-        let mean_read = mean.plane().array();
-        let written = output.array();
-        let cubes = sizing.0.cube_count(samples);
-        let shape = sizing.0.cube_dim();
+        let words = samples.div_ceil(4);
+        let kernel = &lines_shaders::BELOW_LOCAL_MEAN;
+        let max_workgroups = self.client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+        let push = BelowLocalMeanPush {
+            samples: samples as u32,
+            row_stride,
+            offset: self.offset,
+        };
+        let bindings = [smoothed.plane().range(), mean.plane().range(), output.range()];
 
-        // Safety: every plane holds `samples` elements of its declared type and the kernel writes
-        // nothing past them.
-        unsafe {
-            below_local_mean::launch_unchecked(
-                &self.client,
-                cubes,
-                shape,
-                smoothed_read,
-                mean_read,
-                written,
-                self.offset,
-            );
-        }
+        launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
     }
 }
 
@@ -249,13 +238,12 @@ impl Mask for AdaptiveMask {
         let frame = inputs.take_frame(0).ok_or_else(no_frame)?;
 
         let context = &*context;
-        let sizing = Sizing(context);
         let width = self.luma.width;
         let height = self.luma.height;
 
         let luma = Scratch::new::<f32>(context, width, height);
         let luma_plane = luma.plane();
-        load_luma(&self.client, &sizing, NAME, &frame, &self.luma, luma_plane)?;
+        load_luma(&self.client, NAME, &frame, &self.luma, luma_plane)?;
 
         let meta = frame.meta().clone();
         let format = self.luma.mask_format();
@@ -263,25 +251,23 @@ impl Mask for AdaptiveMask {
         let output_plane = mask_plane(&output);
 
         let Some((recovery, min_speck)) = &self.recovery else {
-            self.threshold(context, &sizing, luma_plane, output_plane);
+            self.threshold(context, luma_plane, output_plane)
+                .map_err(|error| gpu_error(NAME, error))?;
             return Ok(output);
         };
 
         let flattened = Scratch::new::<f32>(context, width, height);
         let flattened_plane = flattened.plane();
-        recovery.flatten(&self.client, context, &sizing, luma_plane, flattened_plane);
+        recovery
+            .flatten(&self.client, context, luma_plane, flattened_plane)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let lines = Scratch::new::<u8>(context, width, height);
         let lines_plane = lines.plane();
-        self.threshold(context, &sizing, flattened_plane, lines_plane);
-        remove_specks(
-            &self.client,
-            context,
-            &sizing,
-            lines_plane,
-            output_plane,
-            *min_speck,
-        );
+        self.threshold(context, flattened_plane, lines_plane)
+            .map_err(|error| gpu_error(NAME, error))?;
+        remove_specks(&self.client, context, lines_plane, output_plane, *min_speck)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }
@@ -348,13 +334,18 @@ impl MaskDefinition for Adaptive {
         let settings = args.settings()?;
         let luma = Luma::from_formats(NAME, formats)?;
         let client = context.client().clone();
-        let smooth = Gaussian::with_radius(&client, 0.8, 1);
+        let smooth = Gaussian::with_radius(&client, 0.8, 1).map_err(|error| gpu_error(NAME, error))?;
         let sigma = block_sigma(settings.block_size);
-        let local = Gaussian::with_radius(&client, sigma, settings.block_size / 2);
-        let recovery = settings.shadows.map(|shadows| {
-            let recovery = ShadowRecovery::new(&client, &shadows);
-            (recovery, shadows.min_speck)
-        });
+        let local = Gaussian::with_radius(&client, sigma, settings.block_size / 2)
+            .map_err(|error| gpu_error(NAME, error))?;
+        let recovery = settings
+            .shadows
+            .map(|shadows| {
+                let recovery = ShadowRecovery::new(&client, &shadows)?;
+                Ok((recovery, shadows.min_speck))
+            })
+            .transpose()
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let offset = match settings.shadows {
             Some(shadows) => shadows.c / 255.0,

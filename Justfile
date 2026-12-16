@@ -1,8 +1,7 @@
 # Backend the tests build against. Set AVTB_TEST_BACKEND=metal on macOS.
 test_backend := env("AVTB_TEST_BACKEND", "vulkan")
 
-# ROCm crashes under more test processes than this.
-test_threads := if test_backend == "rocm" { "8" } else { "num-cpus" }
+test_threads := "num-cpus"
 
 # Crates that forward the backend and gpu-tests features.
 backend_crates := (
@@ -48,7 +47,7 @@ clippy *ARGS:
 test:
     cargo nextest run --cargo-profile test-release --test-threads {{test_threads}} --workspace --features {{device_features}}
     cargo test --doc --profile test-release --workspace --features {{device_features}}
-    cargo check --workspace --features av-toolbox-gpu/{{test_backend}}
+    cargo check --workspace --features {{replace(backend_list, " ", ",")}}
 
 # Helper run alias which enabled the platform default features
 run *ARGS:
@@ -73,14 +72,11 @@ check-backends:
     #!/usr/bin/env bash
     set -eu
     cargo clippy -p av-toolbox-gpu --features vulkan,gpu-tests --all-targets -- -D warnings
-    cargo clippy -p av-toolbox-gpu --features cuda,gpu-tests --all-targets -- -D warnings
-    cargo clippy -p av-toolbox-gpu --features rocm,gpu-tests --all-targets -- -D warnings
-    cargo clippy -p av-toolbox-gpu --features cuda,rocm,vulkan,gpu-tests --all-targets -- -D warnings
     cargo check -p av-toolbox-gpu 2>&1 | grep -q "at least one accelerator backend"
     if [ "{{os()}}" = "macos" ]; then
         cargo clippy -p av-toolbox-gpu --features metal,gpu-tests --all-targets -- -D warnings
     else
-        cargo check -p av-toolbox-gpu --features metal 2>&1 | grep -q "needs an Apple target"
+        cargo check -p av-toolbox-gpu --features metal 2>&1 | grep -Eq "needs an Apple target|only works on Apple platforms"
     fi
 
 # Fetches the vendored BestSource and libp2p sources at their pinned commits.
@@ -161,3 +157,34 @@ dpir-golden:
 # Publishes every crate not yet on crates.io, waiting out rate limits. Pass `--dry-run` to check without uploading.
 publish *ARGS:
     uv run --script tools/publish.py {{ARGS}}
+
+# Compiles and packs shader groups (all existing groups when none are named).
+shaders *GROUPS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    (cd shaders && cargo run --release -p av-toolbox-shader-builder -- {{GROUPS}})
+
+# Rebuilds all existing shader groups and fails if any committed shader artifact or index differs or is untracked.
+shaders-check: shaders
+    #!/usr/bin/env bash
+    set -euo pipefail
+    paths=(
+        av-toolbox-cubek/shaders av-toolbox-cubek/src/shaders
+        av-toolbox-masks/shaders av-toolbox-masks/src/shaders
+        av-toolbox-filters/shaders av-toolbox-filters/src/shaders
+    )
+    git diff --exit-code -- "${paths[@]}"
+    uncommitted="$(git status --porcelain -- "${paths[@]}")"
+    if [ -n "$uncommitted" ]; then
+        echo "shader outputs differ from the committed files:"
+        echo "$uncommitted"
+        exit 1
+    fi
+
+# Lints the standalone shaders workspace.
+shaders-clippy:
+    (cd shaders && cargo clippy --workspace --all-targets -- -D warnings)
+
+# Runs unit tests for the shader builder.
+shaders-test:
+    (cd shaders && cargo test -p av-toolbox-shader-builder)

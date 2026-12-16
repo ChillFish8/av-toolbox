@@ -2,11 +2,13 @@ use av_toolbox_cubek::depth::{Conversion, Element, convert_to_float_sample};
 use av_toolbox_cubek::matrix::SampleRange;
 use av_toolbox_cubek::resize::{
     Kernel,
+    ResizePairPlanes,
     ResizePlanes,
     Samples,
     Taps,
     apply,
     apply_float,
+    apply_float_pair,
     centred_taps,
     taps,
     upload,
@@ -16,7 +18,7 @@ use av_toolbox_cubek::values::FloatCodes;
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, read_u8, upload_f32, upload_u8};
+use crate::support::{assert_close, backend, empty, plane, read_f32, read_u8, upload_f32, upload_u8};
 
 const EVERY: [Kernel; 8] = [
     Kernel::Point,
@@ -47,8 +49,6 @@ impl BuildTask for Resize {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let sample_bytes = match self.samples {
             Samples::U8 => 1,
             Samples::U16 { .. } => 2,
@@ -62,8 +62,8 @@ impl BuildTask for Resize {
         let input = upload_u8(client, &self.input);
         let scratch = empty(client, scratch_bytes);
         let output = empty(client, output_bytes);
-        let across = upload(client, &self.across);
-        let down = upload(client, &self.down);
+        let across = upload(client, &self.across).expect("across weights should upload");
+        let down = upload(client, &self.down).expect("down weights should upload");
         let input_plane = plane(&input, self.width, self.height);
         let scratch_plane = plane(&scratch, out_width, self.height);
         let output_plane = plane(&output, out_width, out_height);
@@ -72,9 +72,9 @@ impl BuildTask for Resize {
             scratch: scratch_plane,
             output: output_plane,
         };
-        apply(client, &sizing, planes, &across, &down, self.samples);
+        apply(client, planes, &across, &down, self.samples).expect("resize should dispatch");
 
-        read_u8(client, &output)
+        read_u8(client, &output, output_bytes)
     }
 }
 
@@ -283,8 +283,6 @@ impl BuildTask for ResizeFloat {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let out_width = self.across.starts.len() as u32;
         let out_height = self.down.starts.len() as u32;
         let scratch_bytes = (out_width * self.height) as usize * size_of::<f32>();
@@ -293,8 +291,8 @@ impl BuildTask for ResizeFloat {
         let input = upload_f32(client, &self.input);
         let scratch = empty(client, scratch_bytes);
         let output = empty(client, output_bytes);
-        let across = upload(client, &self.across);
-        let down = upload(client, &self.down);
+        let across = upload(client, &self.across).expect("across weights should upload");
+        let down = upload(client, &self.down).expect("down weights should upload");
         let input_plane = plane(&input, self.width, self.height);
         let scratch_plane = plane(&scratch, out_width, self.height);
         let output_plane = plane(&output, out_width, out_height);
@@ -303,7 +301,7 @@ impl BuildTask for ResizeFloat {
             scratch: scratch_plane,
             output: output_plane,
         };
-        apply_float(client, &sizing, planes, &across, &down);
+        apply_float(client, planes, &across, &down).expect("float resize should dispatch");
 
         read_f32(client, &output)
     }
@@ -397,5 +395,83 @@ fn integer_rows_resize_into_float_samples() {
         let found = float_values(&bytes);
 
         assert_close(&found, &expected, 1e-6);
+    }
+}
+
+struct ResizeFloatPair {
+    input_a: Vec<f32>,
+    input_b: Vec<f32>,
+    width: u32,
+    height: u32,
+    across: Taps,
+    down: Taps,
+}
+
+impl BuildTask for ResizeFloatPair {
+    type Output = (Vec<f32>, Vec<f32>);
+
+    fn run(self, build: &BuildContext) -> Self::Output {
+        let client = build.client();
+        let out_width = self.across.starts.len() as u32;
+        let out_height = self.down.starts.len() as u32;
+        let scratch_bytes = (out_width * self.height) as usize * size_of::<f32>();
+        let output_bytes = (out_width * out_height) as usize * size_of::<f32>();
+
+        let input_a = upload_f32(client, &self.input_a);
+        let input_b = upload_f32(client, &self.input_b);
+        let scratch_a = empty(client, scratch_bytes);
+        let scratch_b = empty(client, scratch_bytes);
+        let output_a = empty(client, output_bytes);
+        let output_b = empty(client, output_bytes);
+        let across = upload(client, &self.across).expect("across weights should upload");
+        let down = upload(client, &self.down).expect("down weights should upload");
+        let planes = ResizePairPlanes {
+            input_a: plane(&input_a, self.width, self.height),
+            input_b: plane(&input_b, self.width, self.height),
+            scratch_a: plane(&scratch_a, out_width, self.height),
+            scratch_b: plane(&scratch_b, out_width, self.height),
+            output_a: plane(&output_a, out_width, out_height),
+            output_b: plane(&output_b, out_width, out_height),
+        };
+        apply_float_pair(client, planes, &across, &down).expect("paired float resize should dispatch");
+
+        (read_f32(client, &output_a), read_f32(client, &output_b))
+    }
+}
+
+#[test]
+fn apply_float_pair_matches_the_reference_on_odd_sizes() {
+    let bicubic = Kernel::Bicubic {
+        b: 1.0 / 3.0,
+        c: 1.0 / 3.0,
+    };
+
+    for (in_width, in_height, out_width, out_height) in [(19, 17, 29, 25), (19, 1, 13, 1), (1, 17, 1, 9)] {
+        let input_a = busy(in_width, in_height);
+        let input_b: Vec<f32> = input_a.iter().map(|value| 255.0 - *value).collect();
+        let across = centred_taps(in_width, out_width, &bicubic);
+        let down = centred_taps(in_height, out_height, &bicubic);
+        let expected_a = reference_resize_float(&input_a, in_width, in_height, &across, &down);
+        let expected_b = reference_resize_float(&input_b, in_width, in_height, &across, &down);
+
+        let single_a = backend().build(ResizeFloat {
+            input: input_a.clone(),
+            width: in_width,
+            height: in_height,
+            across: across.clone(),
+            down: down.clone(),
+        });
+        let (pair_a, pair_b) = backend().build(ResizeFloatPair {
+            input_a,
+            input_b,
+            width: in_width,
+            height: in_height,
+            across,
+            down,
+        });
+
+        assert_close(&single_a, &expected_a, 1e-3);
+        assert_close(&pair_a, &expected_a, 1e-3);
+        assert_close(&pair_b, &expected_b, 1e-3);
     }
 }

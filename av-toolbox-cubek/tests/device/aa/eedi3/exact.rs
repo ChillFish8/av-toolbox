@@ -1,8 +1,7 @@
 use av_toolbox_cubek::aa::eedi3_mul_exact;
 use av_toolbox_cubek::testing::SplitMix;
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend};
+use crate::support::backend;
 
 /// Operand pairs for the exact multiply.
 #[derive(Default)]
@@ -203,34 +202,24 @@ fn product_cases() -> ProductCases {
     cases
 }
 
-/// The exact multiply on the device over a set of operand pairs.
-struct ExactProducts(ProductCases);
-
-impl BuildTask for ExactProducts {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-
-        eedi3_mul_exact(client, &sizing, &self.0.left, &self.0.right)
-    }
-}
-
 #[test]
 fn mul_exact_matches_the_hardware_product() {
     let cases = product_cases();
-    let left = cases.left.clone();
-    let right = cases.right.clone();
-    let products = backend().build(ExactProducts(cases));
-    assert_eq!(products.len(), left.len(), "every pair should have a product");
+    let backend = backend();
+    let client = backend.client();
+    let products =
+        eedi3_mul_exact(client, &cases.left, &cases.right).expect("eedi3_mul_exact should succeed");
+    assert_eq!(
+        products.len(),
+        cases.left.len(),
+        "every pair should have a product"
+    );
 
     let mut mismatches = Vec::new();
     for (index, found) in products.iter().enumerate() {
-        let expected = left[index] * right[index];
+        let expected = cases.left[index] * cases.right[index];
         if found.to_bits() != expected.to_bits() {
-            mismatches.push((left[index], right[index], *found, expected));
+            mismatches.push((cases.left[index], cases.right[index], *found, expected));
         }
     }
 
@@ -245,6 +234,6 @@ fn mul_exact_matches_the_hardware_product() {
         mismatches.is_empty(),
         "{} of {} products differ: {examples:?}",
         mismatches.len(),
-        left.len()
+        cases.left.len()
     );
 }

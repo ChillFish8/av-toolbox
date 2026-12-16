@@ -27,8 +27,6 @@ av-toolbox-sources = { workspace = true }
 [features]
 vulkan = ["av-toolbox-gpu/vulkan", "av-toolbox-core/vulkan", "av-toolbox-providers/vulkan"]
 metal = ["av-toolbox-gpu/metal", "av-toolbox-core/metal", "av-toolbox-providers/metal"]
-cuda = ["av-toolbox-gpu/cuda", "av-toolbox-core/cuda", "av-toolbox-providers/cuda"]
-rocm = ["av-toolbox-gpu/rocm", "av-toolbox-core/rocm", "av-toolbox-providers/rocm"]
 gpu-tests = ["av-toolbox-gpu/gpu-tests"]
 
 [package.metadata.docs.rs]

@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Masks that select pixels in av-toolbox pipelines."
 
 [dependencies]
-cubecl = { workspace = true }
+bytemuck = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
@@ -23,14 +23,9 @@ av-toolbox-cubek = { workspace = true, features = ["test-support"] }
 av-toolbox-gpu = { workspace = true, features = ["test-support"] }
 av-toolbox-masks = { path = ".", features = ["test-support"] }
 
-[build-dependencies]
-av-toolbox-build = { workspace = true }
-
 [features]
 vulkan = ["av-toolbox-gpu/vulkan", "av-toolbox-core/vulkan", "av-toolbox-cubek/vulkan"]
 metal = ["av-toolbox-gpu/metal", "av-toolbox-core/metal", "av-toolbox-cubek/metal"]
-cuda = ["av-toolbox-gpu/cuda", "av-toolbox-core/cuda", "av-toolbox-cubek/cuda"]
-rocm = ["av-toolbox-gpu/rocm", "av-toolbox-core/rocm", "av-toolbox-cubek/rocm"]
 gpu-tests = ["av-toolbox-gpu/gpu-tests"]
 # Exposes internals for tests in this crate's tests/device suite.
 test-support = []

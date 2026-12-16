@@ -23,7 +23,7 @@ use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::steps::{STRENGTH, Step, luma_frames, run_step};
 use super::{DEVICE_TOLERANCE, FIXTURE_TOLERANCE, assert_fixture_within, codes, peak};
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// The largest difference seen for each clip and plane of one step.
 #[derive(Default)]
@@ -232,12 +232,12 @@ fn clamp_matches_havsfunc() {
     for (((input, upper), lower), output) in inputs.iter().zip(&uppers).zip(&lowers).zip(&outputs) {
         let ceiling = peak(output);
 
-        for frame in 0..output.frames.len() {
+        for (frame, output_frame) in output.frames.iter().enumerate() {
             let planes = frame_codes(input, frame);
             let highs = frame_codes(upper, frame);
             let lows = frame_codes(lower, frame);
 
-            for (plane_index, source) in output.frames[frame].iter().enumerate() {
+            for (plane_index, source) in output_frame.iter().enumerate() {
                 let found = reference_clamp(&planes[plane_index], &highs[plane_index], &lows[plane_index]);
 
                 let label = format!("{} clamp plane {plane_index}", output.clip);
@@ -286,7 +286,6 @@ impl BuildTask for PointwiseRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let bytes = self.planes[0].len() * size_of::<f32>();
         let (width, height) = (self.width, self.height);
 
@@ -300,32 +299,26 @@ impl BuildTask for PointwiseRun {
 
         match self.operation {
             Pointwise::Midpoint => {
-                vertical_midpoint(client, &sizing, first, plane(&output, width, height));
+                vertical_midpoint(client, first, plane(&output, width, height))
+                    .expect("vertical_midpoint should dispatch");
             },
             Pointwise::Subtract => {
                 let second = plane(&inputs[1], width, height);
                 let output_plane = plane(&output, width, height);
-                subtract(client, &sizing, first, second, output_plane, self.bits);
+                subtract(client, first, second, output_plane, self.bits).expect("subtract should dispatch");
             },
             Pointwise::Clamp => {
                 let upper = plane(&inputs[1], width, height);
                 let lower = plane(&inputs[2], width, height);
-                clamp_between(
-                    client,
-                    &sizing,
-                    first,
-                    upper,
-                    lower,
-                    plane(&output, width, height),
-                );
+                clamp_between(client, first, upper, lower, plane(&output, width, height))
+                    .expect("clamp_between should dispatch");
             },
             Pointwise::Merge => {
                 let second = plane(&inputs[1], width, height);
-                merge(client, &sizing, first, second, plane(&output, width, height), 0.3);
+                merge(client, first, second, plane(&output, width, height), 0.3)
+                    .expect("merge should dispatch");
             },
         }
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
 
         read_f32(client, &output)
     }

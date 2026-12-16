@@ -9,82 +9,50 @@ use av_toolbox_cubek::rgvs::{
     repair,
 };
 use av_toolbox_cubek::testing::{reference_remove_grain, reference_repair, reference_smooth};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, backend, empty, plane, read_f32, seeded_plane, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, seeded_plane, upload_f32};
 
-struct Repair {
-    clip: Vec<f32>,
-    reference: Vec<f32>,
-    width: u32,
-    height: u32,
-    mode: RepairMode,
+fn run_repair(clip: &[f32], reference: &[f32], width: u32, height: u32, mode: RepairMode) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(clip);
+
+    let clip_buf = upload_f32(client, clip);
+    let reference_buf = upload_f32(client, reference);
+    let output = empty(client, bytes);
+    let planes = RepairPlanes {
+        clip: plane(&clip_buf, width, height),
+        reference: plane(&reference_buf, width, height),
+        output: plane(&output, width, height),
+    };
+    repair(client, planes, mode).expect("repair should dispatch");
+
+    read_f32(client, &output)
 }
 
-impl BuildTask for Repair {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.clip.len() * size_of::<f32>();
-
-        let clip = upload_f32(client, &self.clip);
-        let reference = upload_f32(client, &self.reference);
-        let output = empty(client, bytes);
-        let clip_plane = plane(&clip, self.width, self.height);
-        let reference_plane = plane(&reference, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-        let planes = RepairPlanes {
-            clip: clip_plane,
-            reference: reference_plane,
-            output: output_plane,
-        };
-        repair(client, &sizing, planes, self.mode);
-
-        read_f32(client, &output)
-    }
-}
-
-struct RemoveGrain {
-    input: Vec<f32>,
+fn run_remove_grain(
+    input: &[f32],
     width: u32,
     height: u32,
     mode: RemoveGrainMode,
     border: GrainBorder,
+) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
+
+    let input_buf = upload_f32(client, input);
+    let output = empty(client, bytes);
+    let planes = RemoveGrainPlanes {
+        input: plane(&input_buf, width, height),
+        output: plane(&output, width, height),
+    };
+    remove_grain(client, planes, mode, border).expect("remove_grain should dispatch");
+
+    read_f32(client, &output)
 }
 
-impl BuildTask for RemoveGrain {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let output = empty(client, bytes);
-        let input_plane = plane(&input, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-        let planes = RemoveGrainPlanes {
-            input: input_plane,
-            output: output_plane,
-        };
-        remove_grain(client, &sizing, planes, self.mode, self.border);
-
-        read_f32(client, &output)
-    }
-}
-
-/// A plane split into a flat left half and a busy right half drawn from a small repeated set of
-/// values.
-///
-/// The flat half ties the centre for RemoveGrain's averaging modes, and the busy half exercises
-/// every mode's clamps, and mode 7's tied window costs, rather than always breaking a tie on
-/// distinct neighbours.
 fn repeated(width: u32, height: u32) -> Vec<f32> {
     let flat_width = width / 2;
 
@@ -103,8 +71,6 @@ fn repeated(width: u32, height: u32) -> Vec<f32> {
         .collect()
 }
 
-/// The share of inner samples where `actual` differs from `clip`, so a test can check a mode's
-/// clamps are really reached rather than passing on an accidental no-op.
 fn changed_share(actual: &[f32], clip: &[f32], width: u32, height: u32) -> f64 {
     let mut changed = 0;
     let mut inner = 0;
@@ -137,15 +103,8 @@ fn repair_matches_the_reference() {
         for (width, height) in [(37, 23), (2, 2), (1, 6)] {
             let clip = busy(width, height);
             let reference: Vec<f32> = clip.iter().map(|value| (value * 7.0) % 256.0).collect();
-            let task = Repair {
-                clip: clip.clone(),
-                reference: reference.clone(),
-                width,
-                height,
-                mode,
-            };
 
-            let actual = backend().build(task);
+            let actual = run_repair(&clip, &reference, width, height, mode);
             let expected = reference_repair(&clip, &reference, width, height, mode);
 
             assert_eq!(actual, expected, "{mode:?} {width}x{height}");
@@ -176,15 +135,8 @@ fn every_remove_grain_mode_and_border_matches_the_reference() {
         for border in borders {
             for (width, height) in [(37, 23), (1, 5), (5, 1), (2, 2)] {
                 let input = repeated(width, height);
-                let task = RemoveGrain {
-                    input: input.clone(),
-                    width,
-                    height,
-                    mode,
-                    border,
-                };
 
-                let actual = backend().build(task);
+                let actual = run_remove_grain(&input, width, height, mode, border);
                 let expected = reference_remove_grain(&input, width, height, mode, border);
 
                 assert_eq!(actual, expected, "{mode:?} {border:?} {width}x{height}");
@@ -212,14 +164,7 @@ fn mode_eleven_keeps_the_border_when_copying() {
 fn check_mode_eleven_border(width: u32, height: u32) {
     let input = seeded_plane(width, height);
     let smoothed = reference_smooth(&input, width, height, Smooth::Binomial);
-
-    let output = backend().build(RemoveGrain {
-        input: input.clone(),
-        width,
-        height,
-        mode: RemoveGrainMode::Eleven,
-        border: GrainBorder::Copy,
-    });
+    let output = run_remove_grain(&input, width, height, RemoveGrainMode::Eleven, GrainBorder::Copy);
 
     for (index, sample) in output.iter().enumerate() {
         let x = index as u32 % width;
@@ -238,6 +183,42 @@ fn check_mode_eleven_border(width: u32, height: u32) {
                 "sample {x}, {y} was {sample}, expected {}",
                 smoothed[index]
             );
+        }
+    }
+}
+
+#[test]
+fn repair_and_remove_grain_match_on_non_tile_multiple_sizes() {
+    let repair_modes = [
+        RepairMode::One,
+        RepairMode::Two,
+        RepairMode::Thirteen,
+        RepairMode::Seventeen,
+        RepairMode::TwentyFour,
+    ];
+    let remove_grain_modes = [
+        RemoveGrainMode::Seven,
+        RemoveGrainMode::Seventeen,
+        RemoveGrainMode::TwentyTwo,
+    ];
+    let borders = [GrainBorder::Copy, GrainBorder::Reflect];
+
+    for (width, height) in [(17u32, 17u32), (33, 19)] {
+        let clip = seeded_plane(width, height);
+        let reference = busy(width, height);
+
+        for mode in repair_modes {
+            let actual = run_repair(&clip, &reference, width, height, mode);
+            let expected = reference_repair(&clip, &reference, width, height, mode);
+            assert_eq!(actual, expected, "{mode:?} {width}x{height}");
+        }
+
+        for mode in remove_grain_modes {
+            for border in borders {
+                let actual = run_remove_grain(&clip, width, height, mode, border);
+                let expected = reference_remove_grain(&clip, width, height, mode, border);
+                assert_eq!(actual, expected, "{mode:?} {border:?} {width}x{height}");
+            }
         }
     }
 }

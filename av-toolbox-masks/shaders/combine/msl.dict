@@ -1,0 +1,294 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _12
+{
+    uint _m0[1];
+};
+
+struct _10
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+};
+
+struct _13
+{
+    _10 _m0;
+};
+
+kernel void vote_cast_vote(device _12& _4 [[buffer(0)]], device _12& _5 [[buffer(1)]], constant _13& _3 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint _45 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+    if (_45 >= _3._m0._m0)
+    {
+    }
+    else
+    {
+        if (((_4._m0[_45 >> uint(2)] >> ((((_45 & 3u) & 3u) * 8u) & 31u)) & 255u) >= _3._m0._m2)
+        {
+            _5._m0[_45]++;
+        }
+        else
+        {
+        }
+    }
+}
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _8
+{
+    uint _m0;
+    uint _m1;
+};
+
+struct _9
+{
+    _8 _m0;
+};
+
+struct _11
+{
+    uint _m0[1];
+};
+
+kernel void vote_clear_votes(device _11& _4 [[buffer(0)]], constant _9& _3 [[buffer(1)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint _35 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+    if (_35 >= _3._m0._m0)
+    {
+    }
+    else
+    {
+        _4._m0[_35] = 0u;
+    }
+}
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _9
+{
+    uint _m0;
+    uint _m1;
+};
+
+struct _10
+{
+    _9 _m0;
+};
+
+struct _12
+{
+    uint _m0[1];
+};
+
+kernel void union_copy_mask(device _12& _4 [[buffer(0)]], device _12& _5 [[buffer(1)]], constant _10& _3 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint _37 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+    if (_37 >= _3._m0._m0)
+    {
+    }
+    else
+    {
+        _5._m0[_37] = _4._m0[_37];
+    }
+}
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _12
+{
+    uint _m0[1];
+};
+
+struct _10
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+};
+
+struct _13
+{
+    _10 _m0;
+};
+
+kernel void threshold_harden(device _12& _4 [[buffer(0)]], device _12& _5 [[buffer(1)]], constant _13& _3 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint _48 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+    uint _49 = _48 * 4u;
+    bool _52 = _49 >= _3._m0._m0;
+    if (_52)
+    {
+    }
+    else
+    {
+        uint _76;
+        if (_52)
+        {
+            _76 = 0u;
+        }
+        else
+        {
+            _76 = ((_4._m0[_48] & 255u) >= _3._m0._m2) ? 255u : 0u;
+        }
+        uint _96;
+        if ((_49 + 1u) >= _3._m0._m0)
+        {
+            _96 = 0u;
+        }
+        else
+        {
+            _96 = (((_4._m0[_48] >> 8u) & 255u) >= _3._m0._m2) ? 255u : 0u;
+        }
+        uint _116;
+        if ((_49 + 2u) >= _3._m0._m0)
+        {
+            _116 = 0u;
+        }
+        else
+        {
+            _116 = (((_4._m0[_48] >> 16u) & 255u) >= _3._m0._m2) ? 255u : 0u;
+        }
+        uint _136;
+        if ((_49 + 3u) >= _3._m0._m0)
+        {
+            _136 = 0u;
+        }
+        else
+        {
+            _136 = (((_4._m0[_48] >> 24u) & 255u) >= _3._m0._m2) ? 255u : 0u;
+        }
+        _5._m0[_48] = (((_76 & 255u) | ((_96 & 255u) << uint(8))) | ((_116 & 255u) << uint(16))) | ((_136 & 255u) << uint(24));
+    }
+}
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _11
+{
+    uint _m0;
+    uint _m1;
+};
+
+struct _12
+{
+    _11 _m0;
+};
+
+struct _14
+{
+    uint _m0[1];
+};
+
+kernel void union_keep_largest(device _14& _4 [[buffer(0)]], device _14& _5 [[buffer(1)]], constant _12& _3 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint _48 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+    if (_48 >= _3._m0._m0)
+    {
+    }
+    else
+    {
+        uint _63 = _4._m0[_48] & 255u;
+        uint _68 = _5._m0[_48] & 255u;
+        uint _78 = (_4._m0[_48] >> 8u) & 255u;
+        uint _83 = (_5._m0[_48] >> 8u) & 255u;
+        uint _93 = (_4._m0[_48] >> 16u) & 255u;
+        uint _98 = (_5._m0[_48] >> 16u) & 255u;
+        uint _108 = (_4._m0[_48] >> 24u) & 255u;
+        uint _113 = (_5._m0[_48] >> 24u) & 255u;
+        _5._m0[_48] = (((((_68 < _63) ? _63 : _68) & 255u) | ((((_83 < _78) ? _78 : _83) & 255u) << uint(8))) | ((((_98 < _93) ? _93 : _98) & 255u) << uint(16))) | ((((_113 < _108) ? _108 : _113) & 255u) << uint(24));
+    }
+}
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct _12
+{
+    uint _m0[1];
+};
+
+struct _10
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+};
+
+struct _13
+{
+    _10 _m0;
+};
+
+kernel void vote_tally_votes(device _12& _4 [[buffer(0)]], device _12& _5 [[buffer(1)]], constant _13& _3 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint _46 = (gl_GlobalInvocationID.y * _3._m0._m1) + gl_GlobalInvocationID.x;
+    uint _47 = _46 * 4u;
+    bool _50 = _47 >= _3._m0._m0;
+    if (_50)
+    {
+    }
+    else
+    {
+        uint _69;
+        if (_50)
+        {
+            _69 = 0u;
+        }
+        else
+        {
+            _69 = (_4._m0[_47] >= _3._m0._m2) ? 255u : 0u;
+        }
+        uint _70 = _47 + 1u;
+        uint _86;
+        if (_70 >= _3._m0._m0)
+        {
+            _86 = 0u;
+        }
+        else
+        {
+            _86 = (_4._m0[_70] >= _3._m0._m2) ? 255u : 0u;
+        }
+        uint _87 = _47 + 2u;
+        uint _103;
+        if (_87 >= _3._m0._m0)
+        {
+            _103 = 0u;
+        }
+        else
+        {
+            _103 = (_4._m0[_87] >= _3._m0._m2) ? 255u : 0u;
+        }
+        uint _104 = _47 + 3u;
+        uint _120;
+        if (_104 >= _3._m0._m0)
+        {
+            _120 = 0u;
+        }
+        else
+        {
+            _120 = (_4._m0[_104] >= _3._m0._m2) ? 255u : 0u;
+        }
+        _5._m0[_46] = (((_69 & 255u) | ((_86 & 255u) << uint(8))) | ((_103 & 255u) << uint(16))) | ((_120 & 255u) << uint(24));
+    }
+}
+

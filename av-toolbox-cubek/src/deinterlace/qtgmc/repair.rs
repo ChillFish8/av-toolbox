@@ -1,68 +1,54 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use crate::blur::{self, FilterPlanes, Storage};
-use crate::{DevicePlane, Dispatch, Edge, assert_plane};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::deinterlace as shader;
+use crate::{DevicePlane, Edge, assert_plane};
 
-#[cube(launch_unchecked)]
-fn repair_blend_kernel(original: &[f32], rebuilt: &[f32], mask: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let kept = original[ABSOLUTE_POS];
-
-    output[ABSOLUTE_POS] = kept + (rebuilt[ABSOLUTE_POS] - kept) * mask[ABSOLUTE_POS];
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct RepairBlendPush {
+    samples: u32,
+    row_stride: u32,
 }
 
 /// `(above + 2 × centre + below) / 4`, the border clamped.
 ///
 /// This is `std.Convolution(matrix=[1, 2, 1], mode='v')` without its rounding.
 pub fn vertical_blur(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let planes = FilterPlanes { input, output };
 
-    blur::vertical_121(client, dispatch, planes, Edge::Clamp, Storage::F32);
+    blur::vertical_121(client, planes, Edge::Clamp, Storage::F32)
 }
 
 /// `original + (rebuilt − original) × mask`.
 pub fn repair_blend(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     original: DevicePlane<'_>,
     rebuilt: DevicePlane<'_>,
     mask: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let (width, height) = (output.width(), output.height());
     assert_plane(&original, width, height, "original");
     assert_plane(&rebuilt, width, height, "rebuilt");
     assert_plane(&mask, width, height, "mask");
     assert_plane(&output, width, height, "output");
 
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let original_array = original.array();
-    let rebuilt_array = rebuilt.array();
-    let mask_array = mask.array();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::REPAIR_BLEND;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = RepairBlendPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [original.range(), rebuilt.range(), mask.range(), output.range()];
 
-    // Safety: every plane holds `width` by `height` f32 samples, and each unit reads and writes only its
-    // own sample.
-    unsafe {
-        repair_blend_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            original_array,
-            rebuilt_array,
-            mask_array,
-            output_array,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

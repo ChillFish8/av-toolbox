@@ -1,54 +1,41 @@
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient};
 use half::f16;
 
-use crate::artcnn::{
-    Layer,
-    Model,
-    Weights,
-    WeightsError,
-    first_layer,
-    last_layer,
-    padded_last_layer,
-    shuffle,
-    winograd_allowed,
-};
+use crate::DevicePlane;
+use crate::artcnn::{Layer, Model, Weights, WeightsError, first_layer, last_layer, winograd_allowed};
+use crate::cnn::kernels::run_candidate_with_scratch;
 use crate::cnn::{
     Activation,
     BodyConvolution,
-    BodyPath,
     Candidate,
     CnnError,
+    CnnPlan,
     ConvLayer,
     Epilogue,
     Finish,
-    Kernels,
     LayerMaps,
     LayerRun,
     PADDED_CHANNELS,
     PaddedLastLayer,
     Precision,
     Region,
-    encode,
-    launch_candidate,
     run_layer,
+    upload_encoded,
 };
 use crate::plane::are_distinct;
-use crate::{DevicePlane, Dispatch};
 
 /// The bytes one sample of the padded last layer's f32 output takes.
 const PADDED_SAMPLE_BYTES: usize = PADDED_CHANNELS * size_of::<f32>();
 
 /// One layer's weights and bias on the device, in the feature maps' type.
 pub(crate) struct LayerBuffers {
-    pub(crate) weights: Handle,
-    pub(crate) bias: Handle,
+    pub(crate) weights: GpuBuffer,
+    pub(crate) bias: GpuBuffer,
     pub(crate) out_channels: u32,
     pub(crate) in_channels: u32,
 }
 
-/// An ArtCNN network's weights on the device, in the feature maps' type, and how its body convolutions
-/// choose their kernel.
+/// An ArtCNN network's weights on the device and its body-convolution autotune plan.
 pub struct Network {
     model: Option<Model>,
     features: u32,
@@ -58,20 +45,18 @@ pub struct Network {
     body: Vec<ConvLayer>,
     last: LayerBuffers,
     padded_last: PaddedLastLayer,
-    kernels: Kernels,
+    plan: CnnPlan,
 }
 
 impl Network {
     /// Uploads `weights` in `precision`'s type, refusing weights whose layers do not match their model.
-    pub fn upload(client: &Client, weights: &Weights, precision: Precision) -> Result<Self, WeightsError> {
+    pub fn upload(client: &GpuClient, weights: &Weights, precision: Precision) -> Result<Self, WeightsError> {
         upload_network(client, None, weights, precision)
     }
 
     /// Uploads `model`'s `weights` in `precision`'s type, refusing weights of another shape.
-    ///
-    /// On f16 maps, a model on the Winograd allow-list also holds its body layers' transformed weights.
     pub fn upload_model(
-        client: &Client,
+        client: &GpuClient,
         model: Model,
         weights: &Weights,
         precision: Precision,
@@ -86,17 +71,15 @@ impl Network {
         upload_network(client, Some(model), weights, precision)
     }
 
-    /// The same network, with its f16 body convolutions on the convolution path choosing their kernel by
-    /// `kernels`.
-    pub fn with_kernels(self, kernels: Kernels) -> Self {
-        Self { kernels, ..self }
+    /// Returns this network using `plan` to select body-convolution candidates.
+    pub fn with_plan(self, plan: CnnPlan) -> Self {
+        Self { plan, ..self }
     }
 
-    pub fn kernels(&self) -> &Kernels {
-        &self.kernels
+    pub fn plan(&self) -> &CnnPlan {
+        &self.plan
     }
 
-    /// The model the network was uploaded as, if any.
     pub fn model(&self) -> Option<Model> {
         self.model
     }
@@ -123,8 +106,6 @@ impl Network {
     }
 
     /// Body layer `index` of the forward pass, counting the first layer as 0.
-    ///
-    /// Panics if `index` is the first or last layer, which do not map the features to themselves.
     pub(crate) fn body_layer(&self, index: usize) -> &ConvLayer {
         let position = index
             .checked_sub(1)
@@ -145,10 +126,8 @@ impl Network {
     }
 }
 
-/// Uploads `weights` in `precision`'s type as `model`, refusing weights whose layers do not match their
-/// model.
 fn upload_network(
-    client: &Client,
+    client: &GpuClient,
     model: Option<Model>,
     weights: &Weights,
     precision: Precision,
@@ -169,7 +148,8 @@ fn upload_network(
             weights.features,
             precision,
             winograd,
-        );
+        )
+        .expect("GPU weight upload succeeds");
 
         body.push(uploaded);
     }
@@ -186,7 +166,8 @@ fn upload_network(
         weights.features,
         last_layer.out_channels,
         precision,
-    );
+    )
+    .expect("GPU padded last layer upload succeeds");
 
     Ok(Network {
         model,
@@ -197,21 +178,19 @@ fn upload_network(
         body,
         last,
         padded_last,
-        kernels: Kernels::default(),
+        plan: CnnPlan::baseline(),
     })
 }
 
-fn upload_buffers(client: &Client, layer: &Layer, precision: Precision) -> LayerBuffers {
+fn upload_buffers(client: &GpuClient, layer: &Layer, precision: Precision) -> LayerBuffers {
     let widened_weights = widen(&layer.weights);
     let widened_bias = widen(&layer.bias);
-    let weight_bytes = encode(&widened_weights, precision);
-    let bias_bytes = encode(&widened_bias, precision);
-    let weights_handle = client.create_from_slice(&weight_bytes);
-    let bias_handle = client.create_from_slice(&bias_bytes);
+    let weights = upload_encoded(client, &widened_weights, precision).expect("GPU weight upload succeeds");
+    let bias = upload_encoded(client, &widened_bias, precision).expect("GPU bias upload succeeds");
 
     LayerBuffers {
-        weights: weights_handle,
-        bias: bias_handle,
+        weights,
+        bias,
         out_channels: layer.out_channels,
         in_channels: layer.in_channels,
     }
@@ -222,37 +201,21 @@ fn widen(values: &[f16]) -> Vec<f32> {
 }
 
 /// The device buffers one region's forward pass works in.
-///
-/// The four maps must be distinct buffers, each holding at least the region's samples times `F` values of the
-/// precision's type. On the convolution paths the last layer writes 16 f32 values a sample into `conv0`, so
-/// it holds at least 64 bytes a sample. `columns` holds nine times a map, and is needed on
-/// [BodyPath::Im2col](crate::artcnn::BodyPath::Im2col) only.
-///
-/// A layer reads one map while writing another, so two maps sharing a buffer give wrong results. Only a
-/// handle passed twice is caught, and only in debug builds.
 pub struct Maps<'a> {
-    pub conv0: &'a Handle,
-    pub first: &'a Handle,
-    pub second: &'a Handle,
-    pub third: &'a Handle,
-    pub columns: Option<&'a Handle>,
+    pub conv0: &'a GpuBuffer,
+    pub first: &'a GpuBuffer,
+    pub second: &'a GpuBuffer,
+    pub third: &'a GpuBuffer,
 }
 
 /// Runs the network over `region` of `input`, divided by `peak`, and writes the doubled `core` into `output`.
-/// Gives how each body layer ran, in order.
-///
-/// The region's edge is padded with zero. Each output sample is clamped to `0..=1` and scaled by `peak`, and
-/// rounded to whole codes when `rounded` is set. The four maps must be distinct buffers, since a layer reads
-/// one while writing another.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the pass"
+    reason = "each argument is a distinct input of the forward pass"
 )]
 pub fn run_region(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
-    path: BodyPath,
     input: DevicePlane<'_>,
     peak: f32,
     rounded: bool,
@@ -261,26 +224,19 @@ pub fn run_region(
     maps: Maps<'_>,
     output: DevicePlane<'_>,
 ) -> Result<Vec<LayerRun>, CnnError> {
-    let body = Body {
-        path,
-        candidate: None,
-    };
-
     run_region_on(
-        client, dispatch, network, body, input, peak, rounded, region, core, maps, output,
+        client, network, None, input, peak, rounded, region, core, maps, output,
     )
 }
 
-/// The same as [run_region](crate::artcnn::run_region) on the convolution path, with every body convolution
-/// run by `candidate`.
+/// Runs the network over `region` forcing every body convolution to use `candidate`.
 #[cfg(any(test, feature = "test-support"))]
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the pass"
+    reason = "each argument is a distinct input of the forward pass"
 )]
 pub fn run_region_with_candidate(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
     candidate: Candidate,
     input: DevicePlane<'_>,
@@ -291,32 +247,28 @@ pub fn run_region_with_candidate(
     maps: Maps<'_>,
     output: DevicePlane<'_>,
 ) -> Result<Vec<LayerRun>, CnnError> {
-    let body = Body {
-        path: BodyPath::Convolution,
-        candidate: Some(candidate),
-    };
-
     run_region_on(
-        client, dispatch, network, body, input, peak, rounded, region, core, maps, output,
+        client,
+        network,
+        Some(candidate),
+        input,
+        peak,
+        rounded,
+        region,
+        core,
+        maps,
+        output,
     )
-}
-
-/// How a region's body layers run. They run on `path`, or by `candidate` when one is given.
-#[derive(Clone, Copy)]
-struct Body {
-    path: BodyPath,
-    candidate: Option<Candidate>,
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the pass"
+    reason = "each argument is a distinct input of the forward pass"
 )]
 fn run_region_on(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
-    body: Body,
+    forced_candidate: Option<Candidate>,
     input: DevicePlane<'_>,
     peak: f32,
     rounded: bool,
@@ -325,33 +277,26 @@ fn run_region_on(
     maps: Maps<'_>,
     output: DevicePlane<'_>,
 ) -> Result<Vec<LayerRun>, CnnError> {
-    let path = body.path;
-    let every_map = [maps.conv0, maps.first, maps.second, maps.third];
-    debug_assert!(are_distinct(&every_map), "two of the maps are the same buffer");
+    let every_range = [
+        maps.conv0.whole(),
+        maps.first.whole(),
+        maps.second.whole(),
+        maps.third.whole(),
+    ];
+    debug_assert!(are_distinct(&every_range), "two of the maps are the same buffer");
 
     let bytes = map_bytes(network, region);
-    for map in every_map {
-        assert!(
-            map.size_in_used() >= bytes,
-            "a map is smaller than the region's maps"
-        );
+    for map in [maps.conv0, maps.first, maps.second, maps.third] {
+        assert!(map.bytes() >= bytes, "a map is smaller than the region's maps");
     }
 
-    let conv0_bytes = conv0_bytes(network, path, region);
+    let conv0_needed = conv0_bytes(network, region);
     assert!(
-        maps.conv0.size_in_used() >= conv0_bytes,
+        maps.conv0.bytes() >= conv0_needed,
         "conv0 is smaller than the region's last layer needs"
     );
 
-    if path == BodyPath::Im2col {
-        let columns = maps.columns.ok_or(CnnError::MissingColumns)?;
-        assert!(
-            columns.size_in_used() >= bytes * 9,
-            "the columns are smaller than nine of the region's maps"
-        );
-    }
-
-    first_layer(client, dispatch, network, input, peak, region, maps.conv0);
+    first_layer(client, network, input, peak, region, maps.conv0)?;
 
     let spare = [maps.first, maps.second, maps.third];
     let mut runs = Vec::new();
@@ -373,37 +318,31 @@ fn run_region_on(
 
         let first_run = run_body_layer(
             client,
-            dispatch,
             network,
-            body,
+            forced_candidate,
             layer,
             state,
             first,
-            maps.columns,
             region,
             activated,
         )?;
         let second_run = run_body_layer(
             client,
-            dispatch,
             network,
-            body,
+            forced_candidate,
             layer + 1,
             first,
             second,
-            maps.columns,
             region,
             activated,
         )?;
         let third_run = run_body_layer(
             client,
-            dispatch,
             network,
-            body,
+            forced_candidate,
             layer + 2,
             second,
             first,
-            maps.columns,
             region,
             joined,
         )?;
@@ -421,113 +360,70 @@ fn run_region_on(
     };
     let join_run = run_body_layer(
         client,
-        dispatch,
         network,
-        body,
+        forced_candidate,
         layer,
         state,
         joined,
-        maps.columns,
         region,
         skipped,
     )?;
     runs.push(join_run);
 
-    match path {
-        BodyPath::Convolution | BodyPath::UnfusedConvolution => {
-            // `conv0` is dead once the join has read it, so the padded last layer writes into it.
-            padded_last_layer(client, network, joined, region, maps.conv0)?;
-            shuffle(client, dispatch, maps.conv0, region, core, peak, rounded, output);
-        },
-        BodyPath::Im2col => last_layer(
-            client, dispatch, network, joined, region, core, peak, rounded, output,
-        ),
-    }
+    last_layer(client, network, joined, region, core, peak, rounded, output)?;
 
     Ok(runs)
 }
 
-/// Runs body layer `layer` as `body` says, over the maps of `region` in `input`, into `output`.
-///
-/// On the convolution path with f16 maps whose features are a multiple of 16, the layer runs with the
-/// candidate the network's kernels choose.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the layer"
+    reason = "each argument is a distinct input of the body layer"
 )]
 fn run_body_layer(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
-    body: Body,
+    forced_candidate: Option<Candidate>,
     layer: usize,
-    input: &Handle,
-    output: &Handle,
-    columns: Option<&Handle>,
+    input: &GpuBuffer,
+    output: &GpuBuffer,
     region: Region,
     finish: Finish<'_>,
 ) -> Result<LayerRun, CnnError> {
-    if let Some(candidate) = body.candidate {
+    if let Some(candidate) = forced_candidate {
         let convolution = BodyConvolution::of_layer(network, layer, input, output, region, finish);
-        let forced = launch_candidate(client, candidate, &convolution)?;
-        let run = LayerRun::of_candidate(candidate, forced);
-
-        return Ok(run);
+        let scratch = if candidate == Candidate::WinogradCoop {
+            Some(network.plan().winograd_scratch(client, &convolution)?)
+        } else {
+            None
+        };
+        run_candidate_with_scratch(client, candidate, &convolution, scratch.as_ref())?;
+        return Ok(LayerRun { candidate });
     }
 
     let conv = network.body_layer(layer);
     let epilogue = Epilogue::of_layer(network, layer, finish);
-    let maps = LayerMaps {
-        input,
-        output,
-        columns,
-    };
+    let maps = LayerMaps { input, output };
 
-    run_layer(
-        client,
-        dispatch,
-        network.kernels(),
-        body.path,
-        conv,
-        maps,
-        region,
-        finish,
-        epilogue,
-    )
+    run_layer(client, network.plan(), conv, maps, region, finish, epilogue)
 }
 
-/// The bytes one feature map of `region` takes in the network's precision.
 fn map_bytes(network: &Network, region: Region) -> u64 {
     let map_count = u64::from(region.samples()) * u64::from(network.features());
-
     map_count * network.precision().bytes() as u64
 }
 
-/// The bytes `conv0` needs for `region` on `path`.
-fn conv0_bytes(network: &Network, path: BodyPath, region: Region) -> u64 {
-    let features = network.features();
-    let precision = network.precision();
-    let sample_bytes = conv0_sample_bytes(features, precision, path);
-
+fn conv0_bytes(network: &Network, region: Region) -> u64 {
+    let sample_bytes = conv0_sample_bytes(network.features(), network.precision());
     u64::from(region.samples()) * sample_bytes as u64
 }
 
-/// The bytes one sample of `conv0` needs on `path`.
-///
-/// That is one map's sample, widened on the convolution paths to the 64 bytes of the padded last layer's 16
-/// f32 values.
-pub(crate) fn conv0_sample_bytes(features: u32, precision: Precision, path: BodyPath) -> usize {
+pub(crate) fn conv0_sample_bytes(features: u32, precision: Precision) -> usize {
     let map_sample_bytes = features as usize * precision.bytes();
-
-    match path {
-        BodyPath::Convolution | BodyPath::UnfusedConvolution => map_sample_bytes.max(PADDED_SAMPLE_BYTES),
-        BodyPath::Im2col => map_sample_bytes,
-    }
+    map_sample_bytes.max(PADDED_SAMPLE_BYTES)
 }
 
-/// The first two of `spare` that are not `state`.
-fn two_others<'a>(spare: &[&'a Handle; 3], state: &Handle) -> [&'a Handle; 2] {
-    let others: Vec<&'a Handle> = spare
+fn two_others<'a>(spare: &[&'a GpuBuffer; 3], state: &GpuBuffer) -> [&'a GpuBuffer; 2] {
+    let others: Vec<&'a GpuBuffer> = spare
         .iter()
         .copied()
         .filter(|candidate| !std::ptr::eq(*candidate, state))

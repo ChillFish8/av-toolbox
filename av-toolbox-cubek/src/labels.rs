@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
+use crate::shaders::analysis as analysis_shaders;
+use crate::{DevicePlane, assert_plane_sized};
 
 /// The label of a pixel that is not set.
 pub const UNSET: u32 = u32::MAX;
@@ -27,235 +28,157 @@ pub struct KeepPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn seed(marks: &[u8], labels: &mut [u32]) {
-    if ABSOLUTE_POS >= labels.len() {
-        terminate!();
-    }
-
-    if u32::cast_from(marks[ABSOLUTE_POS]) == 0u32 {
-        labels[ABSOLUTE_POS] = u32::MAX;
-    } else {
-        labels[ABSOLUTE_POS] = ABSOLUTE_POS as u32;
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LabelsCountPush {
+    samples: u32,
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn clear_u32(values: &mut [u32]) {
-    if ABSOLUTE_POS >= values.len() {
-        terminate!();
-    }
-
-    values[ABSOLUTE_POS] = 0u32;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LabelsGridPush {
+    width: u32,
+    height: u32,
 }
 
-/// Follows the links from `start` until one points at itself.
-#[cube]
-fn root(labels: &[Atomic<u32>], start: u32) -> u32 {
-    let mut current = start;
-    let mut parent = labels[current as usize].load();
-    while parent != current {
-        current = parent;
-        parent = labels[current as usize].load();
-    }
-
-    current
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LabelsKeepPush {
+    samples: u32,
+    words: u32,
+    row_stride: u32,
+    minimum: u32,
 }
 
-/// Joins the trees holding `first` and `second`, linking the larger root to the smaller.
-///
-/// When another pixel already relinked the larger root, the join carries on from the link it found, so no link is
-/// ever lost.
-#[cube]
-fn join(labels: &[Atomic<u32>], first: u32, second: u32) {
-    let mut left = first;
-    let mut right = second;
-    let mut joined = false;
-
-    while !joined {
-        let left_root = root(labels, left);
-        let right_root = root(labels, right);
-        let larger = u32::max(left_root, right_root);
-        let smaller = u32::min(left_root, right_root);
-
-        if larger == smaller {
-            joined = true;
-        } else {
-            let held = labels[larger as usize].fetch_min(smaller);
-            if held == larger {
-                joined = true;
-            } else {
-                left = held;
-                right = smaller;
-            }
-        }
-    }
-}
-
-#[cube]
-fn join_if_set(marks: &[u8], labels: &[Atomic<u32>], position: u32, neighbour: u32) {
-    if u32::cast_from(marks[neighbour as usize]) != 0u32 {
-        join(labels, position, neighbour);
-    }
-}
-
-/// Joins each set pixel with its set neighbours to the left, above left, above and above right.
-#[cube(launch_unchecked)]
-fn merge(marks: &[u8], labels: &mut [Atomic<u32>], width: u32) {
-    if ABSOLUTE_POS >= labels.len() {
-        terminate!();
-    }
-
-    if u32::cast_from(marks[ABSOLUTE_POS]) != 0u32 {
-        let position = ABSOLUTE_POS as u32;
-        let column = position % width;
-        let row = position / width;
-
-        if column > 0 {
-            join_if_set(marks, &*labels, position, position - 1);
-        }
-
-        if row > 0 {
-            let above = position - width;
-
-            if column > 0 {
-                join_if_set(marks, &*labels, position, above - 1);
-            }
-
-            join_if_set(marks, &*labels, position, above);
-
-            if column + 1 < width {
-                join_if_set(marks, &*labels, position, above + 1);
-            }
-        }
-    }
-}
-
-/// Points each set pixel straight at its root.
-#[cube(launch_unchecked)]
-fn compress(labels: &mut [Atomic<u32>]) {
-    if ABSOLUTE_POS >= labels.len() {
-        terminate!();
-    }
-
-    let current = labels[ABSOLUTE_POS].load();
-    if current != u32::MAX {
-        let position = ABSOLUTE_POS as u32;
-        let found = root(&*labels, position);
-        labels[ABSOLUTE_POS].store(found);
-    }
-}
-
-#[cube(launch_unchecked)]
-fn count_marked(labels: &[u32], marks: &[u8], counts: &mut [Atomic<u32>]) {
-    if ABSOLUTE_POS >= labels.len() {
-        terminate!();
-    }
-
-    let current = labels[ABSOLUTE_POS];
-    let marked = u32::cast_from(marks[ABSOLUTE_POS]) != 0u32;
-    if current != u32::MAX && marked {
-        counts[current as usize].fetch_add(1u32);
-    }
-}
-
-#[cube(launch_unchecked)]
-fn keep_counted(labels: &[u32], counts: &[u32], output: &mut [u8], minimum: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let current = labels[ABSOLUTE_POS];
-    let mut kept = false;
-    if current != u32::MAX {
-        kept = counts[current as usize] >= minimum;
-    }
-
-    if kept {
-        output[ABSOLUTE_POS] = u8::cast_from(255u32);
-    } else {
-        output[ABSOLUTE_POS] = u8::cast_from(0u32);
-    }
-}
-
-fn clear(client: &Client, dispatch: &impl Dispatch, plane: DevicePlane<'_>) {
-    let values = plane.array();
+fn clear(client: &GpuClient, plane: DevicePlane<'_>) -> Result<(), GpuError> {
     let samples = plane.samples();
-    let cubes = dispatch.cube_count(samples);
-    let shape = dispatch.cube_dim();
+    let kernel = &analysis_shaders::LABELS_CLEAR_U32;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LabelsCountPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [plane.range()];
 
-    // Safety: the plane holds `samples` u32 values and the kernel writes nothing past them.
-    unsafe {
-        clear_u32::launch_unchecked(client, cubes, shape, values);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Labels every 8-connected component of the set marks with the smallest index inside it.
 ///
-/// Unset pixels are labelled [UNSET]. It runs a fixed three launches whatever the marks hold.
-pub fn label(client: &Client, dispatch: &impl Dispatch, planes: LabelPlanes<'_>) {
-    let samples = planes.labels.samples();
+/// Unset pixels are labelled [UNSET].
+pub fn label(client: &GpuClient, planes: LabelPlanes<'_>) -> Result<(), GpuError> {
     let width = planes.labels.width();
+    let height = planes.labels.height();
+    assert_plane_sized(&planes.marks, width, height, 1, "label marks");
+    assert_plane_sized(&planes.labels, width, height, 4, "label labels");
 
-    let marks = planes.marks.array();
-    let labels = planes.labels.array();
-    let cubes = dispatch.cube_count(samples);
-    let shape = dispatch.cube_dim();
+    let grid_push = LabelsGridPush { width, height };
+    let pair_bindings = [planes.marks.range(), planes.labels.range()];
 
-    // Safety: the marks hold `samples` u8 values and the labels `samples` u32 values.
-    unsafe {
-        seed::launch_unchecked(client, cubes, shape, marks, labels);
+    let tile_kernel = &analysis_shaders::LABELS_TILE_LOCAL;
+    launch_2d(
+        client,
+        tile_kernel,
+        &[],
+        &grid_push,
+        &pair_bindings,
+        width,
+        height,
+    )?;
+
+    if height > 16 {
+        let seam_kernel = &analysis_shaders::LABELS_MERGE_H_SEAMS;
+        let seam_groups = [
+            width.div_ceil(seam_kernel.workgroup[0]),
+            height.div_ceil(16) - 1,
+            1,
+        ];
+        launch_groups(client, seam_kernel, &[], &grid_push, &pair_bindings, seam_groups)?;
     }
 
-    let marks = planes.marks.array();
-    let labels = planes.labels.array();
-    let cubes = dispatch.cube_count(samples);
-    let shape = dispatch.cube_dim();
-
-    // Safety: the marks hold `samples` u8 values and the labels `samples` u32 values. Every link points at an
-    // index below `samples`, since it starts as a set pixel's own index and only ever falls to another set pixel's.
-    unsafe {
-        merge::launch_unchecked(client, cubes, shape, marks, labels, width);
+    if width > 16 {
+        let seam_kernel = &analysis_shaders::LABELS_MERGE_V_SEAMS;
+        let seam_groups = [
+            height.div_ceil(seam_kernel.workgroup[0]),
+            width.div_ceil(16) - 1,
+            1,
+        ];
+        launch_groups(client, seam_kernel, &[], &grid_push, &pair_bindings, seam_groups)?;
     }
 
-    let labels = planes.labels.array();
-    let cubes = dispatch.cube_count(samples);
-    let shape = dispatch.cube_dim();
-
-    // Safety: the labels hold `samples` u32 values, each set one linking to an index below `samples`.
-    unsafe {
-        compress::launch_unchecked(client, cubes, shape, labels);
+    if width > 16 || height > 16 {
+        let samples = planes.labels.samples();
+        let max_workgroups = client.properties().max_workgroups;
+        let compress_kernel = &analysis_shaders::LABELS_COMPRESS;
+        let (compress_groups, compress_stride) =
+            row_stride_1d(samples, compress_kernel.workgroup[0], max_workgroups);
+        let compress_push = LabelsCountPush {
+            samples: samples as u32,
+            row_stride: compress_stride,
+        };
+        let compress_bindings = [planes.labels.range()];
+        launch_groups(
+            client,
+            compress_kernel,
+            &[],
+            &compress_push,
+            &compress_bindings,
+            compress_groups,
+        )?;
     }
+
+    Ok(())
 }
 
 /// Counts, per label, the pixels whose mark is set.
-pub fn count(client: &Client, dispatch: &impl Dispatch, planes: CountPlanes<'_>) {
-    clear(client, dispatch, planes.counts);
+pub fn count(client: &GpuClient, planes: CountPlanes<'_>) -> Result<(), GpuError> {
+    let width = planes.labels.width();
+    let height = planes.labels.height();
+    assert_plane_sized(&planes.labels, width, height, 4, "count labels");
+    assert_plane_sized(&planes.marks, width, height, 1, "count marks");
+    assert_plane_sized(&planes.counts, width, height, 4, "count counts");
+
+    clear(client, planes.counts)?;
 
     let samples = planes.labels.samples();
-    let labels = planes.labels.array();
-    let marks = planes.marks.array();
-    let counts = planes.counts.array();
-    let cubes = dispatch.cube_count(samples);
-    let shape = dispatch.cube_dim();
+    let kernel = &analysis_shaders::LABELS_COUNT_MARKED;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LabelsCountPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [planes.labels.range(), planes.marks.range(), planes.counts.range()];
 
-    // Safety: every plane holds `samples` elements, and a label is always an index below `samples`.
-    unsafe {
-        count_marked::launch_unchecked(client, cubes, shape, labels, marks, counts);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Selects the pixels whose label counted at least `minimum`.
-pub fn keep(client: &Client, dispatch: &impl Dispatch, planes: KeepPlanes<'_>, minimum: u32) {
-    let samples = planes.output.samples();
-    let labels = planes.labels.array();
-    let counts = planes.counts.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let shape = dispatch.cube_dim();
+pub fn keep(client: &GpuClient, planes: KeepPlanes<'_>, minimum: u32) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    assert_plane_sized(&planes.labels, width, height, 4, "keep labels");
+    assert_plane_sized(&planes.counts, width, height, 4, "keep counts");
+    assert_plane_sized(&planes.output, width, height, 1, "keep output");
 
-    // Safety: every plane holds `samples` elements, and a label is always an index below `samples`.
-    unsafe {
-        keep_counted::launch_unchecked(client, cubes, shape, labels, counts, output, minimum);
-    }
+    let samples = planes.output.samples();
+    let words = samples.div_ceil(4);
+    let kernel = &analysis_shaders::LABELS_KEEP_COUNTED;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+    let push = LabelsKeepPush {
+        samples: samples as u32,
+        words: words as u32,
+        row_stride,
+        minimum,
+    };
+    let bindings = [
+        planes.labels.range(),
+        planes.counts.range(),
+        planes.output.range(),
+    ];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

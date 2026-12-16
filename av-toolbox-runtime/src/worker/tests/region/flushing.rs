@@ -73,47 +73,13 @@ fn ending_a_region_flushes_its_nodes_in_topological_order() {
 }
 
 #[test]
-fn flushing_at_hand_off_flushes_each_step_before_letting_its_inputs_go() {
-    let (mut context, flushes) = flush_counting_context(StreamPolicy::FlushAtHandOff);
+fn region_drops_device_inputs_once_their_consuming_stage_returns() {
+    let mut context = testing_context();
     let watched_slot = Mutex::new(None);
     let watched = Arc::new(watched_slot);
     let sighting_log = Mutex::new(Vec::new());
     let sightings = Arc::new(sighting_log);
-    let mut runner = probed_region(&watched, &flushes, &sightings);
-
-    for index in 0..3 {
-        let frame = frame(&context, index, 0);
-        *watched.lock().expect("not poisoned") = Some(frame.clone());
-        let before = flushes.load(Ordering::SeqCst);
-
-        let bundle = vec![Some(StreamItem::Frame(frame).into())];
-        runner.run(&mut context, bundle).expect("should run");
-
-        let sighting = sightings.lock().expect("not poisoned")[index as usize];
-        assert_eq!(
-            sighting,
-            Sighting {
-                held_elsewhere: true,
-                flushes: before,
-            },
-            "the input is still held, unflushed, after the head let it go",
-        );
-        assert_eq!(flushes.load(Ordering::SeqCst), before + 1, "one flush per step");
-        assert!(
-            !is_held_elsewhere(&watched),
-            "the input is let go once the step is flushed"
-        );
-    }
-}
-
-#[test]
-fn a_shared_stream_region_never_flushes_and_lets_inputs_go_at_once() {
-    let (mut context, flushes) = flush_counting_context(StreamPolicy::SharedStream);
-    let watched_slot = Mutex::new(None);
-    let watched = Arc::new(watched_slot);
-    let sighting_log = Mutex::new(Vec::new());
-    let sightings = Arc::new(sighting_log);
-    let mut runner = probed_region(&watched, &flushes, &sightings);
+    let mut runner = probed_region(&watched, &sightings);
 
     for index in 0..3 {
         let frame = frame(&context, index, 0);
@@ -126,24 +92,6 @@ fn a_shared_stream_region_never_flushes_and_lets_inputs_go_at_once() {
     runner.end(&mut context, None).expect("should end");
 
     let seen = sightings.lock().expect("not poisoned").clone();
-    let expected = Sighting {
-        held_elsewhere: false,
-        flushes: 0,
-    };
-
-    assert!(seen.iter().all(|sighting| *sighting == expected), "{seen:?}");
-    assert_eq!(flushes.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn ending_a_flush_at_hand_off_region_flushes_it() {
-    let (mut context, flushes) = flush_counting_context(StreamPolicy::FlushAtHandOff);
-    let head = NodeId::new(0);
-    let nodes = vec![(head, StageBox::Filter(Box::new(PassThrough)))];
-    let edges = RegionEdges::new(vec![], vec![head]);
-    let mut runner = RegionRunner::new(nodes, edges);
-
-    runner.end(&mut context, None).expect("should end");
-
-    assert_eq!(flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(seen, vec![false, false, false, false]);
+    assert!(!is_held_elsewhere(&watched));
 }

@@ -38,12 +38,10 @@ use av_toolbox_cubek::testing::{
     reference_eedi3_field_variant,
     worked_edge_plane,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
-use cubecl::prelude::Client;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient};
 
 use crate::aa::transposed_plane;
-use crate::support::{Sizing, backend, empty, plane, read_f32, read_u32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, read_u32, upload_f32};
 
 fn arguments_for(parameters: &Eedi3Parameters) -> Eedi3Arguments {
     Eedi3Arguments {
@@ -158,14 +156,14 @@ fn spread_directions(rebuilt: &[u32], width: u32, height: u32, offset: u32) -> V
 
 /// The four scratch buffers of one field pass on the device.
 struct DeviceScratch {
-    rebuilt: Handle,
-    directions: Handle,
-    backpointers: Handle,
-    lenders: Handle,
+    rebuilt: GpuBuffer,
+    directions: GpuBuffer,
+    backpointers: GpuBuffer,
+    lenders: GpuBuffer,
 }
 
 impl DeviceScratch {
-    fn new(client: &Client, sizes: &Eedi3ScratchSizes) -> Self {
+    fn new(client: &GpuClient, sizes: &Eedi3ScratchSizes) -> Self {
         Self {
             rebuilt: empty(client, sizes.rebuilt),
             directions: empty(client, sizes.directions),
@@ -184,156 +182,75 @@ impl DeviceScratch {
     }
 }
 
-/// Both field passes of one plane on the device.
-///
-/// With a `capacity`, the persistent check runs only on planes at most that wide. `together` runs both
-/// passes through [eedi3_fields](av_toolbox_cubek::aa::eedi3_fields), each with its own scratch.
-/// Otherwise each pass is its own [eedi3_field](av_toolbox_cubek::aa::eedi3_field) call, sharing one
-/// scratch.
-struct FieldPasses {
-    input: Vec<f32>,
+fn read_pass(
+    client: &GpuClient,
+    output: &GpuBuffer,
+    scratch: &DeviceScratch,
     width: u32,
     height: u32,
-    settings: Eedi3Settings,
-    sclip: Option<Vec<f32>>,
-    mclip: Option<Vec<f32>>,
+    offset: u32,
+    check: Eedi3Check,
+) -> DevicePass {
+    let output_values = read_f32(client, output);
+    let rebuilt_directions = read_u32(client, &scratch.directions);
+    let spread = spread_directions(&rebuilt_directions, width, height, offset);
+
+    DevicePass {
+        output: output_values,
+        directions: spread,
+        check,
+    }
+}
+
+fn run_together(
+    client: &GpuClient,
+    case: &PlaneCase,
+    settings: &Eedi3Settings,
+    input: DevicePlane<'_>,
+    clips: Eedi3DeviceClips<'_>,
     capacity: Option<u32>,
-    together: bool,
-}
+) -> Vec<DevicePass> {
+    let bytes = case.input.len() * size_of::<f32>();
+    let sizes = eedi3_scratch(case.width, case.height, settings.mdis());
+    let even_output = empty(client, bytes);
+    let odd_output = empty(client, bytes);
+    let even_scratch = DeviceScratch::new(client, &sizes);
+    let odd_scratch = DeviceScratch::new(client, &sizes);
+    let outputs = [
+        plane(&even_output, case.width, case.height),
+        plane(&odd_output, case.width, case.height),
+    ];
+    let scratches = [even_scratch.scratch(), odd_scratch.scratch()];
 
-impl FieldPasses {
-    /// The output and spread directions of the pass keeping the rows of parity `offset`, once the device
-    /// has finished.
-    fn read_pass(
-        &self,
-        client: &Client,
-        output: &Handle,
-        scratch: &DeviceScratch,
-        offset: u32,
-        check: Eedi3Check,
-    ) -> DevicePass {
-        let output_values = read_f32(client, output);
-        let rebuilt_directions = read_u32(client, &scratch.directions);
-        let spread = spread_directions(&rebuilt_directions, self.width, self.height, offset);
+    let check = match capacity {
+        Some(capacity) => {
+            eedi3_fields_with_check_capacity(client, input, outputs, scratches, settings, clips, capacity)
+                .expect("eedi3_fields_with_check_capacity should succeed")
+        },
+        None => eedi3_fields(client, input, outputs, scratches, settings, clips)
+            .expect("eedi3_fields should succeed"),
+    };
 
-        DevicePass {
-            output: output_values,
-            directions: spread,
-            check,
-        }
-    }
+    let even_pass = read_pass(
+        client,
+        &even_output,
+        &even_scratch,
+        case.width,
+        case.height,
+        0,
+        check,
+    );
+    let odd_pass = read_pass(
+        client,
+        &odd_output,
+        &odd_scratch,
+        case.width,
+        case.height,
+        1,
+        check,
+    );
 
-    /// Both passes through one call, each with its own output and scratch.
-    fn run_together(
-        &self,
-        client: &Client,
-        sizing: &Sizing,
-        input: DevicePlane<'_>,
-        clips: Eedi3DeviceClips<'_>,
-    ) -> Vec<DevicePass> {
-        let bytes = self.input.len() * size_of::<f32>();
-        let sizes = eedi3_scratch(self.width, self.height, self.settings.mdis());
-        let even_output = empty(client, bytes);
-        let odd_output = empty(client, bytes);
-        let even_scratch = DeviceScratch::new(client, &sizes);
-        let odd_scratch = DeviceScratch::new(client, &sizes);
-        let outputs = [
-            plane(&even_output, self.width, self.height),
-            plane(&odd_output, self.width, self.height),
-        ];
-        let scratches = [even_scratch.scratch(), odd_scratch.scratch()];
-
-        let check = match self.capacity {
-            Some(capacity) => eedi3_fields_with_check_capacity(
-                client,
-                sizing,
-                input,
-                outputs,
-                scratches,
-                &self.settings,
-                clips,
-                capacity,
-            ),
-            None => eedi3_fields(client, sizing, input, outputs, scratches, &self.settings, clips),
-        };
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-        let even_pass = self.read_pass(client, &even_output, &even_scratch, 0, check);
-        let odd_pass = self.read_pass(client, &odd_output, &odd_scratch, 1, check);
-
-        vec![even_pass, odd_pass]
-    }
-}
-
-impl BuildTask for FieldPasses {
-    type Output = Vec<DevicePass>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-        let mdis = self.settings.mdis();
-        let sizes = eedi3_scratch(self.width, self.height, mdis);
-
-        let input = upload_f32(client, &self.input);
-        let sclip = self.sclip.as_deref().map(|values| upload_f32(client, values));
-        let mclip = self.mclip.as_deref().map(|values| upload_f32(client, values));
-        let input_plane = plane(&input, self.width, self.height);
-        let clips = Eedi3DeviceClips {
-            sclip: sclip
-                .as_ref()
-                .map(|handle| plane(handle, self.width, self.height)),
-            mclip: mclip
-                .as_ref()
-                .map(|handle| plane(handle, self.width, self.height)),
-        };
-
-        if self.together {
-            return self.run_together(client, &sizing, input_plane, clips);
-        }
-
-        let device_scratch = DeviceScratch::new(client, &sizes);
-        let scratch = device_scratch.scratch();
-
-        let mut passes = Vec::new();
-        for offset in 0..2 {
-            let output = empty(client, bytes);
-            let output_plane = plane(&output, self.width, self.height);
-
-            let check = match self.capacity {
-                Some(capacity) => eedi3_field_with_check_capacity(
-                    client,
-                    &sizing,
-                    input_plane,
-                    output_plane,
-                    scratch,
-                    offset,
-                    &self.settings,
-                    clips,
-                    capacity,
-                ),
-                None => eedi3_field(
-                    client,
-                    &sizing,
-                    input_plane,
-                    output_plane,
-                    scratch,
-                    offset,
-                    &self.settings,
-                    clips,
-                ),
-            };
-
-            cubecl::future::block_on(client.sync()).expect("the device should finish");
-
-            let pass = self.read_pass(client, &output, &device_scratch, offset, check);
-            passes.push(pass);
-        }
-
-        passes
-    }
+    vec![even_pass, odd_pass]
 }
 
 fn on_device(case: &PlaneCase) -> Vec<DevicePass> {
@@ -354,18 +271,74 @@ fn on_device_together(case: &PlaneCase, capacity: Option<u32>) -> Vec<DevicePass
 }
 
 fn run_on_device(case: &PlaneCase, capacity: Option<u32>, together: bool) -> Vec<DevicePass> {
-    let task = FieldPasses {
-        input: case.input.clone(),
-        width: case.width,
-        height: case.height,
-        settings: settings_for(&case.parameters),
-        sclip: case.sclip.clone(),
-        mclip: case.mclip.clone(),
-        capacity,
-        together,
+    let backend = backend();
+    let client = backend.client();
+    let settings = settings_for(&case.parameters);
+    let bytes = case.input.len() * size_of::<f32>();
+    let sizes = eedi3_scratch(case.width, case.height, settings.mdis());
+
+    let input = upload_f32(client, &case.input);
+    let sclip = case.sclip.as_deref().map(|values| upload_f32(client, values));
+    let mclip = case.mclip.as_deref().map(|values| upload_f32(client, values));
+    let input_plane = plane(&input, case.width, case.height);
+    let clips = Eedi3DeviceClips {
+        sclip: sclip
+            .as_ref()
+            .map(|handle| plane(handle, case.width, case.height)),
+        mclip: mclip
+            .as_ref()
+            .map(|handle| plane(handle, case.width, case.height)),
     };
 
-    backend().build(task)
+    if together {
+        return run_together(client, case, &settings, input_plane, clips, capacity);
+    }
+
+    let device_scratch = DeviceScratch::new(client, &sizes);
+    let scratch = device_scratch.scratch();
+
+    let mut passes = Vec::new();
+    for offset in 0..2 {
+        let output = empty(client, bytes);
+        let output_plane = plane(&output, case.width, case.height);
+
+        let check = match capacity {
+            Some(capacity) => eedi3_field_with_check_capacity(
+                client,
+                input_plane,
+                output_plane,
+                scratch,
+                offset,
+                &settings,
+                clips,
+                capacity,
+            )
+            .expect("eedi3_field_with_check_capacity should succeed"),
+            None => eedi3_field(
+                client,
+                input_plane,
+                output_plane,
+                scratch,
+                offset,
+                &settings,
+                clips,
+            )
+            .expect("eedi3_field should succeed"),
+        };
+
+        let pass = read_pass(
+            client,
+            &output,
+            &device_scratch,
+            case.width,
+            case.height,
+            offset,
+            check,
+        );
+        passes.push(pass);
+    }
+
+    passes
 }
 
 /// Adds both field passes of `case` to `tally`, the device's against the reference's.
@@ -883,7 +856,7 @@ fn a_mask_changes_the_path_of_active_columns() {
         slope: 2,
         period: 36,
         low: 20,
-        high: 230,
+        high: 225,
         noise: 30,
     };
     let input = diagonal_bands(width, height, &bands);
@@ -1103,4 +1076,42 @@ fn periodic_diagonals_match_at_based_settings() {
             }
         }
     });
+}
+
+#[test]
+fn tiled_fallback_and_masked_paths_match_the_reference() {
+    let width = 320;
+    let height = 48;
+    let bands = Bands {
+        slope: 3,
+        period: 48,
+        low: 40,
+        high: 210,
+        noise: 16,
+    };
+    let input = diagonal_bands(width, height, &bands);
+
+    let tiled_params = Eedi3Parameters {
+        mdis: 20,
+        ..Eedi3Parameters::default()
+    };
+    let fallback_params = Eedi3Parameters {
+        mdis: 35,
+        ..Eedi3Parameters::default()
+    };
+    let masked_params = Eedi3Parameters {
+        mdis: 20,
+        ..Eedi3Parameters::default()
+    };
+
+    let tiled_case = PlaneCase::new("mdis 20 tiled", width, height, tiled_params, input.clone());
+    let fallback_case = PlaneCase::new("mdis 35 fallback", width, height, fallback_params, input.clone());
+    let mut masked_case = PlaneCase::new("mdis 20 masked", width, height, masked_params, input);
+    masked_case.mclip = Some(lending_mask(width, height, 20));
+
+    let mut tally = CloseDecisionTally::new();
+    compare_case(&mut tally, &tiled_case);
+    compare_case(&mut tally, &fallback_case);
+    compare_case(&mut tally, &masked_case);
+    assert_tally(&tally, "tiled fallback and masked paths");
 }

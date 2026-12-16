@@ -1,70 +1,43 @@
 use av_toolbox_cubek::hysteresis::{HysteresisPlanes, hysteresis};
 use av_toolbox_cubek::testing::reference_hysteresis;
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::neighbourhood::busy;
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// What running hysteresis on the device gave.
 struct Hysteresised {
     output: Vec<f32>,
 }
 
-/// Runs hysteresis with `seeds_from` and `region` on the device.
-struct Hysteresis {
-    seeds_from: Vec<f32>,
-    region: Vec<f32>,
-    width: u32,
-    height: u32,
-    peak: f32,
-}
-
-impl BuildTask for Hysteresis {
-    type Output = Hysteresised;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let samples = self.region.len();
-
-        let seeds_from = upload_f32(client, &self.seeds_from);
-        let region = upload_f32(client, &self.region);
-        let marks = empty(client, samples);
-        let seeds = empty(client, samples);
-        let labels = empty(client, samples * size_of::<u32>());
-        let counts = empty(client, samples * size_of::<u32>());
-        let kept = empty(client, samples);
-        let output = empty(client, samples * size_of::<f32>());
-
-        let planes = HysteresisPlanes {
-            seeds_from: plane(&seeds_from, self.width, self.height),
-            region: plane(&region, self.width, self.height),
-            marks: plane(&marks, self.width, self.height),
-            seeds: plane(&seeds, self.width, self.height),
-            labels: plane(&labels, self.width, self.height),
-            counts: plane(&counts, self.width, self.height),
-            kept: plane(&kept, self.width, self.height),
-            output: plane(&output, self.width, self.height),
-        };
-        hysteresis(client, &sizing, planes, self.peak);
-
-        let output = read_f32(client, &output);
-
-        Hysteresised { output }
-    }
-}
-
 fn run(seeds_from: Vec<f32>, region: Vec<f32>, width: u32, height: u32, peak: f32) -> Hysteresised {
-    let task = Hysteresis {
-        seeds_from,
-        region,
-        width,
-        height,
-        peak,
-    };
+    let backend = backend();
+    let client = backend.client();
+    let samples = region.len();
 
-    backend().build(task)
+    let seeds_from = upload_f32(client, &seeds_from);
+    let region = upload_f32(client, &region);
+    let marks = empty(client, samples);
+    let seeds = empty(client, samples);
+    let labels = empty(client, samples * size_of::<u32>());
+    let counts = empty(client, samples * size_of::<u32>());
+    let kept = empty(client, samples);
+    let output = empty(client, samples * size_of::<f32>());
+
+    let planes = HysteresisPlanes {
+        seeds_from: plane(&seeds_from, width, height),
+        region: plane(&region, width, height),
+        marks: plane(&marks, width, height),
+        seeds: plane(&seeds, width, height),
+        labels: plane(&labels, width, height),
+        counts: plane(&counts, width, height),
+        kept: plane(&kept, width, height),
+        output: plane(&output, width, height),
+    };
+    hysteresis(client, planes, peak).expect("hysteresis should launch");
+
+    let output = read_f32(client, &output);
+
+    Hysteresised { output }
 }
 
 const SCENE_WIDTH: u32 = 40;
@@ -179,4 +152,43 @@ fn hysteresis_matches_the_reference_on_a_2x2_plane() {
 
     let expected = reference_hysteresis(&seeds_from, &region, 2, 2, peak);
     assert_eq!(hysteresised.output, expected);
+}
+
+#[test]
+fn hysteresis_matches_the_reference_on_a_65x49_snaking_plane() {
+    let width = 65u32;
+    let height = 49u32;
+    let peak = 255.0;
+    let samples = (width * height) as usize;
+    let mut region = vec![0.0f32; samples];
+    let mut seeds_from = vec![0.0f32; samples];
+
+    let mut row = 3u32;
+    let mut go_right = true;
+    while row < height - 1 {
+        for column in 1..width - 1 {
+            region[(row * width + column) as usize] = 1.0;
+        }
+
+        if row + 2 < height - 1 {
+            let turn_column = if go_right { width - 2 } else { 1 };
+            region[((row + 1) * width + turn_column) as usize] = 1.0;
+        }
+
+        row += 2;
+        go_right = !go_right;
+    }
+
+    seeds_from[(3 * width + 1) as usize] = 1.0;
+
+    let isolated = 32usize;
+    region[isolated] = 1.0;
+    seeds_from[33] = 1.0;
+
+    let hysteresised = run(seeds_from.clone(), region.clone(), width, height, peak);
+
+    let expected = reference_hysteresis(&seeds_from, &region, width, height, peak);
+    assert_eq!(hysteresised.output, expected);
+    assert_eq!(hysteresised.output[((height - 2) * width + 1) as usize], peak);
+    assert_eq!(hysteresised.output[isolated], 0.0);
 }

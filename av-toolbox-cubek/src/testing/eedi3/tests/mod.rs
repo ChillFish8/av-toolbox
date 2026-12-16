@@ -1,13 +1,7 @@
 use std::panic;
 
 use super::path::{Grid, connection_cost};
-use super::random::{
-    Eedi3PlaneKind,
-    SplitMix,
-    random_eedi3_mask,
-    random_eedi3_parameters,
-    random_eedi3_plane,
-};
+use super::random::{Eedi3PlaneKind, random_eedi3_mask, random_eedi3_parameters, random_eedi3_plane};
 use super::{
     CheckOrder,
     CloseDecisionTally,
@@ -26,6 +20,7 @@ use super::{
     reference_eedi3_field_variant,
     worked_edge_plane,
 };
+use crate::testing::SplitMix;
 
 const WORKED_WIDTH: usize = 12;
 const WORKED_HEIGHT: usize = 8;

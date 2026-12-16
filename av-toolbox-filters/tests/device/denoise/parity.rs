@@ -24,16 +24,16 @@ use av_toolbox_gpu::{
     BuildTask,
     Channel,
     ChromaLocation,
-    Client,
     Depth,
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuBuffer,
+    GpuClient,
     SampleFormat,
     Subsampling,
     Tuning,
 };
-use cubecl::server::Handle;
 use serde_json::json;
 
 use super::{float_clip, noisy_clip, run, yuv420};
@@ -79,44 +79,46 @@ fn tuning_of(build: &BuildContext) -> TuningConfig {
 }
 
 /// Uploads one plane, zeroing the tail up to a whole word.
-fn uploaded(client: &Client, plane: &[u8]) -> Handle {
+fn uploaded(client: &GpuClient, plane: &[u8]) -> GpuBuffer {
     let mut bytes = plane.to_vec();
     let padded = rounded(bytes.len());
     bytes.resize(padded, 0);
 
-    client.create_from_slice(&bytes)
+    client.upload(&bytes).expect("the device should upload the plane")
 }
 
-/// `handles` as the planes of one frame of `geometry`, luma first.
-fn frame_planes<'a>(geometry: &Geometry, handles: &'a [Handle]) -> Vec<DevicePlane<'a>> {
-    handles
+/// `buffers` as the planes of one frame of `geometry`, luma first.
+fn frame_planes<'a>(geometry: &Geometry, buffers: &'a [GpuBuffer]) -> Vec<DevicePlane<'a>> {
+    buffers
         .iter()
         .enumerate()
-        .map(|(index, handle)| {
+        .map(|(index, buffer)| {
             let (width, height) = geometry.plane_dims(index);
-            DevicePlane::new(handle, width, height)
+            DevicePlane::new(buffer, width, height)
         })
         .collect()
 }
 
 /// Pushes every plane of `input` into the engine and returns how many frames are ready.
-fn pushed(client: &Client, engine: &mut Box<dyn Engine>, geometry: &Geometry, input: &Input) -> usize {
-    let handles: Vec<Handle> = input.planes.iter().map(|plane| uploaded(client, plane)).collect();
-    let planes = frame_planes(geometry, &handles);
+fn pushed(client: &GpuClient, engine: &mut Box<dyn Engine>, geometry: &Geometry, input: &Input) -> usize {
+    let buffers: Vec<GpuBuffer> = input.planes.iter().map(|plane| uploaded(client, plane)).collect();
+    let planes = frame_planes(geometry, &buffers);
 
     engine.push(&planes).expect("the reference should push")
 }
 
-/// Maps an engine's `code / max` float onto the full range sample of the same code.
-fn unit_to_float(unit: f32, codes: FloatCodes) -> f32 {
-    let code = unit * codes.peak;
+/// Maps an engine's F32 output (`code / max` for luma, `code / max - 0.5` for chroma) onto the full range
+/// sample of the same code.
+fn unit_to_float(unit: f32, codes: FloatCodes, chroma: bool) -> f32 {
+    let shifted = if chroma { unit + 0.5 } else { unit };
+    let code = shifted * codes.peak;
 
     (code - codes.offset) / codes.scale
 }
 
 /// Emits the engine's oldest ready frame as F32 planes.
 fn emitted(
-    client: &Client,
+    client: &GpuClient,
     engine: &mut Box<dyn Engine>,
     geometry: &Geometry,
     units: Option<&[FloatCodes]>,
@@ -128,21 +130,28 @@ fn emitted(
             width as usize * height as usize * size_of::<f32>()
         })
         .collect();
-    let handles: Vec<Handle> = sizes.iter().map(|bytes| client.empty(*bytes)).collect();
-    let planes = frame_planes(geometry, &handles);
+    let buffers: Vec<GpuBuffer> = sizes
+        .iter()
+        .map(|bytes| {
+            client
+                .alloc(*bytes as u64)
+                .expect("the device should allocate the output plane")
+        })
+        .collect();
+    let planes = frame_planes(geometry, &buffers);
     engine.emit_into(&planes).expect("the reference should emit");
 
     let mut samples = Vec::with_capacity(plane_count);
-    for (index, (handle, bytes)) in handles.iter().zip(&sizes).enumerate() {
+    for (index, (buffer, bytes)) in buffers.iter().zip(&sizes).enumerate() {
         let read = client
-            .read_one(handle.clone())
+            .read::<u8>(buffer)
             .expect("the device should hand back the plane");
         let floats = float_samples(&read[..*bytes]);
 
         let plane = match units {
             Some(units) => floats
                 .iter()
-                .map(|unit| unit_to_float(*unit, units[index]))
+                .map(|unit| unit_to_float(*unit, units[index], index > 0))
                 .collect(),
             None => floats,
         };
@@ -158,8 +167,7 @@ impl BuildTask for Reference {
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
         let tuning = tuning_of(build);
-        let mut engine = build_engine(build.cubecl_device(), client, self.spec, &tuning)
-            .expect("the reference should build");
+        let mut engine = build_engine(client, self.spec, &tuning).expect("the reference should build");
         let geometry = self.spec.geometry();
         let units = self.units.as_deref();
 
@@ -244,6 +252,7 @@ fn geometry_of(format: &FrameFormat) -> Geometry {
         input,
         output: av_denoise_core::SampleFormat::F32,
         chroma_siting: ChromaSiting::Unknown,
+        full_range: false,
     }
 }
 
@@ -323,31 +332,6 @@ fn ten_bit_clip(format: &FrameFormat, frames: u64) -> Vec<Input> {
     }
 
     clip
-}
-
-/// Adds `amount` to every chroma sample of a frame's float planes.
-fn shift_chroma(planes: &mut [Vec<u8>], amount: f32) {
-    for plane in planes.iter_mut().skip(1) {
-        let (words, _) = plane.as_chunks::<4>();
-
-        let mut bytes = Vec::with_capacity(plane.len());
-        for word in words {
-            let value = f32::from_le_bytes(*word);
-            let shifted = value + amount;
-            bytes.extend_from_slice(&shifted.to_le_bytes());
-        }
-
-        *plane = bytes;
-    }
-}
-
-/// Moves every chroma sample of a frame's F32 planes by `amount`.
-fn shift_float_chroma(planes: &mut [Vec<f32>], amount: f32) {
-    for plane in planes.iter_mut().skip(1) {
-        for sample in plane.iter_mut() {
-            *sample += amount;
-        }
-    }
 }
 
 fn assert_same(stage: &str, found: &[Output], expected: &[Vec<Vec<f32>>]) {
@@ -678,11 +662,6 @@ fn centred_float_chroma_matches_the_engine() {
     let format = yuv420(64, 32, SampleFormat::F32);
     let clip = float_clip(&format, 6);
 
-    let mut uncentred = clip.clone();
-    for input in &mut uncentred {
-        shift_chroma(&mut input.planes, 0.5);
-    }
-
     let hq = NlmeansHqOptions {
         nlm: base_nlmeans(),
         hq: HqParams::default(),
@@ -697,12 +676,7 @@ fn centred_float_chroma_matches_the_engine() {
 
     for (stage, options) in stages {
         let spec = spec_of(&format, Some(options), Some(options));
-
-        let mut expected = reference(spec, &format, uncentred.clone());
-        for planes in &mut expected {
-            shift_float_chroma(planes, -0.5);
-        }
-
+        let expected = reference(spec, &format, clip.clone());
         let found = run(stage, json!({}), format, vec![clip.clone()]);
 
         assert_same(stage, &found, &expected);

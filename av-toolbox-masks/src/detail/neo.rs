@@ -13,8 +13,6 @@ use av_toolbox_core::{
 };
 use av_toolbox_cubek::bilateral::{BilateralPlanes, BilateralSettings, bilateral};
 use av_toolbox_cubek::blur::{BlurPlanes, Gaussian};
-use av_toolbox_cubek::edges::{EdgeLimits, Operator, add_capped, binarize, edges};
-use av_toolbox_cubek::neighbourhood::{ChainPlanes, NeighbourPlanes, Spread, Step, chain};
 use av_toolbox_cubek::rgvs::{GrainBorder, RemoveGrainMode, RemoveGrainPlanes, remove_grain};
 use av_toolbox_gpu::{
     BuildContext,
@@ -22,17 +20,18 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
     Mask as GpuMask,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
 };
-use cubecl::prelude::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::excess_over;
+use super::{binarize_add_capped, excess_deflate, inflate_2x, prewitt_deflate_inflate};
+use crate::dispatch::gpu_error;
 use crate::gauss::gaussian_for;
 use crate::luma::{
     Luma,
@@ -42,13 +41,11 @@ use crate::luma::{
     produces_luma_mask,
     store_mask,
 };
-use crate::sizing::{Scratch, Sizing, mask_plane};
+use crate::sizing::{Scratch, mask_plane};
 
 const NAME: &str = "detail/neo";
 
 const BILATERAL_SIGMA_R: f32 = 0.02;
-
-const DETAIL_INFLATIONS: usize = 4;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +121,7 @@ fn no_mode(mode: u32) -> StageError {
 }
 
 struct NeoMasker {
-    client: Client,
+    client: GpuClient,
     luma: Luma,
     gaussian: Gaussian,
     sigma: f32,
@@ -140,14 +137,13 @@ impl Mask for NeoMasker {
         let frame = inputs.take_frame(0).ok_or_else(no_frame)?;
 
         let context = &*context;
-        let sizing = Sizing(context);
         let width = self.luma.width;
         let height = self.luma.height;
         let peak = self.luma.peak();
 
         let luma_scratch = Scratch::new::<f32>(context, width, height);
         let luma_plane = luma_scratch.plane();
-        load_luma_code_values(&self.client, &sizing, NAME, &frame, &self.luma, luma_plane)?;
+        load_luma_code_values(&self.client, NAME, &frame, &self.luma, luma_plane)?;
 
         let guide_scratch = Scratch::new::<f32>(context, width, height);
         let guided_scratch = Scratch::new::<f32>(context, width, height);
@@ -165,7 +161,9 @@ impl Mask for NeoMasker {
             scratch: first_plane,
             output: guide_plane,
         };
-        self.gaussian.apply(&self.client, &sizing, blur_planes);
+        self.gaussian
+            .apply(&self.client, blur_planes)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let guided_plane = guided_scratch.plane();
         let bilateral_planes = BilateralPlanes {
@@ -178,92 +176,40 @@ impl Mask for NeoMasker {
             sigma_r: BILATERAL_SIGMA_R,
             peak,
         };
-        bilateral(&self.client, &sizing, bilateral_planes, settings);
+        bilateral(&self.client, bilateral_planes, settings).map_err(|error| gpu_error(NAME, error))?;
 
-        excess_over(&self.client, &sizing, guided_plane, luma_plane, first_plane);
+        excess_deflate(&self.client, guided_plane, luma_plane, first_plane)
+            .map_err(|error| gpu_error(NAME, error))?;
+        inflate_2x(&self.client, first_plane, second_plane).map_err(|error| gpu_error(NAME, error))?;
+        inflate_2x(&self.client, second_plane, third_plane).map_err(|error| gpu_error(NAME, error))?;
 
-        let mut detail_steps = vec![Step::Spread(Spread::Deflate)];
-        detail_steps.extend([Step::Spread(Spread::Inflate); DETAIL_INFLATIONS]);
-        let detail_chain_planes = ChainPlanes {
-            input: first_plane,
-            scratch: second_plane,
-            output: third_plane,
-        };
-        chain(&self.client, &sizing, detail_chain_planes, &detail_steps);
-
-        let detail_plane = match self.detail_threshold {
-            Some(threshold) => {
-                let binary_planes = NeighbourPlanes {
-                    input: third_plane,
-                    output: first_plane,
-                };
-                binarize(&self.client, &sizing, binary_planes, threshold, peak);
-
-                first_plane
-            },
-            None => third_plane,
-        };
-
-        let open_limits = EdgeLimits::open(peak);
-        let prewitt_planes = NeighbourPlanes {
-            input: luma_plane,
-            output: second_plane,
-        };
-        edges(
-            &self.client,
-            &sizing,
-            prewitt_planes,
-            Operator::Prewitt,
-            open_limits,
-        );
-        let lines_steps = [Step::Spread(Spread::Deflate), Step::Spread(Spread::Inflate)];
-        let lines_chain_planes = ChainPlanes {
-            input: second_plane,
-            scratch: guide_plane,
-            output: guided_plane,
-        };
-        chain(&self.client, &sizing, lines_chain_planes, &lines_steps);
-
-        let lines_plane = match self.lines_threshold {
-            Some(threshold) => {
-                let binary_planes = NeighbourPlanes {
-                    input: guided_plane,
-                    output: second_plane,
-                };
-                binarize(&self.client, &sizing, binary_planes, threshold, peak);
-
-                second_plane
-            },
-            None => guided_plane,
-        };
+        prewitt_deflate_inflate(&self.client, luma_plane, first_plane, peak)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let joined_plane = guide_plane;
-        add_capped(
+        binarize_add_capped(
             &self.client,
-            &sizing,
-            detail_plane,
-            lines_plane,
+            third_plane,
+            first_plane,
             joined_plane,
+            self.detail_threshold,
+            self.lines_threshold,
             peak,
-        );
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         let clean_planes = RemoveGrainPlanes {
             input: joined_plane,
             output: third_plane,
         };
-        remove_grain(
-            &self.client,
-            &sizing,
-            clean_planes,
-            self.mode,
-            GrainBorder::Reflect,
-        );
+        remove_grain(&self.client, clean_planes, self.mode, GrainBorder::Reflect)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let meta = frame.meta().clone();
         let format = self.luma.mask_format();
         let output = context.alloc_mask(&format, meta);
         let output_plane = mask_plane(&output);
-        store_mask(&self.client, &sizing, third_plane, output_plane, peak);
+        store_mask(&self.client, third_plane, output_plane, peak).map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }
@@ -334,7 +280,7 @@ impl MaskDefinition for Neo {
         let client = context.client().clone();
         let peak = luma.peak();
 
-        let gaussian = gaussian_for(&client, args.sigma);
+        let gaussian = gaussian_for(&client, args.sigma).map_err(|error| gpu_error(NAME, error))?;
         let detail_threshold = binarize_threshold(args.detail_brz, peak);
         let lines_threshold = binarize_threshold(args.lines_brz, peak);
         let Some(mode) = RemoveGrainMode::from_number(args.rg_mode) else {

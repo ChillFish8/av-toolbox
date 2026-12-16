@@ -4,7 +4,6 @@ use av_toolbox_cubek::warp::{BlurKind, WarpParams, WarpPlanes, blur_mask, blur_m
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::support::{
-    Sizing,
     backend,
     empty,
     from_bytes,
@@ -29,8 +28,6 @@ impl BuildTask for WarpSharp {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
         let bytes = to_bytes(&self.input, self.params.element);
         let samples = (self.width * self.height) as usize;
         let mask_bytes = samples * size_of::<u32>();
@@ -51,9 +48,9 @@ impl BuildTask for WarpSharp {
             output: output_plane,
         };
 
-        warp_sharp(client, &sizing, planes, &self.params);
+        warp_sharp(client, planes, &self.params).expect("warp_sharp should dispatch");
 
-        let read = read_u8(client, &output);
+        let read = read_u8(client, &output, output_bytes);
         from_bytes(&read, self.params.element)
     }
 }
@@ -217,7 +214,6 @@ impl BuildTask for BlurMasks {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let mut blurred = Vec::with_capacity(self.0.len());
 
         for case in self.0 {
@@ -228,15 +224,17 @@ impl BuildTask for BlurMasks {
 
             let result = match case.call {
                 BlurCall::Once => {
-                    blur_mask(client, &sizing, mask_plane, scratch_plane, case.kind);
+                    blur_mask(client, mask_plane, scratch_plane, case.kind)
+                        .expect("blur_mask should dispatch");
                     mask_plane
                 },
                 BlurCall::Passes(passes) => {
-                    blur_mask_passes(client, &sizing, mask_plane, scratch_plane, case.kind, passes)
+                    blur_mask_passes(client, mask_plane, scratch_plane, case.kind, passes)
+                        .expect("blur_mask_passes should dispatch")
                 },
             };
 
-            let read = read_u32(client, result.handle());
+            let read = read_u32(client, result.range().buffer);
             blurred.push(read);
         }
 
@@ -373,4 +371,10 @@ fn every_pass_count_warps_from_the_blurred_mask() {
             assert_eq!(actual, expected, "37x23 {chosen:?}");
         }
     }
+}
+
+#[test]
+fn tiny_and_odd_planes_match_the_reference_for_r6_and_r2() {
+    let sizes = [(1, 1), (3, 5), (12, 12), (33, 17)];
+    passes_match_the_reference(&sizes, &[1, 2, 3]);
 }

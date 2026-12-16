@@ -1,14 +1,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use av_toolbox_core::StageError;
-use av_toolbox_gpu::{AnyItem, ChunkRoute, FrameContext, MetaRecord, StreamItem, StreamPolicy};
+use av_toolbox_core::{Crossing, StageError};
+use av_toolbox_gpu::{AnyItem, ChunkRoute, FrameContext, MetaRecord};
 use av_toolbox_graph::{NodeId, StageBox};
 
+use super::inbox::{Inbox, Offered, WaitingMarker};
 use super::node::{deliver_record, end_node, run_node, start_node};
+use super::unload::{PendingUnloads, StepFlow, WorkerOutput};
 use crate::artefacts::ArtefactCollector;
 use crate::chunks::chunk_in;
-use crate::flow::Sightings;
 use crate::profile::{Counted, Profiler};
 use crate::{Flow, RunError};
 
@@ -105,6 +106,7 @@ pub struct RegionRunner {
     inboxes: Vec<Inbox>,
     offered: Offered,
     last_chunks: Vec<Option<u64>>,
+    unloads: Vec<Option<PendingUnloads>>,
     route: Option<ChunkRoute>,
     profiler: Option<Arc<Profiler>>,
     artefacts: Option<Arc<ArtefactCollector>>,
@@ -121,6 +123,7 @@ impl RegionRunner {
         let offered = Offered::fed_by(1);
 
         let last_chunks = vec![None; nodes.len()];
+        let unloads = (0..nodes.len()).map(|_| None).collect();
 
         Self {
             nodes,
@@ -129,6 +132,7 @@ impl RegionRunner {
             inboxes,
             offered,
             last_chunks,
+            unloads,
             route: None,
             profiler: None,
             artefacts: None,
@@ -158,6 +162,9 @@ impl RegionRunner {
     /// The same runner, timing every stage call through `profiler` when there is one.
     pub(crate) fn profiled(mut self, profiler: Option<Arc<Profiler>>) -> Self {
         self.profiler = profiler;
+        if self.profiler.is_some() {
+            self.unloads.fill_with(|| None);
+        }
         self
     }
 
@@ -165,6 +172,31 @@ impl RegionRunner {
     pub(crate) fn collecting(mut self, artefacts: Arc<ArtefactCollector>) -> Self {
         self.artefacts = Some(artefacts);
         self
+    }
+
+    /// Enables async `Crossing::Unload` readback pipelining up to `depth` batches in flight.
+    ///
+    /// Disabled automatically when `depth <= 1` or profiling is active.
+    pub(crate) fn with_async_unload(mut self, depth: usize) -> Self {
+        if depth <= 1 || self.profiler.is_some() {
+            self.unloads.fill_with(|| None);
+            return self;
+        }
+
+        for (slot, (_, stage)) in self.unloads.iter_mut().zip(self.nodes.iter()) {
+            if matches!(stage, StageBox::Crossing(Crossing::Unload)) {
+                *slot = Some(PendingUnloads::new(depth));
+            } else {
+                *slot = None;
+            }
+        }
+
+        self
+    }
+
+    /// Whether any `Crossing::Unload` node in this region currently holds an in-flight readback.
+    pub(crate) fn has_pending_unloads(&self) -> bool {
+        self.unloads.iter().flatten().any(PendingUnloads::has_pending)
     }
 
     /// Signals the start of a chunk to every node in the region.
@@ -191,9 +223,6 @@ impl RegionRunner {
 
     /// Runs the region once over `bundle`, the head's inputs, returning what its exits produced.
     ///
-    /// The step ends by flushing this thread's queued work, before anything it read is let go or
-    /// anything it produced is returned. Under [StreamPolicy::FlushAtHandOff] the device items in
-    /// `bundle` are held until then, so a head dropping its inputs early cannot release them first.
     /// Records offered to the region leave ahead of the head's output, behind anything the head flushed
     /// for a chunk it restarted on.
     pub fn run(
@@ -201,58 +230,51 @@ impl RegionRunner {
         context: &mut FrameContext,
         bundle: Vec<Option<AnyItem>>,
     ) -> Result<Vec<Flow>, RunError> {
-        let mut outputs: Vec<Vec<Flow>> = Vec::with_capacity(self.nodes.len());
-        let held_inputs = hold_until_flushed(context, &bundle);
+        let steps = self.run_step(context, bundle, None)?;
+        Ok(flows_only(steps))
+    }
 
-        let offered = self.offered.take();
-        let mut head_watch = NodeWatch {
-            chunked: self.edges.chunked.contains(&self.nodes[0].0),
-            frame_routed: self.edges.frame_routed,
-            authority: self.edges.authorities.get(&self.nodes[0].0).copied(),
-            route: self.edges.routes.get(&self.nodes[0].0).copied(),
-            last: &mut self.last_chunks[0],
-            artefacts: self.artefacts.as_deref(),
-            profiler: self.profiler.as_deref(),
-        };
-        let mut head_output = step_node(&mut self.nodes[0], &mut head_watch, context, bundle, offered)?;
-        stamp(&self.edges.paths, self.nodes[0].0, &mut head_output);
-        outputs.push(head_output);
+    /// Drains all in-flight async `Crossing::Unload` readbacks without touching offered records.
+    pub(crate) fn drain_unloads(&mut self, context: &mut FrameContext) -> Result<Vec<Flow>, RunError> {
+        let steps = self.drain_step(context)?;
+        Ok(flows_only(steps))
+    }
 
-        for index in 1..self.nodes.len() {
-            let feeds = &self.edges.feeds[index - 1];
-            let inbox = &mut self.inboxes[index - 1];
-            enqueue(feeds, inbox, &outputs, &self.positions);
+    /// Runs one frame-routed `unit` through the region, emitting items, records, and `EndOfUnit`.
+    pub(crate) fn run_unit(
+        &mut self,
+        context: &mut FrameContext,
+        unit: u64,
+        bundle: Vec<Option<AnyItem>>,
+    ) -> Result<Vec<WorkerOutput>, RunError> {
+        let steps = self.run_step(context, bundle, Some(unit))?;
+        Ok(steps.into_iter().map(WorkerOutput::from).collect())
+    }
 
-            let node = self.nodes[index].0;
-            let mut watch = NodeWatch {
-                chunked: self.edges.chunked.contains(&node),
-                frame_routed: self.edges.frame_routed,
-                authority: self.edges.authorities.get(&node).copied(),
-                route: self.edges.routes.get(&node).copied(),
-                last: &mut self.last_chunks[index],
-                artefacts: self.artefacts.as_deref(),
-                profiler: self.profiler.as_deref(),
-            };
-            let mut produced = run_fed(feeds, inbox, &mut self.nodes[index], &mut watch, context)?;
-            stamp(&self.edges.paths, node, &mut produced);
-            outputs.push(produced);
-        }
+    /// Drains all in-flight async `Crossing::Unload` readbacks for an exchanged worker.
+    pub(crate) fn drain_unit_unloads(
+        &mut self,
+        context: &mut FrameContext,
+    ) -> Result<Vec<WorkerOutput>, RunError> {
+        let steps = self.drain_step(context)?;
+        Ok(steps.into_iter().map(WorkerOutput::from).collect())
+    }
 
-        let exits = collect_exits(&self.edges.exits, &self.positions, &outputs);
-
-        // This thread queued the step's GPU work, so it submits it before the step's items move on.
-        context.flush();
-        drop(held_inputs);
-
-        Ok(exits)
+    /// Flushes every node in topological order for an exchanged worker, preserving `EndOfUnit`.
+    pub(crate) fn end_unit(
+        &mut self,
+        context: &mut FrameContext,
+        ended: Option<u64>,
+    ) -> Result<Vec<WorkerOutput>, RunError> {
+        let steps = self.end_step(context, ended)?;
+        Ok(steps.into_iter().map(WorkerOutput::from).collect())
     }
 
     /// Flushes every node in topological order, threading each flush through its consumers.
     ///
     /// A node downstream of the flushing one is run on whatever the upstream flush produced,
     /// exactly like a normal step, before its own flush is taken. That way anything the
-    /// downstream node ends up holding because of the upstream flush is captured too. It ends by
-    /// submitting this thread's queued work, before anything it produced is returned. Every record
+    /// downstream node ends up holding because of the upstream flush is captured too. Every record
     /// still waiting in the region leaves after the end flush of the node it is waiting at. A meta sink
     /// reads the records waiting at it before it ends.
     ///
@@ -261,24 +283,168 @@ impl RegionRunner {
     /// given one chunk at a time files them under no chunk instead. A node given one chunk at a time
     /// that is left with no chunk has its artefacts discarded.
     pub fn end(&mut self, context: &mut FrameContext, ended: Option<u64>) -> Result<Vec<Flow>, RunError> {
-        let mut outputs: Vec<Vec<Flow>> = Vec::with_capacity(self.nodes.len());
+        let steps = self.end_step(context, ended)?;
+        Ok(flows_only(steps))
+    }
 
-        let head_chunked = self.edges.chunked.contains(&self.nodes[0].0);
-        let head_tagging = Tagging {
-            chunked: head_chunked,
-            frame_routed: self.edges.frame_routed,
+    fn run_step(
+        &mut self,
+        context: &mut FrameContext,
+        bundle: Vec<Option<AnyItem>>,
+        unit: Option<u64>,
+    ) -> Result<Vec<StepFlow>, RunError> {
+        let mut outputs: Vec<Vec<StepFlow>> = Vec::with_capacity(self.nodes.len());
+
+        let offered = self.offered.take();
+        let head_id = self.nodes[0].0;
+
+        let head_output = if let Some(pending) = self.unloads[0].as_mut() {
+            let mut produced = Vec::new();
+            for record in offered {
+                pending.push_record(record, &mut produced);
+            }
+            if let Some(item) = bundle.into_iter().next().flatten() {
+                pending.push_item(head_id, context, item, &mut produced)?;
+            }
+            if let Some(unit) = unit {
+                pending.push_end_of_unit(unit, &mut produced);
+            }
+            produced
+        } else {
+            let mut head_watch = NodeWatch {
+                chunked: self.edges.chunked.contains(&head_id),
+                frame_routed: self.edges.frame_routed,
+                authority: self.edges.authorities.get(&head_id).copied(),
+                route: self.edges.routes.get(&head_id).copied(),
+                last: &mut self.last_chunks[0],
+                artefacts: self.artefacts.as_deref(),
+                profiler: self.profiler.as_deref(),
+            };
+            let mut raw = step_node(&mut self.nodes[0], &mut head_watch, context, bundle, offered)?;
+            stamp(&self.edges.paths, head_id, &mut raw);
+            let mut produced: Vec<StepFlow> = raw.into_iter().map(StepFlow::Flow).collect();
+            if let Some(unit) = unit {
+                produced.push(StepFlow::EndOfUnit(unit));
+            }
+            produced
         };
-        let head_chunk = ending_chunk(head_tagging, self.last_chunks[0], ended);
-        let head_watch = EndWatch {
-            chunk: head_chunk,
-            discarding: head_chunked && head_chunk.is_none(),
-            artefacts: self.artefacts.as_deref(),
-            profiler: self.profiler.as_deref(),
+        outputs.push(head_output);
+
+        for index in 1..self.nodes.len() {
+            let feeds = &self.edges.feeds[index - 1];
+            let inbox = &mut self.inboxes[index - 1];
+            enqueue(feeds, inbox, &outputs, &self.positions);
+
+            let node = self.nodes[index].0;
+            let produced = if let Some(pending) = self.unloads[index].as_mut() {
+                let mut produced = Vec::new();
+                feed_pending_unload(node, feeds, inbox, pending, context, &mut produced)?;
+                produced
+            } else {
+                let mut watch = NodeWatch {
+                    chunked: self.edges.chunked.contains(&node),
+                    frame_routed: self.edges.frame_routed,
+                    authority: self.edges.authorities.get(&node).copied(),
+                    route: self.edges.routes.get(&node).copied(),
+                    last: &mut self.last_chunks[index],
+                    artefacts: self.artefacts.as_deref(),
+                    profiler: self.profiler.as_deref(),
+                };
+                let mut produced = run_fed(feeds, inbox, &mut self.nodes[index], &mut watch, context)?;
+                stamp_step_flows(&self.edges.paths, node, &mut produced);
+                produced
+            };
+            outputs.push(produced);
+        }
+
+        let exits = collect_step_exits(&self.edges.exits, &self.positions, &outputs);
+        Ok(exits)
+    }
+
+    fn drain_step(&mut self, context: &mut FrameContext) -> Result<Vec<StepFlow>, RunError> {
+        let mut outputs: Vec<Vec<StepFlow>> = Vec::with_capacity(self.nodes.len());
+
+        let head_id = self.nodes[0].0;
+        let head_output = if let Some(pending) = self.unloads[0].as_mut() {
+            let mut drained = Vec::new();
+            pending.drain_all(head_id, &mut drained)?;
+            drained
+        } else {
+            Vec::new()
         };
-        let (head_id, head_stage) = &mut self.nodes[0];
+        outputs.push(head_output);
+
+        for index in 1..self.nodes.len() {
+            let feeds = &self.edges.feeds[index - 1];
+            let inbox = &mut self.inboxes[index - 1];
+            enqueue(feeds, inbox, &outputs, &self.positions);
+
+            let node = self.nodes[index].0;
+            let produced = if let Some(pending) = self.unloads[index].as_mut() {
+                let mut produced = Vec::new();
+                feed_pending_unload(node, feeds, inbox, pending, context, &mut produced)?;
+                pending.drain_all(node, &mut produced)?;
+                produced
+            } else if !feeds.is_empty() {
+                let mut watch = NodeWatch {
+                    chunked: self.edges.chunked.contains(&node),
+                    frame_routed: self.edges.frame_routed,
+                    authority: self.edges.authorities.get(&node).copied(),
+                    route: self.edges.routes.get(&node).copied(),
+                    last: &mut self.last_chunks[index],
+                    artefacts: self.artefacts.as_deref(),
+                    profiler: self.profiler.as_deref(),
+                };
+                let mut produced = run_fed(feeds, inbox, &mut self.nodes[index], &mut watch, context)?;
+                stamp_step_flows(&self.edges.paths, node, &mut produced);
+                produced
+            } else {
+                Vec::new()
+            };
+            outputs.push(produced);
+        }
+
+        debug_assert!(!self.has_pending_unloads());
+
+        let exits = collect_step_exits(&self.edges.exits, &self.positions, &outputs);
+        Ok(exits)
+    }
+
+    fn end_step(
+        &mut self,
+        context: &mut FrameContext,
+        ended: Option<u64>,
+    ) -> Result<Vec<StepFlow>, RunError> {
+        let mut outputs: Vec<Vec<StepFlow>> = Vec::with_capacity(self.nodes.len());
+
+        let head_id = self.nodes[0].0;
         let offered = self.offered.drain();
-        let mut head_flush = end_owing(*head_id, head_stage, context, head_watch, offered)?;
-        stamp(&self.edges.paths, *head_id, &mut head_flush);
+
+        let head_flush = if let Some(pending) = self.unloads[0].as_mut() {
+            let mut flushed = Vec::new();
+            pending.drain_all(head_id, &mut flushed)?;
+            for record in offered {
+                flushed.push(StepFlow::Flow(Flow::Record(record)));
+            }
+            flushed
+        } else {
+            let head_chunked = self.edges.chunked.contains(&head_id);
+            let head_tagging = Tagging {
+                chunked: head_chunked,
+                frame_routed: self.edges.frame_routed,
+            };
+            let head_chunk = ending_chunk(head_tagging, self.last_chunks[0], ended);
+            let head_watch = EndWatch {
+                chunk: head_chunk,
+                discarding: head_chunked && head_chunk.is_none(),
+                artefacts: self.artefacts.as_deref(),
+                profiler: self.profiler.as_deref(),
+            };
+            let (head_id, head_stage) = &mut self.nodes[0];
+            let mut raw = end_owing(*head_id, head_stage, context, head_watch, offered)?;
+            stamp(&self.edges.paths, *head_id, &mut raw);
+            raw.into_iter().map(StepFlow::Flow).collect()
+        };
         outputs.push(head_flush);
 
         for index in 1..self.nodes.len() {
@@ -287,128 +453,89 @@ impl RegionRunner {
             enqueue(feeds, inbox, &outputs, &self.positions);
 
             let node = self.nodes[index].0;
-            let watch = NodeWatch {
-                chunked: self.edges.chunked.contains(&node),
-                frame_routed: self.edges.frame_routed,
-                authority: self.edges.authorities.get(&node).copied(),
-                route: self.edges.routes.get(&node).copied(),
-                last: &mut self.last_chunks[index],
-                artefacts: self.artefacts.as_deref(),
-                profiler: self.profiler.as_deref(),
+            let flushed = if let Some(pending) = self.unloads[index].as_mut() {
+                let mut flushed = Vec::new();
+                feed_pending_unload(node, feeds, inbox, pending, context, &mut flushed)?;
+
+                let leftover: Vec<usize> = inbox.queues.iter().map(VecDeque::len).collect();
+                if leftover.iter().any(|&count| count > 0) {
+                    return Err(RunError::UnpairedFeeds { node, leftover });
+                }
+
+                for marker in inbox.drain() {
+                    push_marker_to_pending(pending, marker, &mut flushed);
+                }
+                pending.drain_all(node, &mut flushed)?;
+                flushed
+            } else {
+                let watch = NodeWatch {
+                    chunked: self.edges.chunked.contains(&node),
+                    frame_routed: self.edges.frame_routed,
+                    authority: self.edges.authorities.get(&node).copied(),
+                    route: self.edges.routes.get(&node).copied(),
+                    last: &mut self.last_chunks[index],
+                    artefacts: self.artefacts.as_deref(),
+                    profiler: self.profiler.as_deref(),
+                };
+                let mut flushed = end_fed(feeds, inbox, &mut self.nodes[index], watch, ended, context)?;
+                stamp_step_flows(&self.edges.paths, node, &mut flushed);
+                flushed
             };
-            let mut flushed = end_fed(feeds, inbox, &mut self.nodes[index], watch, ended, context)?;
-            stamp(&self.edges.paths, node, &mut flushed);
             outputs.push(flushed);
         }
 
-        let exits = collect_exits(&self.edges.exits, &self.positions, &outputs);
-
-        context.flush();
-
+        let exits = collect_step_exits(&self.edges.exits, &self.positions, &outputs);
         Ok(exits)
     }
 }
 
-/// Records offered to a region from outside, waiting to leave through its head.
-///
-/// `seen` names the records offered since the region last ended, so one arriving again by another link
-/// is dropped.
-struct Offered {
-    waiting: VecDeque<MetaRecord>,
-    seen: Sightings,
+fn flows_only(steps: Vec<StepFlow>) -> Vec<Flow> {
+    steps
+        .into_iter()
+        .filter_map(|step| match step {
+            StepFlow::Flow(flow) => Some(flow),
+            StepFlow::EndOfUnit(_) => None,
+        })
+        .collect()
 }
 
-impl Offered {
-    fn fed_by(links: usize) -> Self {
-        Self {
-            waiting: VecDeque::new(),
-            seen: Sightings::for_routes(links),
-        }
-    }
-
-    fn offer(&mut self, record: MetaRecord) {
-        let first_sighting = self.seen.first(&record);
-        if first_sighting {
-            self.waiting.push_back(record);
-        }
-    }
-
-    fn take(&mut self) -> Vec<MetaRecord> {
-        self.waiting.drain(..).collect()
-    }
-
-    /// Takes every waiting record, and forgets every record seen, as the region ends.
-    fn drain(&mut self) -> Vec<MetaRecord> {
-        self.seen.forget();
-
-        self.take()
+fn push_marker_to_pending(pending: &mut PendingUnloads, marker: WaitingMarker, out: &mut Vec<StepFlow>) {
+    match marker {
+        WaitingMarker::Record(record) => pending.push_record(record, out),
+        WaitingMarker::EndOfUnit(unit) => pending.push_end_of_unit(unit, out),
     }
 }
 
-/// What one node after the head is waiting on.
-///
-/// `queues` holds one queue of items per feed. `waiting` holds each record that reached the node beside
-/// how many bundles the node must have taken before it leaves, which is every item that arrived ahead
-/// of it on its feed. `seen` names every record that reached a node with several feeds, so one arriving by
-/// a second feed is dropped.
-struct Inbox {
-    queues: Vec<VecDeque<AnyItem>>,
-    waiting: VecDeque<(u64, MetaRecord)>,
-    seen: Sightings,
-    consumed: u64,
-}
+fn feed_pending_unload(
+    node: NodeId,
+    feeds: &[Feed],
+    inbox: &mut Inbox,
+    pending: &mut PendingUnloads,
+    context: &FrameContext,
+    out: &mut Vec<StepFlow>,
+) -> Result<(), RunError> {
+    for marker in inbox.due() {
+        push_marker_to_pending(pending, marker, out);
+    }
 
-impl Inbox {
-    fn new(feeds: usize) -> Self {
-        Self {
-            queues: vec![VecDeque::new(); feeds],
-            waiting: VecDeque::new(),
-            seen: Sightings::for_routes(feeds),
-            consumed: 0,
+    let ready = ready_count(&inbox.queues);
+    for _ in 0..ready {
+        let slots = take_inputs(node, feeds, &mut inbox.queues)?;
+        inbox.consumed += 1;
+
+        let item = slots
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("unload crossing has one input");
+        pending.push_item(node, context, item, out)?;
+
+        for marker in inbox.due() {
+            push_marker_to_pending(pending, marker, out);
         }
     }
 
-    /// Places `flow`, arriving on feed `feed`, behind everything that feed already holds.
-    fn receive(&mut self, feed: usize, flow: &Flow) {
-        let queue = &mut self.queues[feed];
-
-        match flow {
-            Flow::Item(item) => queue.push_back(item.clone()),
-            Flow::Record(record) => {
-                let first_sighting = self.seen.first(record);
-                if !first_sighting {
-                    return;
-                }
-
-                let threshold = self.consumed + queue.len() as u64;
-                self.waiting.push_back((threshold, record.clone()));
-            },
-        }
-    }
-
-    /// Takes every waiting record whose items ahead of it have all been taken, in the order they arrived.
-    fn due(&mut self) -> Vec<MetaRecord> {
-        let mut due = Vec::new();
-        let mut later = VecDeque::with_capacity(self.waiting.len());
-
-        for (threshold, record) in self.waiting.drain(..) {
-            if threshold <= self.consumed {
-                due.push(record);
-            } else {
-                later.push_back((threshold, record));
-            }
-        }
-
-        self.waiting = later;
-        due
-    }
-
-    /// Takes every waiting record, and forgets every record seen, once nothing more can reach the node.
-    fn drain(&mut self) -> Vec<MetaRecord> {
-        self.seen.forget();
-
-        self.waiting.drain(..).map(|(_, record)| record).collect()
-    }
+    Ok(())
 }
 
 /// Hands each of `records` on from `node`, in order.
@@ -427,6 +554,30 @@ fn release(
 
         if !delivered {
             produced.push(Flow::Record(record));
+        }
+    }
+
+    Ok(())
+}
+
+fn release_markers(
+    node: NodeId,
+    stage: &mut StageBox,
+    context: &mut FrameContext,
+    markers: Vec<WaitingMarker>,
+    produced: &mut Vec<StepFlow>,
+) -> Result<(), RunError> {
+    for marker in markers {
+        match marker {
+            WaitingMarker::Record(record) => {
+                let delivered = deliver_record(node, stage, context, &record)?;
+                refuse_stray_records(node, context)?;
+
+                if !delivered {
+                    produced.push(StepFlow::Flow(Flow::Record(record)));
+                }
+            },
+            WaitingMarker::EndOfUnit(unit) => produced.push(StepFlow::EndOfUnit(unit)),
         }
     }
 
@@ -469,25 +620,6 @@ fn malformed_kind(node: NodeId, reason: String) -> RunError {
     let source = StageError::msg(reason);
 
     RunError::Stage { node, source }
-}
-
-/// Copies of the device items in `bundle`, to keep alive until the step's work is flushed.
-///
-/// Only [StreamPolicy::FlushAtHandOff] needs them. Under [StreamPolicy::SharedStream] nothing is
-/// held, so a head that owns its inputs outright can still write into them.
-fn hold_until_flushed(context: &FrameContext, bundle: &[Option<AnyItem>]) -> Vec<StreamItem> {
-    if context.stream_policy() == StreamPolicy::SharedStream {
-        return Vec::new();
-    }
-
-    bundle.iter().flatten().filter_map(device_item).collect()
-}
-
-fn device_item(item: &AnyItem) -> Option<StreamItem> {
-    match item {
-        AnyItem::Device(device) => Some(device.clone()),
-        AnyItem::Host(_) => None,
-    }
 }
 
 /// What a node's runs are checked against.
@@ -751,7 +883,7 @@ fn in_chunk<T>(result: Result<T, RunError>, chunk: u64) -> Result<T, RunError> {
 }
 
 /// Places what each of a node's producers emitted this step on that feed, in order.
-fn enqueue(feeds: &[Feed], inbox: &mut Inbox, outputs: &[Vec<Flow>], positions: &HashMap<NodeId, usize>) {
+fn enqueue(feeds: &[Feed], inbox: &mut Inbox, outputs: &[Vec<StepFlow>], positions: &HashMap<NodeId, usize>) {
     for (index, feed) in feeds.iter().enumerate() {
         let position = positions[&feed.producer];
 
@@ -762,38 +894,31 @@ fn enqueue(feeds: &[Feed], inbox: &mut Inbox, outputs: &[Vec<Flow>], positions: 
 }
 
 /// Runs one non-head node once for every item all of its feeds have ready, in the order they arrived.
-///
-/// A node with no feeds needs no input at all, so it runs once. A waiting record leaves as soon as the
-/// node has taken every item that arrived ahead of it, after the output of the step that took the last.
-/// One that arrived after every item already taken leaves ahead of the next step's output, behind
-/// anything a restart on a new chunk flushes, or right away when no step is ready.
 fn run_fed(
     feeds: &[Feed],
     inbox: &mut Inbox,
     node: &mut (NodeId, StageBox),
     watch: &mut NodeWatch<'_>,
     context: &mut FrameContext,
-) -> Result<Vec<Flow>, RunError> {
+) -> Result<Vec<StepFlow>, RunError> {
     let (mut produced, settled) = feed_node(feeds, inbox, node, watch, context)?;
-    release(node.0, &mut node.1, context, settled, &mut produced)?;
+    release_markers(node.0, &mut node.1, context, settled, &mut produced)?;
 
     Ok(produced)
 }
 
-/// Runs a node the same way as [run_fed], handing back unreleased the records due once the last step ran.
-///
-/// Those are the records due on entry when no step is ready, and the ones that become due after the last
-/// step. While the node ends, no item is left behind them on its input.
+/// Runs a node the same way as [run_fed], handing back unreleased the markers due once the last step ran.
 fn feed_node(
     feeds: &[Feed],
     inbox: &mut Inbox,
     node: &mut (NodeId, StageBox),
     watch: &mut NodeWatch<'_>,
     context: &mut FrameContext,
-) -> Result<(Vec<Flow>, Vec<MetaRecord>), RunError> {
+) -> Result<(Vec<StepFlow>, Vec<WaitingMarker>), RunError> {
     if feeds.is_empty() {
         let produced = step_node(node, watch, context, Vec::new(), Vec::new())?;
-        return Ok((produced, Vec::new()));
+        let wrapped = produced.into_iter().map(StepFlow::Flow).collect();
+        return Ok((wrapped, Vec::new()));
     }
 
     let mut produced = Vec::new();
@@ -805,8 +930,9 @@ fn feed_node(
         inbox.consumed += 1;
 
         let arriving = std::mem::take(&mut arrived);
-        let mut result = step_node(node, watch, context, slots, arriving)?;
-        produced.append(&mut result);
+        let arriving_records = split_before_step(node.0, &mut node.1, context, arriving, &mut produced)?;
+        let result = step_node(node, watch, context, slots, arriving_records)?;
+        produced.extend(result.into_iter().map(StepFlow::Flow));
 
         let due = inbox.due();
         let last_step = step + 1 == ready;
@@ -815,17 +941,46 @@ fn feed_node(
             break;
         }
 
-        release(node.0, &mut node.1, context, due, &mut produced)?;
+        release_markers(node.0, &mut node.1, context, due, &mut produced)?;
     }
 
     Ok((produced, arrived))
 }
 
+/// Emits any markers up to and including the last `EndOfUnit` immediately, returning trailing
+/// records to pass into `step_node` so they follow any chunk-restart flush.
+fn split_before_step(
+    node: NodeId,
+    stage: &mut StageBox,
+    context: &mut FrameContext,
+    mut markers: Vec<WaitingMarker>,
+    produced: &mut Vec<StepFlow>,
+) -> Result<Vec<MetaRecord>, RunError> {
+    let last_unit = markers
+        .iter()
+        .rposition(|marker| matches!(marker, WaitingMarker::EndOfUnit(_)));
+
+    let trailing = match last_unit {
+        Some(index) => {
+            let tail = markers.split_off(index + 1);
+            release_markers(node, stage, context, markers, produced)?;
+            tail
+        },
+        None => markers,
+    };
+
+    let records = trailing
+        .into_iter()
+        .map(|marker| match marker {
+            WaitingMarker::Record(record) => record,
+            WaitingMarker::EndOfUnit(_) => unreachable!("split after last EndOfUnit"),
+        })
+        .collect();
+
+    Ok(records)
+}
+
 /// Feeds a node whatever its producers flushed, then flushes the node itself.
-///
-/// Anything its feeds still hold afterwards was never matched by the others, and is an error. A record
-/// with no item left behind it on the node's input leaves after the node's own flush, as does any record
-/// still waiting. A meta sink reads those records before it ends instead.
 fn end_fed(
     feeds: &[Feed],
     inbox: &mut Inbox,
@@ -833,7 +988,7 @@ fn end_fed(
     mut watch: NodeWatch<'_>,
     ended: Option<u64>,
     context: &mut FrameContext,
-) -> Result<Vec<Flow>, RunError> {
+) -> Result<Vec<StepFlow>, RunError> {
     let (mut forwarded, settled) = feed_node(feeds, inbox, node, &mut watch, context)?;
 
     let leftover: Vec<usize> = inbox.queues.iter().map(VecDeque::len).collect();
@@ -853,20 +1008,27 @@ fn end_fed(
         artefacts: watch.artefacts,
         profiler: watch.profiler,
     };
-    let mut owed = settled;
-    owed.extend(inbox.drain());
+
+    let mut owed_records = Vec::new();
+    let mut owed_units = Vec::new();
+    for marker in settled.into_iter().chain(inbox.drain()) {
+        match marker {
+            WaitingMarker::Record(record) => owed_records.push(record),
+            WaitingMarker::EndOfUnit(unit) => owed_units.push(unit),
+        }
+    }
 
     let (id, stage) = node;
-    let mut flushed = end_owing(*id, stage, context, ending, owed)?;
-    forwarded.append(&mut flushed);
+    let flushed = end_owing(*id, stage, context, ending, owed_records)?;
+    forwarded.extend(flushed.into_iter().map(StepFlow::Flow));
+    for unit in owed_units {
+        forwarded.push(StepFlow::EndOfUnit(unit));
+    }
 
     Ok(forwarded)
 }
 
 /// Files whatever `node` attached to the items and records in `flows` under its path.
-///
-/// A node with no path, such as a crossing, attaches nothing. A record passed on from another node has
-/// nothing left to file, so stamping it again changes nothing.
 fn stamp(paths: &HashMap<NodeId, Arc<str>>, node: NodeId, flows: &mut [Flow]) {
     let Some(path) = paths.get(&node) else {
         return;
@@ -881,15 +1043,30 @@ fn stamp(paths: &HashMap<NodeId, Arc<str>>, node: NodeId, flows: &mut [Flow]) {
     }
 }
 
+fn stamp_step_flows(paths: &HashMap<NodeId, Arc<str>>, node: NodeId, flows: &mut [StepFlow]) {
+    let Some(path) = paths.get(&node) else {
+        return;
+    };
+
+    for step in flows {
+        let StepFlow::Flow(flow) = step else {
+            continue;
+        };
+
+        let attachments = match flow {
+            Flow::Item(item) => &mut item.meta_mut().attachments,
+            Flow::Record(record) => record.attachments_mut(),
+        };
+        attachments.stamp(path);
+    }
+}
+
 /// How many times a node fed by `queues` is ready to run, which is how many items its shortest queue holds.
 fn ready_count(queues: &[VecDeque<AnyItem>]) -> usize {
     queues.iter().map(VecDeque::len).min().unwrap_or(0)
 }
 
 /// Takes the next item from every feed and places each in the slot its feed fills.
-///
-/// Every item taken together must carry the same frame index. Items for different frames lined up as one
-/// node's inputs would be processed as if they matched.
 fn take_inputs(
     node: NodeId,
     feeds: &[Feed],
@@ -916,7 +1093,23 @@ fn take_inputs(
 }
 
 /// Concatenates what every exit node produced, in the order the region names them.
-fn collect_exits(exits: &[NodeId], positions: &HashMap<NodeId, usize>, outputs: &[Vec<Flow>]) -> Vec<Flow> {
+fn collect_step_exits(
+    exits: &[NodeId],
+    positions: &HashMap<NodeId, usize>,
+    outputs: &[Vec<StepFlow>],
+) -> Vec<StepFlow> {
+    if exits.is_empty() {
+        let Some(last) = outputs.last() else {
+            return Vec::new();
+        };
+
+        return last
+            .iter()
+            .filter(|step| matches!(step, StepFlow::EndOfUnit(_)))
+            .cloned()
+            .collect();
+    }
+
     let mut collected = Vec::new();
 
     for exit in exits {

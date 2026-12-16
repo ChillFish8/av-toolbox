@@ -1,24 +1,21 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::ivtc as shader;
+use crate::{DevicePlane, assert_plane};
 
-#[cube(launch_unchecked)]
-fn weave_kernel(matching: &[f32], other: &[f32], output: &mut [f32], width: u32, matching_parity: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let row = ABSOLUTE_POS as u32 / width;
-    if row % 2 == matching_parity {
-        output[ABSOLUTE_POS] = matching[ABSOLUTE_POS];
-    } else {
-        output[ABSOLUTE_POS] = other[ABSOLUTE_POS];
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct WeavePush {
+    samples: u32,
+    width: u32,
+    matching_parity: u32,
+    row_stride: u32,
 }
 
 /// The planes one weave reads and writes, f32 code values of one size.
+#[derive(Debug, Clone, Copy)]
 pub struct WeavePlanes<'a> {
     pub matching: DevicePlane<'a>,
     pub other: DevicePlane<'a>,
@@ -27,7 +24,7 @@ pub struct WeavePlanes<'a> {
 
 /// Builds `planes.output` from the rows of parity `matching_parity` of `planes.matching` and the other
 /// rows of `planes.other`.
-pub fn weave(client: &Client, dispatch: &impl Dispatch, planes: WeavePlanes<'_>, matching_parity: u32) {
+pub fn weave(client: &GpuClient, planes: WeavePlanes<'_>, matching_parity: u32) -> Result<(), GpuError> {
     let width = planes.output.width();
     let height = planes.output.height();
     assert_plane(&planes.matching, width, height, "matching");
@@ -35,23 +32,20 @@ pub fn weave(client: &Client, dispatch: &impl Dispatch, planes: WeavePlanes<'_>,
     assert_plane(&planes.output, width, height, "output");
 
     let samples = planes.output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-    let matching = planes.matching.array();
-    let other = planes.other.array();
-    let output = planes.output.array();
+    let kernel = &shader::WEAVE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = WeavePush {
+        samples: samples as u32,
+        width,
+        matching_parity,
+        row_stride,
+    };
+    let bindings = [
+        planes.matching.range(),
+        planes.other.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: all three planes hold `samples` f32 values, and each unit reads and writes only its own sample.
-    unsafe {
-        weave_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            matching,
-            other,
-            output,
-            width,
-            matching_parity,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

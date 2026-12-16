@@ -4,13 +4,11 @@ version.workspace = true
 edition = "2024"
 license.workspace = true
 repository.workspace = true
-description = "Shared CubeCL kernels that can be used within av-toolbox video filters."
+description = "Shared GPU kernels that can be used within av-toolbox video filters."
 
 [dependencies]
-cubecl = { workspace = true }
-cubek-convolution = { workspace = true }
-cubek-matmul = { workspace = true }
-cubek-std = { workspace = true }
+av-toolbox-gpu = { workspace = true }
+bytemuck = { workspace = true }
 half = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -19,16 +17,10 @@ thiserror = { workspace = true }
 av-toolbox-cubek = { path = ".", features = ["test-support"] }
 av-toolbox-gpu = { workspace = true, features = ["test-support"] }
 av-toolbox-models = { workspace = true }
-cubecl-environment = { workspace = true }
-
-[build-dependencies]
-av-toolbox-build = { workspace = true }
 
 [features]
-vulkan = ["cubecl/vulkan", "av-toolbox-gpu/vulkan"]
-metal = ["cubecl/metal", "av-toolbox-gpu/metal"]
-cuda = ["cubecl/cuda", "av-toolbox-gpu/cuda"]
-rocm = ["cubecl/hip", "av-toolbox-gpu/rocm"]
+vulkan = ["av-toolbox-gpu/vulkan"]
+metal = ["av-toolbox-gpu/metal"]
 gpu-tests = ["av-toolbox-gpu/gpu-tests"]
 # Exposes CPU references of the kernels for tests in this crate and the crates above it.
 test-support = []

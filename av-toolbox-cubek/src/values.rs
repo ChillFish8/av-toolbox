@@ -1,163 +1,118 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
+use crate::DevicePlane;
 use crate::depth::{Element, Source};
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::matrix::{MatrixSamples, SampleRange, scaling};
-use crate::{DevicePlane, Dispatch};
+use crate::shaders::core_ops;
 
-#[cube(launch_unchecked)]
-fn widen_kernel<E: Int>(input: &[E], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = f32::cast_from(input[ABSOLUTE_POS]);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LinearPush {
+    samples: u32,
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn narrow_kernel<E: Int>(input: &[f32], output: &mut [E], peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let rounded = f32::floor(input[ABSOLUTE_POS] + 0.5);
-    let clamped = f32::clamp(rounded, 0.0, peak);
-
-    output[ABSOLUTE_POS] = E::cast_from(clamped);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct NarrowPush {
+    samples: u32,
+    row_stride: u32,
+    peak: f32,
 }
 
-#[cube(launch_unchecked)]
-fn offset_kernel(input: &[f32], output: &mut [f32], amount: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = input[ABSOLUTE_POS] + amount;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct OffsetPush {
+    samples: u32,
+    row_stride: u32,
+    amount: f32,
 }
 
-#[cube(launch_unchecked)]
-fn float_to_codes_kernel(input: &[f32], output: &mut [f32], offset: f32, scale: f32, peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let sample = input[ABSOLUTE_POS];
-    let defined = select(f32::is_nan(sample), 0.0, sample);
-    let code = defined * scale + offset;
-
-    output[ABSOLUTE_POS] = f32::clamp(code, 0.0, peak);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct FloatCodesPush {
+    samples: u32,
+    row_stride: u32,
+    offset: f32,
+    scale: f32,
+    peak: f32,
 }
 
-#[cube(launch_unchecked)]
-fn float_to_whole_codes_kernel(input: &[f32], output: &mut [f32], offset: f32, scale: f32, peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let sample = input[ABSOLUTE_POS];
-    let defined = select(f32::is_nan(sample), 0.0, sample);
-    let code = defined * scale + offset;
-    let rounded = f32::floor(code + 0.5);
-
-    output[ABSOLUTE_POS] = f32::clamp(rounded, 0.0, peak);
-}
-
-#[cube(launch_unchecked)]
-fn codes_to_float_kernel<I: Numeric>(input: &[I], output: &mut [f32], offset: f32, scale: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let code = f32::cast_from(input[ABSOLUTE_POS]);
-
-    output[ABSOLUTE_POS] = (code - offset) / scale;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct CodesToFloatPush {
+    samples: u32,
+    row_stride: u32,
+    offset: f32,
+    scale: f32,
 }
 
 /// Copies an integer plane into f32 code values.
 pub fn widen(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     element: Element,
-) {
-    match element {
-        Element::U8 => launch_widen::<u8>(client, dispatch, input, output),
-        Element::U16 => launch_widen::<u16>(client, dispatch, input, output),
-    }
-}
-
-fn launch_widen<E: Int>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    input: DevicePlane<'_>,
-    output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let input_array = input.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, core_ops::WIDEN.workgroup[0], max_workgroups);
+    let push = LinearPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let spec = [element.as_spec()];
+    let bindings = [input.range(), output.range()];
 
-    // Safety: the input holds `samples` values of `E` and the output as many f32 values.
-    unsafe {
-        widen_kernel::launch_unchecked::<E>(client, cubes, unit, input_array, output_array);
-    }
+    launch_groups(client, &core_ops::WIDEN, &spec, &push, &bindings, groups)
 }
 
 /// Rounds f32 code values to nearest, clamped to `0..=peak`, into an integer plane.
 pub fn narrow(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     element: Element,
     peak: f32,
-) {
-    match element {
-        Element::U8 => launch_narrow::<u8>(client, dispatch, input, output, peak),
-        Element::U16 => launch_narrow::<u16>(client, dispatch, input, output, peak),
-    }
-}
-
-fn launch_narrow<E: Int>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    input: DevicePlane<'_>,
-    output: DevicePlane<'_>,
-    peak: f32,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let input_array = input.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let words = match element {
+        Element::U8 => samples.div_ceil(4),
+        Element::U16 => samples.div_ceil(2),
+    };
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(words, core_ops::NARROW.workgroup[0], max_workgroups);
+    let push = NarrowPush {
+        samples: samples as u32,
+        row_stride,
+        peak,
+    };
+    let spec = [element.as_spec()];
+    let bindings = [input.range(), output.range()];
 
-    // Safety: the input holds `samples` f32 values and the output as many values of `E`.
-    unsafe {
-        narrow_kernel::launch_unchecked::<E>(client, cubes, unit, input_array, output_array, peak);
-    }
+    launch_groups(client, &core_ops::NARROW, &spec, &push, &bindings, groups)
 }
 
 /// Adds `amount` to every sample of an f32 plane, writing the result into `output`.
 pub fn offset(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     amount: f32,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let input_array = input.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, core_ops::OFFSET.workgroup[0], max_workgroups);
+    let push = OffsetPush {
+        samples: samples as u32,
+        row_stride,
+        amount,
+    };
+    let bindings = [input.range(), output.range()];
 
-    // Safety: the input and the output each hold `samples` f32 values.
-    unsafe {
-        offset_kernel::launch_unchecked(client, cubes, unit, input_array, output_array, amount);
-    }
+    launch_groups(client, &core_ops::OFFSET, &[], &push, &bindings, groups)
 }
 
 /// How full range float samples map onto the code values of a plane.
@@ -196,31 +151,24 @@ impl FloatCodes {
 
 /// Maps float samples to f32 code values held to `0..=peak`, without rounding. A NaN sample reads as 0.
 pub fn float_to_codes(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     codes: FloatCodes,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let input_array = input.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, core_ops::FLOAT_TO_CODES.workgroup[0], max_workgroups);
+    let push = FloatCodesPush {
+        samples: samples as u32,
+        row_stride,
+        offset: codes.offset,
+        scale: codes.scale,
+        peak: codes.peak,
+    };
+    let bindings = [input.range(), output.range()];
 
-    // Safety: the input and the output each hold `samples` f32 values.
-    unsafe {
-        float_to_codes_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input_array,
-            output_array,
-            codes.offset,
-            codes.scale,
-            codes.peak,
-        );
-    }
+    launch_groups(client, &core_ops::FLOAT_TO_CODES, &[], &push, &bindings, groups)
 }
 
 /// Maps float samples to the nearest whole code value, held to `0..=peak`. A NaN sample reads as 0.
@@ -228,74 +176,58 @@ pub fn float_to_codes(
 /// It suits kernels defined on integer codes. Without it, an F32 sample a hair below its code would read one
 /// code lower.
 pub fn float_to_whole_codes(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     codes: FloatCodes,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let input_array = input.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(
+        samples,
+        core_ops::FLOAT_TO_WHOLE_CODES.workgroup[0],
+        max_workgroups,
+    );
+    let push = FloatCodesPush {
+        samples: samples as u32,
+        row_stride,
+        offset: codes.offset,
+        scale: codes.scale,
+        peak: codes.peak,
+    };
+    let bindings = [input.range(), output.range()];
 
-    // Safety: the input and the output each hold `samples` f32 values.
-    unsafe {
-        float_to_whole_codes_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input_array,
-            output_array,
-            codes.offset,
-            codes.scale,
-            codes.peak,
-        );
-    }
+    launch_groups(
+        client,
+        &core_ops::FLOAT_TO_WHOLE_CODES,
+        &[],
+        &push,
+        &bindings,
+        groups,
+    )
 }
 
 /// Maps code values held as `source` samples back to float samples, neither rounded nor clamped.
 ///
 /// It divides by the scale rather than multiplying by its inverse, which keeps black and white on 0 and 1.
 pub fn codes_to_float(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     source: Source,
     codes: FloatCodes,
-) {
-    match source {
-        Source::U8 => launch_codes_to_float::<u8>(client, dispatch, input, output, codes),
-        Source::U16 => launch_codes_to_float::<u16>(client, dispatch, input, output, codes),
-        Source::F32 => launch_codes_to_float::<f32>(client, dispatch, input, output, codes),
-    }
-}
-
-fn launch_codes_to_float<I: Numeric>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    input: DevicePlane<'_>,
-    output: DevicePlane<'_>,
-    codes: FloatCodes,
-) {
+) -> Result<(), GpuError> {
     let samples = output.samples();
-    let input_array = input.array();
-    let output_array = output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, core_ops::CODES_TO_FLOAT.workgroup[0], max_workgroups);
+    let push = CodesToFloatPush {
+        samples: samples as u32,
+        row_stride,
+        offset: codes.offset,
+        scale: codes.scale,
+    };
+    let spec = [source.as_spec()];
+    let bindings = [input.range(), output.range()];
 
-    // Safety: the input holds `samples` values of `I` and the output as many f32 values.
-    unsafe {
-        codes_to_float_kernel::launch_unchecked::<I>(
-            client,
-            cubes,
-            unit,
-            input_array,
-            output_array,
-            codes.offset,
-            codes.scale,
-        );
-    }
+    launch_groups(client, &core_ops::CODES_TO_FLOAT, &spec, &push, &bindings, groups)
 }

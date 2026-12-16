@@ -1,5 +1,5 @@
 use av_toolbox_core::{FilterDefinition, Parallelism, StageDefinition, StageError};
-use av_toolbox_cubek::artcnn::{BodyPath, CnnError, Kernels, Precision};
+use av_toolbox_cubek::artcnn::Precision;
 use av_toolbox_gpu::{
     Capabilities,
     ColourInfo,
@@ -20,20 +20,7 @@ use serde_json::json;
 
 use crate::sample_checks::capabilities_computing;
 use crate::upscale::Artcnn;
-use crate::upscale::artcnn::{
-    ArtcnnArgs,
-    KERNEL_ENV,
-    ModelName,
-    PrecisionName,
-    allocation_cap,
-    body_path,
-    failed_convolution_and_im2col,
-    fallbacks,
-    frame_tile,
-    kernels_from_value,
-    locate,
-    warmed_path,
-};
+use crate::upscale::artcnn::{ArtcnnArgs, ModelName, PrecisionName, allocation_cap, frame_tile, locate};
 
 const STAGE: &str = "upscale/artcnn";
 
@@ -51,18 +38,6 @@ fn format(width: u32, height: u32, layout: FrameLayout, sample: SampleFormat) ->
         frame_rate: None,
         field_order: None,
     }
-}
-
-fn capabilities_multiplying(combinations: &[(ElementType, ElementType)]) -> Capabilities {
-    let accelerator = default_accelerators()[0];
-    let combinations = combinations.iter().copied();
-
-    Capabilities::builder(accelerator)
-        .plane_size(32, 32)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
-        .cooperative_matrix(combinations)
-        .build()
 }
 
 fn capabilities() -> Capabilities {
@@ -125,21 +100,6 @@ fn an_unknown_argument_is_refused() {
     let message = error.to_string();
 
     assert!(message.contains("modle"), "{message}");
-}
-
-#[test]
-fn failing_on_both_paths_names_both_causes() {
-    let convolution = CnnError::Device("sync lost".to_string());
-    let im2col = CnnError::Matmul("no kernel".to_string());
-
-    let error = failed_convolution_and_im2col(convolution, im2col);
-    let message = error.to_string();
-
-    assert!(message.contains(STAGE), "{message}");
-    assert!(message.contains("convolution"), "{message}");
-    assert!(message.contains("sync lost"), "{message}");
-    assert!(message.contains("im2col"), "{message}");
-    assert!(message.contains("no kernel"), "{message}");
 }
 
 #[test]
@@ -293,31 +253,14 @@ fn the_stage_runs_as_a_single_instance() {
 }
 
 #[test]
-fn the_convolution_path_is_chosen_when_the_device_offers_it() {
-    let f16_only = capabilities_multiplying(&[(ElementType::F16, ElementType::F32)]);
-    let none = capabilities_multiplying(&[]);
-    let both = capabilities_multiplying(&[
-        (ElementType::F16, ElementType::F32),
-        (ElementType::F32, ElementType::F32),
-    ]);
-
-    assert_eq!(body_path(&f16_only, Precision::F16), BodyPath::Convolution);
-    assert_eq!(body_path(&f16_only, Precision::F32), BodyPath::Im2col);
-    assert_eq!(body_path(&none, Precision::F16), BodyPath::Im2col);
-    assert_eq!(body_path(&none, Precision::F32), BodyPath::Im2col);
-    assert_eq!(body_path(&both, Precision::F16), BodyPath::Convolution);
-    assert_eq!(body_path(&both, Precision::F32), BodyPath::Convolution);
-}
-
-#[test]
 fn an_unset_allocation_limit_is_no_cap() {
     let unset = capabilities();
     let accelerator = default_accelerators()[0];
     let limited = Capabilities::builder(accelerator)
-        .plane_size(32, 32)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
-        .max_allocation(1 << 20)
+        .subgroup_size(32)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
+        .device_memory_bytes(1 << 20)
         .build();
 
     assert_eq!(allocation_cap(&unset), usize::MAX);
@@ -326,24 +269,8 @@ fn an_unset_allocation_limit_is_no_cap() {
 
 #[test]
 fn an_f16_frame_that_fits_runs_as_one_tile_of_its_longer_side() {
-    let wide = frame_tile(
-        64,
-        27,
-        Precision::F16,
-        BodyPath::Convolution,
-        usize::MAX,
-        1920,
-        1092,
-    );
-    let tall = frame_tile(
-        64,
-        27,
-        Precision::F16,
-        BodyPath::Convolution,
-        usize::MAX,
-        1092,
-        1920,
-    );
+    let wide = frame_tile(64, 27, Precision::F16, usize::MAX, 1920, 1092);
+    let tall = frame_tile(64, 27, Precision::F16, usize::MAX, 1092, 1920);
 
     assert_eq!(wide, 1920);
     assert_eq!(tall, 1920);
@@ -351,176 +278,19 @@ fn an_f16_frame_that_fits_runs_as_one_tile_of_its_longer_side() {
 
 #[test]
 fn an_f16_frame_one_row_too_tall_splits_into_square_tiles() {
-    let tile = frame_tile(
-        64,
-        27,
-        Precision::F16,
-        BodyPath::Convolution,
-        usize::MAX,
-        1920,
-        1093,
-    );
+    let tile = frame_tile(64, 27, Precision::F16, usize::MAX, 1920, 1093);
 
     assert_eq!(tile, 1394);
-}
-
-#[test]
-fn an_f32_1080p_frame_on_the_im2col_path_splits_into_square_tiles() {
-    let tile = frame_tile(64, 27, Precision::F32, BodyPath::Im2col, usize::MAX, 1920, 1080);
-
-    assert_eq!(tile, 514);
 }
 
 #[test]
 fn a_frame_too_large_for_the_allocation_limit_splits_into_square_tiles() {
     // conv0's 128 bytes a sample over 1920x1080 samples is one byte more than this limit.
     let limit = 265_420_799;
-    let tile = frame_tile(64, 27, Precision::F16, BodyPath::Convolution, limit, 1920, 1080);
+    let tile = frame_tile(64, 27, Precision::F16, limit, 1920, 1080);
 
     // 265,420,799 / 128 = 2,073,599 samples, and sqrt(2,073,599) = 1439 a side haloed, so 1439 - 54.
     assert_eq!(tile, 1385);
-}
-
-/// Warms up from `chosen` with every path in `failing` failing, giving the outcome and the paths tried in
-/// turn.
-fn warm_up_failing(
-    chosen: BodyPath,
-    failing: &[BodyPath],
-) -> (Result<(BodyPath, u32), StageError>, Vec<BodyPath>) {
-    let mut tried = Vec::new();
-
-    let warmed = warmed_path(STAGE, chosen, |path| {
-        tried.push(path);
-
-        if failing.contains(&path) {
-            let name = format!("{path:?} failed");
-            return Err(CnnError::Device(name));
-        }
-
-        Ok(100)
-    });
-
-    (warmed, tried)
-}
-
-#[test]
-fn the_fused_convolution_falls_back_to_the_unfused_convolution_then_im2col() {
-    let from_fused = fallbacks(BodyPath::Convolution);
-    let from_unfused = fallbacks(BodyPath::UnfusedConvolution);
-    let from_im2col = fallbacks(BodyPath::Im2col);
-
-    let fused_ladder = [
-        BodyPath::Convolution,
-        BodyPath::UnfusedConvolution,
-        BodyPath::Im2col,
-    ];
-    assert_eq!(from_fused, fused_ladder);
-    assert_eq!(from_unfused, [BodyPath::UnfusedConvolution, BodyPath::Im2col]);
-    assert_eq!(from_im2col, [BodyPath::Im2col]);
-}
-
-#[test]
-fn a_fused_warm_up_that_succeeds_tries_no_other_path() {
-    let (warmed, tried) = warm_up_failing(BodyPath::Convolution, &[]);
-
-    let chosen = warmed.expect("the fused path warms up");
-    assert_eq!(chosen, (BodyPath::Convolution, 100));
-    assert_eq!(tried, [BodyPath::Convolution]);
-}
-
-#[test]
-fn a_failed_fused_warm_up_falls_back_to_the_unfused_convolution() {
-    let (warmed, tried) = warm_up_failing(BodyPath::Convolution, &[BodyPath::Convolution]);
-
-    let chosen = warmed.expect("the unfused path warms up");
-    assert_eq!(chosen, (BodyPath::UnfusedConvolution, 100));
-    assert_eq!(tried, [BodyPath::Convolution, BodyPath::UnfusedConvolution]);
-}
-
-#[test]
-fn failed_warm_ups_on_both_convolution_paths_fall_back_to_im2col() {
-    let failing = [BodyPath::Convolution, BodyPath::UnfusedConvolution];
-
-    let (warmed, tried) = warm_up_failing(BodyPath::Convolution, &failing);
-
-    let chosen = warmed.expect("the im2col path warms up");
-    let ladder = [
-        BodyPath::Convolution,
-        BodyPath::UnfusedConvolution,
-        BodyPath::Im2col,
-    ];
-    assert_eq!(chosen, (BodyPath::Im2col, 100));
-    assert_eq!(tried, ladder);
-}
-
-#[test]
-fn a_warm_up_failing_on_every_path_names_each_cause() {
-    let failing = [
-        BodyPath::Convolution,
-        BodyPath::UnfusedConvolution,
-        BodyPath::Im2col,
-    ];
-
-    let (warmed, tried) = warm_up_failing(BodyPath::Convolution, &failing);
-
-    let error = warmed.expect_err("no path warms up");
-    let message = error.to_string();
-    assert_eq!(tried, failing);
-    assert!(message.contains(STAGE), "{message}");
-    assert!(message.contains("on the fused convolution path ("), "{message}");
-    assert!(
-        message.contains(": Convolution failed), on the unfused"),
-        "{message}"
-    );
-    assert!(
-        message.contains(": UnfusedConvolution failed) or on the im2col"),
-        "{message}"
-    );
-    assert!(message.contains(": Im2col failed)"), "{message}");
-}
-
-#[test]
-fn a_failed_im2col_warm_up_names_its_one_cause() {
-    let (warmed, tried) = warm_up_failing(BodyPath::Im2col, &[BodyPath::Im2col]);
-
-    let error = warmed.expect_err("im2col does not warm up");
-    let message = error.to_string();
-    assert_eq!(tried, [BodyPath::Im2col]);
-    assert!(
-        message.contains("could not warm up on the im2col path"),
-        "{message}"
-    );
-    assert!(message.contains("Im2col failed"), "{message}");
-}
-
-#[test]
-fn the_kernel_variable_pins_the_fixed_kernel_and_otherwise_leaves_autotune_on() {
-    let tuned = [None, Some(""), Some("  ")];
-    let fixed = ["fixed", "FIXED", " fixed "];
-
-    for value in tuned {
-        let kernels = kernels_from_value(STAGE, value).expect("an unset variable is valid");
-
-        assert_eq!(kernels, Kernels::Tuned, "{value:?}");
-    }
-
-    for value in fixed {
-        let kernels = kernels_from_value(STAGE, Some(value)).expect("fixed is valid");
-
-        assert_eq!(kernels, Kernels::Fixed, "{value:?}");
-    }
-}
-
-#[test]
-fn an_unknown_kernel_value_is_refused_naming_the_variable() {
-    let error = kernels_from_value(STAGE, Some("fastest")).expect_err("fastest is no kernel");
-    let message = error.to_string();
-
-    assert!(message.contains(STAGE), "{message}");
-    assert!(message.contains(KERNEL_ENV), "{message}");
-    assert!(message.contains("\"fastest\""), "{message}");
-    assert!(message.contains("\"fixed\""), "{message}");
-    assert!(message.contains("unset"), "{message}");
 }
 
 #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
@@ -536,17 +306,9 @@ mod device_tests {
         StreamType,
     };
     use av_toolbox_cubek::DevicePlane;
-    use av_toolbox_cubek::artcnn::{
-        Candidate,
-        LayerRun,
-        Model,
-        Weights,
-        fixed_candidate,
-        offered_candidates,
-        tiles,
-    };
+    use av_toolbox_cubek::artcnn::{Candidate, CnnPlan, LayerRun, Model, Weights, tiles};
     use av_toolbox_cubek::matrix::SampleRange;
-    use av_toolbox_cubek::testing::{failing_kernels, reference_artcnn};
+    use av_toolbox_cubek::testing::reference_artcnn;
     use av_toolbox_cubek::values::FloatCodes;
     use av_toolbox_gpu::{
         Backend,
@@ -560,39 +322,24 @@ mod device_tests {
         ResolvedFormats,
         test_device,
     };
-    use cubecl::prelude::CubeElement;
 
     use super::*;
     use crate::artcnn::Supersampler;
     use crate::upscale::artcnn::doubled;
 
-    /// Loads R8F64 at f16 for a `width` by `height` plane, giving the path and tile it chose.
+    /// Loads R8F64 at f16 for a `width` by `height` plane, giving the tile it chose.
     struct Loaded {
         width: u32,
         height: u32,
     }
 
     impl BuildTask for Loaded {
-        type Output = (BodyPath, u32);
+        type Output = u32;
 
         fn run(self, build: &BuildContext) -> Self::Output {
             let supersampler = load_r8f64(build, self.width, self.height);
 
-            (supersampler.path(), supersampler.tile())
-        }
-    }
-
-    /// Loads R8F64 at f16 for a 1080p plane, giving the path the device offers and the path that warmed up.
-    struct LoadedPath;
-
-    impl BuildTask for LoadedPath {
-        type Output = (BodyPath, BodyPath);
-
-        fn run(self, build: &BuildContext) -> Self::Output {
-            let offered = body_path(build.capabilities(), Precision::F16);
-            let supersampler = load_r8f64(build, 1920, 1080);
-
-            (offered, supersampler.path())
+            supersampler.tile()
         }
     }
 
@@ -610,87 +357,53 @@ mod device_tests {
         loaded.expect("R8F64 loads")
     }
 
-    fn loaded_tile(width: u32, height: u32) -> Option<u32> {
+    fn loaded_tile(width: u32, height: u32) -> u32 {
         let backend = Backend::open_default(test_device()).expect("a backend should open");
         let task = Loaded { width, height };
 
-        let (path, tile) = backend.build(task);
-        println!("{width}x{height}: {path:?} at tile {tile}");
+        let tile = backend.build(task);
+        println!("{width}x{height}: tile {tile}");
 
-        (path == BodyPath::Convolution).then_some(tile)
+        tile
     }
 
     #[test]
     fn the_loaded_supersampler_runs_a_1080p_frame_as_one_tile() {
-        let Some(tile) = loaded_tile(1920, 1080) else {
-            return;
-        };
+        let tile = loaded_tile(1920, 1080);
 
         assert_eq!(tile, 1920);
     }
 
     #[test]
     fn the_loaded_supersampler_splits_a_frame_one_row_too_tall() {
-        let Some(tile) = loaded_tile(1920, 1093) else {
-            return;
-        };
+        let tile = loaded_tile(1920, 1093);
 
         assert_eq!(tile, 1394);
-    }
-
-    #[test]
-    fn the_loaded_supersampler_takes_the_fused_path_where_the_device_offers_it() {
-        let backend = Backend::open_default(test_device()).expect("a backend should open");
-
-        let (offered, loaded) = backend.build(LoadedPath);
-
-        println!("offered {offered:?}, loaded {loaded:?}");
-        if offered != BodyPath::Convolution {
-            return;
-        }
-
-        assert_eq!(loaded, BodyPath::Convolution);
     }
 
     /// The number of body layers R8F64 runs on one tile: three in each of its eight blocks, then the join.
     const R8F64_BODY_LAYERS: usize = 25;
 
-    /// R8F64 at f16 loaded with `kernels`, or by [Supersampler::load](crate::artcnn::Supersampler::load)
-    /// when `kernels` is `None`, for a `width` by `height` plane.
-    struct LoadedKernels {
+    struct LoadedPlan {
         width: u32,
         height: u32,
-        kernels: Option<Kernels>,
+        plan: Option<CnnPlan>,
     }
 
-    /// What a load chose, beside what the device offers.
-    #[derive(Debug)]
-    struct KernelsLoaded {
-        offered: BodyPath,
-        loaded: BodyPath,
-        kernels: Kernels,
+    struct PlanLoaded {
         layers: Vec<LayerRun>,
         tile: u32,
-        /// The candidate pinned kernels run on this device.
-        fixed: Candidate,
-        /// The model the network was uploaded as.
         model: Option<Model>,
-        /// The candidates the device offers R8F64.
-        candidates: Vec<Candidate>,
     }
 
-    impl BuildTask for LoadedKernels {
-        type Output = KernelsLoaded;
+    impl BuildTask for LoadedPlan {
+        type Output = PlanLoaded;
 
         fn run(self, build: &BuildContext) -> Self::Output {
-            let offered = body_path(build.capabilities(), Precision::F16);
-            let properties = build.client().properties();
-            let fixed = fixed_candidate(properties, 64);
-            let candidates = offered_candidates(properties, 64, Some(Model::R8F64));
             let model = ModelName::R8f64;
             let precision = PrecisionName::F16;
-            let loaded = match self.kernels {
-                Some(kernels) => Supersampler::load_with(
+            let loaded = match self.plan {
+                Some(plan) => Supersampler::load_with_plan(
                     STAGE,
                     build,
                     model,
@@ -698,99 +411,48 @@ mod device_tests {
                     self.width,
                     self.height,
                     true,
-                    kernels,
+                    plan,
                 ),
                 None => Supersampler::load(STAGE, build, model, precision, self.width, self.height, true),
             };
             let supersampler = loaded.expect("R8F64 loads");
 
-            KernelsLoaded {
-                offered,
-                loaded: supersampler.path(),
-                kernels: supersampler.kernels().clone(),
+            PlanLoaded {
                 layers: supersampler.layers().to_vec(),
                 tile: supersampler.tile(),
-                fixed,
                 model: supersampler.model(),
-                candidates,
             }
         }
     }
 
-    fn load_kernels(width: u32, height: u32, kernels: Option<Kernels>) -> KernelsLoaded {
+    #[test]
+    fn the_loaded_supersampler_warms_up_every_body_layer() {
         let backend = Backend::open_default(test_device()).expect("a backend should open");
-        let task = LoadedKernels {
-            width,
-            height,
-            kernels,
+        let task = LoadedPlan {
+            width: 64,
+            height: 48,
+            plan: None,
         };
-
         let loaded = backend.build(task);
-        println!("{width}x{height}: {loaded:?}");
 
-        loaded
-    }
-
-    #[test]
-    fn the_loaded_supersampler_tunes_its_body_convolutions_where_the_device_offers_it() {
-        let loaded = load_kernels(1920, 1080, None);
-
-        if loaded.offered != BodyPath::Convolution {
-            return;
-        }
-
-        assert_eq!(loaded.loaded, BodyPath::Convolution);
-        assert_eq!(loaded.kernels, Kernels::Tuned);
         assert_eq!(loaded.model, Some(Model::R8F64));
-
-        let winograd_offered = loaded
-            .candidates
-            .iter()
-            .any(|candidate| matches!(candidate, Candidate::Winograd(_)));
-        // The halo moves each tile's edges but not how many tiles there are.
-        let frame_tiles = tiles(1920, 1080, loaded.tile, 0);
+        let frame_tiles = tiles(64, 48, loaded.tile, 0);
         assert_eq!(loaded.layers.len(), R8F64_BODY_LAYERS * frame_tiles.len());
-        for layer in &loaded.layers {
-            assert!(layer.fused, "{layer:?}");
-
-            let candidate = layer.candidate.expect("a body layer took the tuned path");
-            assert!(
-                loaded.candidates.contains(&candidate),
-                "{candidate:?} is not among the candidates offered to R8F64"
-            );
-            assert_eq!(layer.winograd_offered, winograd_offered, "{layer:?}");
-        }
     }
 
     #[test]
-    fn a_pinned_supersampler_runs_every_body_convolution_on_the_fixed_candidate() {
-        let pinned = kernels_from_value(STAGE, Some("fixed")).expect("fixed is valid");
+    fn a_fixed_plan_runs_every_body_convolution_on_that_candidate() {
+        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let task = LoadedPlan {
+            width: 64,
+            height: 48,
+            plan: Some(CnnPlan::fixed(Candidate::TiledGemm32x32)),
+        };
+        let loaded = backend.build(task);
 
-        let loaded = load_kernels(64, 48, Some(pinned));
-
-        if loaded.offered != BodyPath::Convolution {
-            return;
-        }
-
-        assert_eq!(loaded.loaded, BodyPath::Convolution);
         assert_eq!(loaded.layers.len(), R8F64_BODY_LAYERS);
         for layer in &loaded.layers {
-            assert_eq!(layer.candidate, Some(loaded.fixed), "{layer:?}");
-        }
-    }
-
-    #[test]
-    fn a_supersampler_whose_every_candidate_fails_falls_back_to_the_unfused_convolution() {
-        let loaded = load_kernels(24, 20, Some(failing_kernels()));
-
-        if loaded.offered != BodyPath::Convolution {
-            return;
-        }
-
-        assert_eq!(loaded.loaded, BodyPath::UnfusedConvolution);
-        for layer in &loaded.layers {
-            assert!(!layer.fused, "{layer:?}");
-            assert_eq!(layer.candidate, None, "{layer:?}");
+            assert_eq!(layer.candidate, Candidate::TiledGemm32x32, "{layer:?}");
         }
     }
 
@@ -822,26 +484,18 @@ mod device_tests {
         plane
     }
 
-    /// Loads R8F64 at f16 for `plane`, `width` by `height`, and doubles it, giving the output in `0..=1`,
-    /// whether the device offers the convolution path, and how the body layers ran.
+    /// Loads R8F64 at f16 for `plane`, `width` by `height`, and doubles it, giving the output in `0..=1`.
     struct LoadedFrame {
         plane: Vec<f32>,
         width: u32,
         height: u32,
     }
 
-    struct FrameRun {
-        codes: Vec<f32>,
-        offered: BodyPath,
-        layers: Vec<LayerRun>,
-    }
-
     impl BuildTask for LoadedFrame {
-        type Output = FrameRun;
+        type Output = Vec<f32>;
 
         fn run(self, build: &BuildContext) -> Self::Output {
             let client = build.client();
-            let offered = body_path(build.capabilities(), Precision::F16);
             let loaded = Supersampler::load(
                 STAGE,
                 build,
@@ -854,27 +508,18 @@ mod device_tests {
             let supersampler = loaded.expect("R8F64 loads");
             let context = build.frame_context();
             let codes: Vec<f32> = self.plane.iter().map(|value| value * PEAK).collect();
-            let output_bytes = (self.width * self.height * 4) as usize * size_of::<f32>();
+            let output_bytes = (self.width * self.height * 4) as u64 * size_of::<f32>() as u64;
 
-            let input = client.create_from_slice(f32::as_bytes(&codes));
-            let output = client.empty(output_bytes);
+            let input = client.upload(&codes).expect("the input uploads");
+            let output = client.alloc(output_bytes).expect("the output allocates");
 
-            // Safety: the input holds `width * height` f32 values.
-            let input_plane = unsafe { DevicePlane::new(&input, self.width, self.height) };
-            // Safety: the output holds four times the input's f32 values.
-            let output_plane = unsafe { DevicePlane::new(&output, self.width * 2, self.height * 2) };
+            let input_plane = DevicePlane::whole(&input, self.width, self.height);
+            let output_plane = DevicePlane::whole(&output, self.width * 2, self.height * 2);
 
             let ran = supersampler.run(client, &context, input_plane, PEAK, output_plane);
             ran.expect("the frame runs");
 
-            let bytes = client.read_one(output).expect("the output reads back");
-            let codes = f32::from_bytes(&bytes).to_vec();
-
-            FrameRun {
-                codes,
-                offered,
-                layers: supersampler.layers().to_vec(),
-            }
+            client.read::<f32>(&output).expect("the output reads back")
         }
     }
 
@@ -894,25 +539,17 @@ mod device_tests {
             height: 20,
         };
 
-        let ran = backend.build(task);
+        let codes = backend.build(task);
 
-        let error = ran
-            .codes
+        let error = codes
             .iter()
             .zip(&expected)
             .map(|(got, want)| (f64::from(*got) / f64::from(PEAK) - want).abs())
             .fold(0.0, f64::max);
-        let fractional = ran.codes.iter().filter(|code| code.fract() != 0.0).count();
-        let tuned = ran.layers.iter().all(|layer| layer.candidate.is_some());
-        println!("loaded 24x20: largest error {error:e}, {fractional} fractional codes, tuned {tuned}");
+        let fractional = codes.iter().filter(|code| code.fract() != 0.0).count();
+        println!("loaded 24x20: largest error {error:e}, {fractional} fractional codes");
 
         assert!(fractional > 0, "every code was rounded");
-
-        if ran.offered == BodyPath::Convolution {
-            assert!(tuned, "a body layer skipped the tuned path");
-        }
-
-        // The bound of the R8F64 24x20 case on every path.
         assert!(error <= F16_REFERENCE_ERROR, "{error:e}");
     }
 
@@ -971,9 +608,8 @@ mod device_tests {
                 .iter()
                 .map(|channel| {
                     let plane = output.plane(*channel).expect("the output carries this channel");
-                    let handle = plane.buffer().handle().clone();
-                    let bytes = build.client().read_one(handle).expect("the plane reads back");
-                    bytes.to_vec()
+                    crate::dispatch::read_range::<u8>(build.client(), plane.as_read_range())
+                        .expect("the plane reads back")
                 })
                 .collect()
         }

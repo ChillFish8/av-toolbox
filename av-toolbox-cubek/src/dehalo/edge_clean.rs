@@ -1,12 +1,13 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use super::DifferencePlanes;
 use super::fine::RampPlanes;
-use crate::Dispatch;
+use super::{DifferencePlanes, MergePlanes};
+use crate::DevicePlane;
 use crate::depth::Element;
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::rgvs::RepairMode;
+use crate::shaders::dehalo as dehalo_shaders;
 use crate::warp::{BlurKind, WarpParams};
 
 /// Everything havsfunc's EdgeCleaner runs with.
@@ -83,110 +84,236 @@ pub fn levels_sample(value: f32, low: f32, span: f32, exponent: f32, peak: f32) 
     curved * peak
 }
 
-#[cube(launch_unchecked)]
-fn threshold_kernel(input: &[f32], output: &mut [f32], low: f32, high: f32, peak: f32, invert: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let value = input[ABSOLUTE_POS];
-    let mut clamped = value;
-    if value < low {
-        clamped = 0.0;
-    } else if value > high {
-        clamped = peak;
-    }
-
-    let mut result = clamped;
-    if invert == 1u32 {
-        result = peak - clamped;
-    }
-
-    output[ABSOLUTE_POS] = result;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ThresholdPush {
+    samples: u32,
+    row_stride: u32,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: u32,
 }
 
-#[cube(launch_unchecked)]
-fn levels_kernel(input: &[f32], output: &mut [f32], low: f32, span: f32, exponent: f32, peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let stretched = f32::clamp((input[ABSOLUTE_POS] - low) / span, 0.0, 1.0);
-    let curved = f32::powf(stretched, exponent);
-
-    output[ABSOLUTE_POS] = curved * peak;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LevelsPush {
+    samples: u32,
+    row_stride: u32,
+    low: f32,
+    span: f32,
+    exponent: f32,
+    peak: f32,
 }
 
-#[cube(launch_unchecked)]
-fn offset_difference_kernel(first: &[f32], second: &[f32], output: &mut [f32], offset: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = first[ABSOLUTE_POS] - second[ABSOLUTE_POS] + offset;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct OffsetDifferencePush {
+    samples: u32,
+    row_stride: u32,
+    offset: f32,
 }
 
 /// Writes `threshold_sample` at each sample.
 pub fn threshold_mask(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: RampPlanes<'_>,
     low: f32,
     high: f32,
     peak: f32,
     invert: bool,
-) {
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let input = planes.input.array();
-    let output = planes.output.array();
-    let invert_flag = u32::from(invert);
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::THRESHOLD_MASK;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ThresholdPush {
+        samples: samples as u32,
+        row_stride,
+        low,
+        high,
+        peak,
+        invert: u32::from(invert),
+    };
+    let bindings = [planes.input.range(), planes.output.range()];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        threshold_kernel::launch_unchecked(client, cubes, unit, input, output, low, high, peak, invert_flag);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes `levels_sample` at each sample.
 pub fn levels(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: RampPlanes<'_>,
     low: f32,
     span: f32,
     exponent: f32,
     peak: f32,
-) {
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let input = planes.input.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::LEVELS;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LevelsPush {
+        samples: samples as u32,
+        row_stride,
+        low,
+        span,
+        exponent,
+        peak,
+    };
+    let bindings = [planes.input.range(), planes.output.range()];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        levels_kernel::launch_unchecked(client, cubes, unit, input, output, low, span, exponent, peak);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes `first - second + offset` at each sample.
 pub fn offset_difference(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: DifferencePlanes<'_>,
     offset: f32,
-) {
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let first = planes.first.array();
-    let second = planes.second.array();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let kernel = &dehalo_shaders::OFFSET_DIFFERENCE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = OffsetDifferencePush {
+        samples: samples as u32,
+        row_stride,
+        offset,
+    };
+    let bindings = [planes.first.range(), planes.second.range(), planes.output.range()];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        offset_difference_kernel::launch_unchecked(client, cubes, unit, first, second, output, offset);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PrewittThresholdMergePush {
+    width: u32,
+    height: u32,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct OffsetDiffLevelsPush {
+    samples: u32,
+    row_stride: u32,
+    offset: f32,
+    low: f32,
+    span: f32,
+    exponent: f32,
+    peak: f32,
+}
+
+/// The planes one fused Prewitt, threshold, box-smooth, and merge pass reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct PrewittBoxMergePlanes<'a> {
+    pub clip: DevicePlane<'a>,
+    pub filtered: DevicePlane<'a>,
+    pub output: DevicePlane<'a>,
+}
+
+/// Fuses `prewitt(clip)` + `threshold_mask` + 3x3 box smooth + `merge_masked` into one pass.
+pub fn prewitt_threshold_box_merge(
+    client: &GpuClient,
+    planes: PrewittBoxMergePlanes<'_>,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: bool,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PrewittThresholdMergePush {
+        width,
+        height,
+        low,
+        high,
+        peak,
+        invert: u32::from(invert),
+    };
+    let bindings = [
+        planes.clip.range(),
+        planes.filtered.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::PREWITT_THRESHOLD_BOX_MERGE,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Fuses `offset_difference` and `levels` into one pass.
+pub fn offset_diff_levels(
+    client: &GpuClient,
+    planes: DifferencePlanes<'_>,
+    offset: f32,
+    low: f32,
+    span: f32,
+    exponent: f32,
+    peak: f32,
+) -> Result<(), GpuError> {
+    let samples = planes.output.samples();
+    let kernel = &dehalo_shaders::OFFSET_DIFF_LEVELS;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = OffsetDiffLevelsPush {
+        samples: samples as u32,
+        row_stride,
+        offset,
+        low,
+        span,
+        exponent,
+        peak,
+    };
+    let bindings = [planes.first.range(), planes.second.range(), planes.output.range()];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
+}
+
+/// Fuses `prewitt(mask)` + `threshold_mask` + `merge_masked` into one pass.
+pub fn prewitt_threshold_merge(
+    client: &GpuClient,
+    planes: MergePlanes<'_>,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: bool,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PrewittThresholdMergePush {
+        width,
+        height,
+        low,
+        high,
+        peak,
+        invert: u32::from(invert),
+    };
+    let bindings = [
+        planes.mask.range(),
+        planes.clip.range(),
+        planes.filtered.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::PREWITT_THRESHOLD_MERGE,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
 }

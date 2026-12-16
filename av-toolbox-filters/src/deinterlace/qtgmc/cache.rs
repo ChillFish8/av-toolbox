@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use av_toolbox_cubek::motion::{BlockGrid, FieldBuffers, SceneFlags};
-use av_toolbox_gpu::{Client, Frame, FrameMeta};
+use av_toolbox_gpu::{Frame, FrameMeta, GpuClient, GpuError};
 
 use crate::scratch::Scratch;
 
@@ -318,29 +318,31 @@ impl FieldCache {
     /// `count` motion buffers on `grid`, reusing spare ones first.
     pub(super) fn take_buffers(
         &mut self,
-        client: &Client,
+        client: &GpuClient,
         grid: &BlockGrid,
         count: usize,
-    ) -> Vec<FieldBuffers> {
+    ) -> Result<Vec<FieldBuffers>, GpuError> {
         let mut buffers = Vec::with_capacity(count);
         for _ in 0..count {
-            let spare = self.spare_buffers.pop();
-            let taken = spare.unwrap_or_else(|| FieldBuffers::new(client, grid));
+            let taken = match self.spare_buffers.pop() {
+                Some(spare) => spare,
+                None => FieldBuffers::new(client, grid)?,
+            };
             buffers.push(taken);
         }
 
-        buffers
+        Ok(buffers)
     }
 
     /// Flags for `count` fields, reusing a spare set of that size when there is one.
-    pub(super) fn take_flags(&mut self, client: &Client, count: usize) -> SceneFlags {
+    pub(super) fn take_flags(&mut self, client: &GpuClient, count: usize) -> Result<SceneFlags, GpuError> {
         let found = self
             .spare_flags
             .iter()
             .position(|flags| flags.plane().width() as usize == count);
 
         match found {
-            Some(index) => self.spare_flags.swap_remove(index),
+            Some(index) => Ok(self.spare_flags.swap_remove(index)),
             None => SceneFlags::new(client, count as u32),
         }
     }

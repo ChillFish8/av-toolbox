@@ -1,14 +1,10 @@
 use crate::probe::probe_client;
 use crate::{Accelerator, Device, default_accelerators};
 
-/// Returns the first accelerator in `accelerators` that really starts on `device`.
+/// Returns the first accelerator in `accelerators` that opens on `device`.
 ///
-/// A build can enable several backends and only some of them will run on any given machine, so
-/// a caller lists a fast backend followed by a safe fallback and takes what it is given.
-///
-/// The probe runs on `device` rather than on the backend's default one. Opening a client is
-/// what proves a backend works, and opening it on a card the caller did not choose both tests
-/// the wrong hardware and pays that card's first-time driver initialisation.
+/// The probe runs on `device` rather than on the backend's default one, so only the requested
+/// hardware is initialised.
 pub fn sniff_best_accelerator(accelerators: &[Accelerator], device: Device) -> Option<Accelerator> {
     accelerators
         .iter()
@@ -16,12 +12,7 @@ pub fn sniff_best_accelerator(accelerators: &[Accelerator], device: Device) -> O
         .find(|accelerator| probe_client(*accelerator, device).is_some())
 }
 
-/// Picks the best backend this build enables that really runs on `device`.
-///
-/// This is the whole of automatic selection: every backend the build could use, narrowed to the
-/// ones whose driver is actually present and working. A backend whose libraries are missing
-/// panics rather than returning an error, so the probe catches that and skips it instead of
-/// letting it take the process down.
+/// Picks the best backend this build enables that opens on `device`.
 pub fn auto_select_accelerator(device: Device) -> Option<Accelerator> {
     let accelerators = default_accelerators();
 

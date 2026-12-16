@@ -1,25 +1,15 @@
 #[cfg(test)]
 mod tests;
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::blur::{
-    self,
-    FilterPlanes,
-    OUTPUTS_DOWN,
-    Storage,
-    TILE_HEIGHT,
-    TILE_WIDTH,
-    UNITS_ACROSS,
-    UNITS_DOWN,
-    fixed_cubes,
-};
-use crate::border::fold;
+use crate::blur::{self, FilterPlanes, Storage, fixed_workgroups};
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::neighbourhood::{Extreme, NeighbourPlanes, Shape, Smooth, extreme, smooth};
+use crate::shaders::analysis as analysis_shaders;
 use crate::warp::WarpParams;
-use crate::{DevicePlane, Dispatch, Edge, assert_plane_sized};
+use crate::{DevicePlane, Edge, assert_plane, assert_plane_sized};
 
 /// The planes one merge reads and writes, all f32 and one size.
 #[derive(Debug, Clone, Copy)]
@@ -32,53 +22,130 @@ pub struct MergePlanes<'a> {
     pub weight: DevicePlane<'a>,
 }
 
-/// Mixes the two planes as `input * (1 - share) + filtered * share`, with `share = weight / weight_peak`.
-///
-/// A weight of 0 or `weight_peak` gives a share of exactly 0 or 1, so those weights hand back the
-/// input or the filtered value exactly.
-#[cube(launch_unchecked)]
-fn merge_kernel(input: &[f32], filtered: &mut [f32], weight: &[f32], weight_peak: f32) {
-    if ABSOLUTE_POS >= filtered.len() {
-        terminate!();
-    }
-
-    let share = weight[ABSOLUTE_POS] / weight_peak;
-    let kept = input[ABSOLUTE_POS] * (1.0 - share);
-    let taken = filtered[ABSOLUTE_POS] * share;
-
-    filtered[ABSOLUTE_POS] = kept + taken;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MergePush {
+    samples: u32,
+    row_stride: u32,
+    weight_peak: f32,
 }
 
-/// Holds `filtered` to `0..=peak`, then mixes the two planes as `input * (1 - share) + filtered * share`,
-/// with `share = weight / weight_peak`.
-#[cube(launch_unchecked)]
-fn clamped_merge_kernel(input: &[f32], filtered: &mut [f32], weight: &[f32], weight_peak: f32, peak: f32) {
-    if ABSOLUTE_POS >= filtered.len() {
-        terminate!();
-    }
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ClampedMergePush {
+    samples: u32,
+    row_stride: u32,
+    weight_peak: f32,
+    peak: f32,
+}
 
-    let share = weight[ABSOLUTE_POS] / weight_peak;
-    let capped = f32::min(filtered[ABSOLUTE_POS], peak);
-    let target = f32::max(capped, 0.0);
-    let kept = input[ABSOLUTE_POS] * (1.0 - share);
-    let taken = target * share;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SbrPush {
+    width: u32,
+    height: u32,
+}
 
-    filtered[ABSOLUTE_POS] = kept + taken;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct VinversePush {
+    samples: u32,
+    row_stride: u32,
+    contra_str: f32,
+    scl: f32,
+    limit: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LimitPush {
+    samples: u32,
+    row_stride: u32,
+    limit: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DarkenPush {
+    samples: u32,
+    row_stride: u32,
+    cap: f32,
+    thr: f32,
+    s: f32,
+    n: f32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LineWeightPush {
+    samples: u32,
+    row_stride: u32,
+    n: f32,
+    t: f32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ThinPush {
+    samples: u32,
+    row_stride: u32,
+    s: f32,
+    n: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ToonDifferencePush {
+    samples: u32,
+    row_stride: u32,
+    n: f32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ToonLimitPush {
+    samples: u32,
+    row_stride: u32,
+    n: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ToonPush {
+    samples: u32,
+    row_stride: u32,
+    l: f32,
+    u: f32,
+    strength: f32,
 }
 
 /// Writes `input + (filtered - input) * weight / weight_peak` into `filtered`.
-pub fn merge(client: &Client, dispatch: &impl Dispatch, planes: MergePlanes<'_>, weight_peak: f32) {
-    let samples = planes.filtered.samples();
-    let input = planes.input.array();
-    let filtered = planes.filtered.array();
-    let weight = planes.weight.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+pub fn merge(client: &GpuClient, planes: MergePlanes<'_>, weight_peak: f32) -> Result<(), GpuError> {
+    let width = planes.filtered.width();
+    let height = planes.filtered.height();
+    assert_plane(&planes.input, width, height, "merge input");
+    assert_plane(&planes.filtered, width, height, "merge filtered");
+    assert_plane(&planes.weight, width, height, "merge weight");
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        merge_kernel::launch_unchecked(client, cubes, unit, input, filtered, weight, weight_peak);
-    }
+    let samples = planes.filtered.samples();
+    let kernel = &analysis_shaders::LINEART_MERGE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = MergePush {
+        samples: samples as u32,
+        row_stride,
+        weight_peak,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.filtered.range(),
+        planes.weight.range(),
+    ];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Writes `input + (clamp(filtered, 0, peak) - input) * weight / weight_peak` into `filtered`.
@@ -86,42 +153,44 @@ pub fn merge(client: &Client, dispatch: &impl Dispatch, planes: MergePlanes<'_>,
 /// Holding `filtered` to the sample range first means a partial weight lands between the input and
 /// the filtered plane as it would be stored.
 pub fn clamped_merge(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: MergePlanes<'_>,
     weight_peak: f32,
     peak: f32,
-) {
-    let samples = planes.filtered.samples();
-    let input = planes.input.array();
-    let filtered = planes.filtered.array();
-    let weight = planes.weight.array();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+) -> Result<(), GpuError> {
+    let width = planes.filtered.width();
+    let height = planes.filtered.height();
+    assert_plane(&planes.input, width, height, "clamped_merge input");
+    assert_plane(&planes.filtered, width, height, "clamped_merge filtered");
+    assert_plane(&planes.weight, width, height, "clamped_merge weight");
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        clamped_merge_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            filtered,
-            weight,
-            weight_peak,
-            peak,
-        );
-    }
+    let samples = planes.filtered.samples();
+    let kernel = &analysis_shaders::LINEART_CLAMPED_MERGE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ClampedMergePush {
+        samples: samples as u32,
+        row_stride,
+        weight_peak,
+        peak,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.filtered.range(),
+        planes.weight.range(),
+    ];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The vertical `1 2 1` blur over 4, reading past the top and bottom through `reflect`.
-pub fn vertical_121(client: &Client, dispatch: &impl Dispatch, planes: NeighbourPlanes<'_>) {
+pub fn vertical_121(client: &GpuClient, planes: NeighbourPlanes<'_>) -> Result<(), GpuError> {
     let filter_planes = FilterPlanes {
         input: planes.input,
         output: planes.output,
     };
 
-    blur::vertical_121(client, dispatch, filter_planes, Edge::Reflect, Storage::F32);
+    blur::vertical_121(client, filter_planes, Edge::Reflect, Storage::F32)
 }
 
 /// The settings of one vinverse pass.
@@ -144,150 +213,26 @@ pub struct VinversePlanes<'a> {
     pub sbr: DevicePlane<'a>,
 }
 
-/// The sample of `input` at `column` and `row`, reading past the top and bottom through reflect.
-#[cube]
-fn column_sample(input: &[f32], width: u32, height: u32, column: u32, row: i32) -> f32 {
-    let folded = fold(row, height, false);
-
-    input[(folded * width + column) as usize]
-}
-
-/// The comb at the middle of three samples down a column, the part a vertical `1 2 1` removes.
-#[cube]
-fn comb_of(above: f32, centre: f32, below: f32) -> f32 {
-    let blurred = (above + 2.0 * centre + below) / 4.0;
-
-    centre - blurred
-}
-
-/// Takes off the part of `comb` a second blur removes, unless it points against the comb.
-#[cube]
-fn without_comb(value: f32, comb: f32, comb_blurred: f32) -> f32 {
-    let residual = comb - comb_blurred;
-
-    let mut removed = comb;
-    if f32::abs(residual) < f32::abs(comb) {
-        removed = residual;
-    }
-
-    let mut result = value - removed;
-    if residual * comb < 0.0 {
-        result = value;
-    }
-
-    result
-}
-
-/// Writes the outputs of one unit of the comb removal, a short run down one column of one tile.
-///
-/// The comb and its vertical `1 2 1` are worked out from the 5 samples around each row. Each row's
-/// sample and comb are found once and slide down the run.
-#[cube]
-fn sbr_run(input: &[f32], sbr: &mut [f32], width: u32, height: u32, column: u32, first_row: u32) {
-    let first = first_row as i32;
-    let two_above = column_sample(input, width, height, column, first - 2);
-    let one_above = column_sample(input, width, height, column, first - 1);
-    let mut centre = column_sample(input, width, height, column, first);
-    let mut below = column_sample(input, width, height, column, first + 1);
-    let mut comb_above = comb_of(two_above, one_above, centre);
-    let mut comb_centre = comb_of(one_above, centre, below);
-
-    #[unroll]
-    for step in 0..OUTPUTS_DOWN {
-        let row = first_row + step;
-        let two_below = column_sample(input, width, height, column, row as i32 + 2);
-        let comb_below = comb_of(centre, below, two_below);
-
-        if row < height {
-            let comb_blurred = (comb_above + 2.0 * comb_centre + comb_below) / 4.0;
-            let result = without_comb(centre, comb_centre, comb_blurred);
-            sbr[(row * width + column) as usize] = result;
-        }
-
-        comb_above = comb_centre;
-        comb_centre = comb_below;
-        centre = below;
-        below = two_below;
-    }
-}
-
-/// Takes off the part of the comb a second blur removes, unless it points against the comb.
-///
-/// Each cube walks the tiles its grid position lands on.
-#[cube(launch_unchecked)]
-fn sbr_kernel(input: &[f32], sbr: &mut [f32], width: u32, height: u32) {
-    let mut tile_down = CUBE_POS_Y;
-    while tile_down * TILE_HEIGHT < height {
-        let first_row = tile_down * TILE_HEIGHT + UNIT_POS_Y * OUTPUTS_DOWN;
-        let mut tile_across = CUBE_POS_X;
-
-        while tile_across * TILE_WIDTH < width {
-            let column = tile_across * TILE_WIDTH + UNIT_POS_X;
-            if column < width && first_row < height {
-                sbr_run(input, sbr, width, height, column, first_row);
-            }
-
-            tile_across += CUBE_COUNT_X;
-        }
-
-        tile_down += CUBE_COUNT_Y;
-    }
-}
-
 /// Writes `input` into `sbr` with part of its comb taken off, in one launch.
-fn remove_comb(client: &Client, input: DevicePlane<'_>, sbr: DevicePlane<'_>) {
+fn remove_comb(client: &GpuClient, input: DevicePlane<'_>, sbr: DevicePlane<'_>) -> Result<(), GpuError> {
     let width = sbr.width();
     let height = sbr.height();
     let bytes = size_of::<f32>();
     assert_plane_sized(&input, width, height, bytes, "vinverse input");
     assert_plane_sized(&sbr, width, height, bytes, "vinverse sbr");
 
-    let cubes = fixed_cubes(width, height);
-    let unit = CubeDim::new_2d(UNITS_ACROSS, UNITS_DOWN);
-    let input = input.array();
-    let sbr = sbr.array();
+    let groups = fixed_workgroups(width, height);
+    let push = SbrPush { width, height };
+    let bindings = [input.range(), sbr.range()];
 
-    // Safety: both planes hold `width * height` f32 values, every read is folded into the plane and
-    // every write is guarded to it.
-    unsafe {
-        sbr_kernel::launch_unchecked(client, cubes, unit, input, sbr, width, height);
-    }
-}
-
-/// Adds the contra-sharpening step onto `sbr` and limits the result to `limit` around `input`.
-#[cube(launch_unchecked)]
-fn vinverse_kernel(
-    input: &[f32],
-    sbr: &[f32],
-    sbr_blurred: &[f32],
-    output: &mut [f32],
-    contra_str: f32,
-    scl: f32,
-    limit: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let value = input[ABSOLUTE_POS];
-    let base = sbr[ABSOLUTE_POS];
-    let contra = (base - sbr_blurred[ABSOLUTE_POS]) * contra_str;
-    let removed = value - base;
-
-    let mut smaller = removed;
-    if f32::abs(contra) < f32::abs(removed) {
-        smaller = contra;
-    }
-
-    let mut step = smaller;
-    if contra * removed < 0.0 {
-        step = smaller * scl;
-    }
-
-    let result = base + step;
-    let capped = f32::min(result, value + limit);
-
-    output[ABSOLUTE_POS] = f32::max(capped, value - limit);
+    launch_groups(
+        client,
+        &analysis_shaders::LINEART_SBR,
+        &[],
+        &push,
+        &bindings,
+        groups,
+    )
 }
 
 /// Removes residual combing from `input` the way vs-jetpack's vinverse does, writing `output`.
@@ -296,43 +241,42 @@ fn vinverse_kernel(
 /// second blur removes is taken off, unless it points against the comb. A contra-sharpening step
 /// then restores detail the first step flattened.
 pub fn vinverse(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: VinversePlanes<'_>,
     params: &VinverseParams,
-) {
-    remove_comb(client, planes.input, planes.sbr);
+) -> Result<(), GpuError> {
+    remove_comb(client, planes.input, planes.sbr)?;
 
     let blur_sbr = NeighbourPlanes {
         input: planes.sbr,
         output: planes.blurred,
     };
-    vertical_121(client, dispatch, blur_sbr);
+    vertical_121(client, blur_sbr)?;
+
+    let width = planes.output.width();
+    let height = planes.output.height();
+    assert_plane(&planes.output, width, height, "vinverse output");
 
     let samples = planes.output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-    let input = planes.input.array();
-    let sbr = planes.sbr.array();
-    let sbr_blurred = planes.blurred.array();
-    let output = planes.output.array();
+    let kernel = &analysis_shaders::LINEART_VINVERSE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
     let limit = params.amnt.unwrap_or(f32::MAX);
+    let push = VinversePush {
+        samples: samples as u32,
+        row_stride,
+        contra_str: params.contra_str,
+        scl: params.scl,
+        limit,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.sbr.range(),
+        planes.blurred.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        vinverse_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            sbr,
-            sbr_blurred,
-            output,
-            params.contra_str,
-            params.scl,
-            limit,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// The settings of one darken pass, all in the code values of the plane being filtered.
@@ -371,69 +315,6 @@ pub struct DarkenPlanes<'a> {
     pub blurred: DevicePlane<'a>,
 }
 
-/// Holds each sample's expansion to `limit` above the sample.
-#[cube(launch_unchecked)]
-fn limit_kernel(input: &[f32], maxed: &[f32], limited: &mut [f32], limit: f32) {
-    if ABSOLUTE_POS >= limited.len() {
-        terminate!();
-    }
-
-    limited[ABSOLUTE_POS] = f32::min(maxed[ABSOLUTE_POS], input[ABSOLUTE_POS] + limit);
-}
-
-/// Deepens the samples that sit below their closing, and writes how far each one sits below it.
-#[cube(launch_unchecked)]
-fn darken_kernel(
-    input: &[f32],
-    closed: &[f32],
-    sharp: &mut [f32],
-    diff: &mut [f32],
-    cap: f32,
-    thr: f32,
-    s: f32,
-    n: f32,
-    peak: f32,
-) {
-    if ABSOLUTE_POS >= sharp.len() {
-        terminate!();
-    }
-
-    let value = input[ABSOLUTE_POS];
-    let closing = f32::min(closed[ABSOLUTE_POS], cap);
-
-    let mut deepened = value;
-    let mut offset = n;
-    if closing > value + thr {
-        deepened = value + (value - closing) * s;
-        offset = value - closing + n;
-    }
-
-    sharp[ABSOLUTE_POS] = deepened;
-    diff[ABSOLUTE_POS] = f32::max(f32::min(offset, peak), 0.0);
-}
-
-/// Turns the darkest difference around a sample into how much of the sharp result it keeps.
-#[cube(launch_unchecked)]
-fn line_weight_kernel(lines: &mut [f32], n: f32, t: f32, peak: f32) {
-    if ABSOLUTE_POS >= lines.len() {
-        terminate!();
-    }
-
-    let weight = (lines[ABSOLUTE_POS] - n) * t + peak;
-
-    lines[ABSOLUTE_POS] = f32::max(f32::min(weight, peak), 0.0);
-}
-
-/// Pulls the expanded plane in by the depth of each line.
-#[cube(launch_unchecked)]
-fn thin_kernel(maxed: &mut [f32], diff: &[f32], s: f32, n: f32) {
-    if ABSOLUTE_POS >= maxed.len() {
-        terminate!();
-    }
-
-    maxed[ABSOLUTE_POS] += (diff[ABSOLUTE_POS] - n) * (s + 1.0);
-}
-
 /// Darkens the thin lines of `input` the way vs-jetpack's fast_line_darken does, writing `output`.
 ///
 /// A line is a sample whose closing, the plane grown and shrunk by one sample, sits more than `thr`
@@ -441,106 +322,120 @@ fn thin_kernel(maxed: &mut [f32], diff: &[f32], s: f32, n: f32) {
 /// 0, lines are also thinned, in the areas where the darkest difference around them says a line is
 /// present.
 pub fn darken(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: DarkenPlanes<'_>,
     settings: &DarkenSettings,
-) {
+) -> Result<(), GpuError> {
     let grow = NeighbourPlanes {
         input: planes.input,
         output: planes.maxed,
     };
-    extreme(client, dispatch, grow, Extreme::Maximum, Shape::Square);
+    extreme(client, grow, Extreme::Maximum, Shape::Square)?;
 
     let samples = planes.output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-    let input = planes.input.array();
-    let maxed = planes.maxed.array();
-    let limited = planes.limited.array();
+    let max_workgroups = client.properties().max_workgroups;
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        limit_kernel::launch_unchecked(client, cubes, unit, input, maxed, limited, settings.limit);
-    }
+    let limit_kernel = &analysis_shaders::LINEART_LIMIT;
+    let (limit_groups, limit_stride) = row_stride_1d(samples, limit_kernel.workgroup[0], max_workgroups);
+    let limit_push = LimitPush {
+        samples: samples as u32,
+        row_stride: limit_stride,
+        limit: settings.limit,
+    };
+    let limit_bindings = [planes.input.range(), planes.maxed.range(), planes.limited.range()];
+    launch_groups(
+        client,
+        limit_kernel,
+        &[],
+        &limit_push,
+        &limit_bindings,
+        limit_groups,
+    )?;
 
     let shrink = NeighbourPlanes {
         input: planes.limited,
         output: planes.closed,
     };
-    extreme(client, dispatch, shrink, Extreme::Minimum, Shape::Square);
+    extreme(client, shrink, Extreme::Minimum, Shape::Square)?;
 
-    let cubes = dispatch.cube_count(samples);
-    let input = planes.input.array();
-    let closed = planes.closed.array();
-    let sharp = planes.output.array();
-    let diff = planes.diff.array();
-
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        darken_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            closed,
-            sharp,
-            diff,
-            settings.cap,
-            settings.thr,
-            settings.s,
-            settings.n,
-            settings.peak,
-        );
-    }
+    let darken_kernel = &analysis_shaders::LINEART_DARKEN;
+    let (darken_groups, darken_stride) = row_stride_1d(samples, darken_kernel.workgroup[0], max_workgroups);
+    let darken_push = DarkenPush {
+        samples: samples as u32,
+        row_stride: darken_stride,
+        cap: settings.cap,
+        thr: settings.thr,
+        s: settings.s,
+        n: settings.n,
+        peak: settings.peak,
+    };
+    let darken_bindings = [
+        planes.input.range(),
+        planes.closed.range(),
+        planes.output.range(),
+        planes.diff.range(),
+    ];
+    launch_groups(
+        client,
+        darken_kernel,
+        &[],
+        &darken_push,
+        &darken_bindings,
+        darken_groups,
+    )?;
 
     if settings.t <= 0.0 {
-        return;
+        return Ok(());
     }
 
     let darkest = NeighbourPlanes {
         input: planes.diff,
         output: planes.lines,
     };
-    extreme(client, dispatch, darkest, Extreme::Minimum, Shape::Square);
+    extreme(client, darkest, Extreme::Minimum, Shape::Square)?;
 
-    let cubes = dispatch.cube_count(samples);
-    let lines = planes.lines.array();
-
-    // Safety: the plane holds `samples` f32 values.
-    unsafe {
-        line_weight_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            lines,
-            settings.n,
-            settings.t,
-            settings.peak,
-        );
-    }
+    let weight_kernel = &analysis_shaders::LINEART_LINE_WEIGHT;
+    let (weight_groups, weight_stride) = row_stride_1d(samples, weight_kernel.workgroup[0], max_workgroups);
+    let weight_push = LineWeightPush {
+        samples: samples as u32,
+        row_stride: weight_stride,
+        n: settings.n,
+        t: settings.t,
+        peak: settings.peak,
+    };
+    let weight_bindings = [planes.lines.range()];
+    launch_groups(
+        client,
+        weight_kernel,
+        &[],
+        &weight_push,
+        &weight_bindings,
+        weight_groups,
+    )?;
 
     let spread = NeighbourPlanes {
         input: planes.lines,
         output: planes.blurred,
     };
-    smooth(client, dispatch, spread, Smooth::Box);
+    smooth(client, spread, Smooth::Box)?;
 
-    let cubes = dispatch.cube_count(samples);
-    let maxed = planes.maxed.array();
-    let diff = planes.diff.array();
-
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        thin_kernel::launch_unchecked(client, cubes, unit, maxed, diff, settings.s, settings.n);
-    }
+    let thin_kernel = &analysis_shaders::LINEART_THIN;
+    let (thin_groups, thin_stride) = row_stride_1d(samples, thin_kernel.workgroup[0], max_workgroups);
+    let thin_push = ThinPush {
+        samples: samples as u32,
+        row_stride: thin_stride,
+        s: settings.s,
+        n: settings.n,
+    };
+    let thin_bindings = [planes.maxed.range(), planes.diff.range()];
+    launch_groups(client, thin_kernel, &[], &thin_push, &thin_bindings, thin_groups)?;
 
     let mix = MergePlanes {
         input: planes.maxed,
         filtered: planes.output,
         weight: planes.blurred,
     };
-    merge(client, dispatch, mix, settings.peak);
+    merge(client, mix, settings.peak)
 }
 
 /// The settings of one toon pass, all in the code values of the plane being filtered.
@@ -587,109 +482,45 @@ pub struct ToonFinishPlanes<'a> {
     pub widest: DevicePlane<'a>,
 }
 
-/// Writes how far each sample sits below its closing, held to `peak - n`, and that map shifted by `n`.
-#[cube(launch_unchecked)]
-fn toon_difference_kernel(
-    input: &[f32],
-    closed: &[f32],
-    diff: &mut [f32],
-    shifted: &mut [f32],
-    n: f32,
-    peak: f32,
-) {
-    if ABSOLUTE_POS >= diff.len() {
-        terminate!();
-    }
-
-    let below = closed[ABSOLUTE_POS] - input[ABSOLUTE_POS];
-    let held = f32::min(below, peak - n);
-
-    diff[ABSOLUTE_POS] = held;
-    shifted[ABSOLUTE_POS] = held + n;
-}
-
-/// Holds the darkness to what the warp left of it.
-#[cube(launch_unchecked)]
-fn toon_limit_kernel(diff: &mut [f32], warped: &[f32], n: f32) {
-    if ABSOLUTE_POS >= diff.len() {
-        terminate!();
-    }
-
-    diff[ABSOLUTE_POS] = f32::min(diff[ABSOLUTE_POS], warped[ABSOLUTE_POS] - n);
-}
-
-/// Deepens each sample by its darkness, scaled by how dark the line around it is.
-#[cube(launch_unchecked)]
-fn toon_kernel(
-    input: &[f32],
-    diff: &[f32],
-    widest: &[f32],
-    output: &mut [f32],
-    l: f32,
-    u: f32,
-    strength: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let darkness = diff[ABSOLUTE_POS];
-    let around = widest[ABSOLUTE_POS];
-
-    let mut dark = darkness;
-    if around <= l {
-        dark = 0.0;
-    } else if around < u {
-        dark = darkness * (around - l) / (u - l);
-    }
-
-    output[ABSOLUTE_POS] = input[ABSOLUTE_POS] - dark * strength;
-}
-
 /// Finds how dark each sample is against its closing, and shifts that map up by `n` for the warp.
 ///
 /// The closing is the plane grown then shrunk by one sample. The darkness is how far a sample
 /// sits below it, held to `peak - n` so the shifted map stays inside the sample range.
 pub fn toon_difference(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: ToonDifferencePlanes<'_>,
     settings: &ToonSettings,
-) {
+) -> Result<(), GpuError> {
     let grow = NeighbourPlanes {
         input: planes.input,
         output: planes.grown,
     };
-    extreme(client, dispatch, grow, Extreme::Maximum, Shape::Square);
+    extreme(client, grow, Extreme::Maximum, Shape::Square)?;
 
     let shrink = NeighbourPlanes {
         input: planes.grown,
         output: planes.closed,
     };
-    extreme(client, dispatch, shrink, Extreme::Minimum, Shape::Square);
+    extreme(client, shrink, Extreme::Minimum, Shape::Square)?;
 
     let samples = planes.diff.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-    let input = planes.input.array();
-    let closed = planes.closed.array();
-    let diff = planes.diff.array();
-    let shifted = planes.shifted.array();
+    let kernel = &analysis_shaders::LINEART_TOON_DIFFERENCE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ToonDifferencePush {
+        samples: samples as u32,
+        row_stride,
+        n: settings.n,
+        peak: settings.peak,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.closed.range(),
+        planes.diff.range(),
+        planes.shifted.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        toon_difference_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            closed,
-            diff,
-            shifted,
-            settings.n,
-            settings.peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Deepens lines by their darkness, given the darkness map after the warp.
@@ -698,48 +529,53 @@ pub fn toon_difference(
 /// at most `l` nothing changes, from `u` up the whole darkness is taken off, and between the two a
 /// share of it is, growing evenly. That is scaled by `strength` and taken off the input.
 pub fn toon_finish(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: ToonFinishPlanes<'_>,
     settings: &ToonSettings,
-) {
+) -> Result<(), GpuError> {
     let samples = planes.output.samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
-    let diff = planes.diff.array();
-    let warped = planes.warped.array();
+    let max_workgroups = client.properties().max_workgroups;
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        toon_limit_kernel::launch_unchecked(client, cubes.clone(), unit, diff, warped, settings.n);
-    }
+    let limit_kernel = &analysis_shaders::LINEART_TOON_LIMIT;
+    let (limit_groups, limit_stride) = row_stride_1d(samples, limit_kernel.workgroup[0], max_workgroups);
+    let limit_push = ToonLimitPush {
+        samples: samples as u32,
+        row_stride: limit_stride,
+        n: settings.n,
+    };
+    let limit_bindings = [planes.diff.range(), planes.warped.range()];
+    launch_groups(
+        client,
+        limit_kernel,
+        &[],
+        &limit_push,
+        &limit_bindings,
+        limit_groups,
+    )?;
 
     let spread = NeighbourPlanes {
         input: planes.diff,
         output: planes.widest,
     };
-    extreme(client, dispatch, spread, Extreme::Maximum, Shape::Square);
+    extreme(client, spread, Extreme::Maximum, Shape::Square)?;
 
-    let input = planes.input.array();
-    let diff = planes.diff.array();
-    let widest = planes.widest.array();
-    let output = planes.output.array();
+    let toon_kernel = &analysis_shaders::LINEART_TOON;
+    let (toon_groups, toon_stride) = row_stride_1d(samples, toon_kernel.workgroup[0], max_workgroups);
+    let toon_push = ToonPush {
+        samples: samples as u32,
+        row_stride: toon_stride,
+        l: settings.l,
+        u: settings.u,
+        strength: settings.strength,
+    };
+    let toon_bindings = [
+        planes.input.range(),
+        planes.diff.range(),
+        planes.widest.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `samples` f32 values.
-    unsafe {
-        toon_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            diff,
-            widest,
-            output,
-            settings.l,
-            settings.u,
-            settings.strength,
-        );
-    }
+    launch_groups(client, toon_kernel, &[], &toon_push, &toon_bindings, toon_groups)
 }
 
 /// The settings of one thin pass, all in the code values of the plane being filtered.

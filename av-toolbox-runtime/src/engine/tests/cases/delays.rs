@@ -274,7 +274,7 @@ fn a_declared_hold_in_a_frame_routed_region_fails_to_build() {
         &held,
         Settings::default(),
         |region, worker| instantiate(&graph, region, worker),
-        testing_context,
+        |_region, _worker| testing_context(),
     );
 
     let Err(diagnostics) = result else {

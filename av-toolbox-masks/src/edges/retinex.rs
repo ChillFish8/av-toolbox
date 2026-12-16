@@ -23,16 +23,17 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
     Mask as GpuMask,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
 };
-use cubecl::prelude::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::dispatch::gpu_error;
 use crate::gauss::jetpack_radius;
 use crate::luma::{
     Luma,
@@ -42,7 +43,7 @@ use crate::luma::{
     produces_luma_mask,
     store_mask,
 };
-use crate::sizing::{Scratch, Sizing, mask_plane};
+use crate::sizing::{Scratch, mask_plane};
 
 const NAME: &str = "edges/retinex";
 
@@ -150,7 +151,7 @@ fn no_frame() -> StageError {
 }
 
 struct RetinexMask {
-    client: Client,
+    client: GpuClient,
     luma: Luma,
     settings: RetinexSettings,
     retinex_blurs: RetinexBlurs,
@@ -165,7 +166,6 @@ impl Mask for RetinexMask {
         let frame = inputs.take_frame(0).ok_or_else(no_frame)?;
 
         let context = &*context;
-        let sizing = Sizing(context);
         let width = self.luma.width;
         let height = self.luma.height;
         let samples = self.luma.samples();
@@ -173,7 +173,7 @@ impl Mask for RetinexMask {
 
         let luma_scratch = Scratch::new::<f32>(context, width, height);
         let luma_plane = luma_scratch.plane();
-        load_luma_code_values(&self.client, &sizing, NAME, &frame, &self.luma, luma_plane)?;
+        load_luma_code_values(&self.client, NAME, &frame, &self.luma, luma_plane)?;
 
         let normalised_scratch = Scratch::new::<f32>(context, width, height);
         let blurred_scratch = Scratch::new::<f32>(context, width, height);
@@ -200,13 +200,8 @@ impl Mask for RetinexMask {
             low: low_scratch.plane(),
             high: high_scratch.plane(),
         };
-        retinex(
-            &self.client,
-            &sizing,
-            retinex_planes,
-            &self.settings,
-            &self.retinex_blurs,
-        );
+        retinex(&self.client, retinex_planes, &self.settings, &self.retinex_blurs)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let ret_plane = ret_scratch.plane();
         let mut blurred_ret_scratch = None;
@@ -218,7 +213,9 @@ impl Mask for RetinexMask {
                 scratch: temporary_scratch.plane(),
                 output: output_scratch.plane(),
             };
-            gaussian.apply(&self.client, &sizing, blur_planes);
+            gaussian
+                .apply(&self.client, blur_planes)
+                .map_err(|error| gpu_error(NAME, error))?;
 
             blurred_ret_scratch = Some(output_scratch);
         }
@@ -233,49 +230,34 @@ impl Mask for RetinexMask {
             input: lines_source_plane,
             output: prewitt_scratch.plane(),
         };
-        edges(
-            &self.client,
-            &sizing,
-            prewitt_planes,
-            Operator::Prewitt,
-            open_limits,
-        );
+        edges(&self.client, prewitt_planes, Operator::Prewitt, open_limits)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let lines_scratch = Scratch::new::<f32>(context, width, height);
         let lines_planes = NeighbourPlanes {
             input: prewitt_scratch.plane(),
             output: lines_scratch.plane(),
         };
-        extreme(
-            &self.client,
-            &sizing,
-            lines_planes,
-            Extreme::Minimum,
-            Shape::Corners,
-        );
+        extreme(&self.client, lines_planes, Extreme::Minimum, Shape::Corners)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let kirsch_scratch = Scratch::new::<f32>(context, width, height);
         let kirsch_planes = NeighbourPlanes {
             input: luma_plane,
             output: kirsch_scratch.plane(),
         };
-        edges(
-            &self.client,
-            &sizing,
-            kirsch_planes,
-            Operator::Kirsch,
-            open_limits,
-        );
+        edges(&self.client, kirsch_planes, Operator::Kirsch, open_limits)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let joined_scratch = Scratch::new::<f32>(context, width, height);
         add_capped(
             &self.client,
-            &sizing,
             lines_scratch.plane(),
             kirsch_scratch.plane(),
             joined_scratch.plane(),
             peak,
-        );
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         let mut binarized_scratch = None;
         if let Some(threshold) = self.binarize_threshold {
@@ -284,7 +266,8 @@ impl Mask for RetinexMask {
                 input: joined_scratch.plane(),
                 output: output_scratch.plane(),
             };
-            binarize(&self.client, &sizing, binarize_planes, threshold, peak);
+            binarize(&self.client, binarize_planes, threshold, peak)
+                .map_err(|error| gpu_error(NAME, error))?;
 
             binarized_scratch = Some(output_scratch);
         }
@@ -297,7 +280,7 @@ impl Mask for RetinexMask {
         let format = self.luma.mask_format();
         let output = context.alloc_mask(&format, meta);
         let output_plane = mask_plane(&output);
-        store_mask(&self.client, &sizing, final_plane, output_plane, peak);
+        store_mask(&self.client, final_plane, output_plane, peak).map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }
@@ -368,10 +351,13 @@ impl MaskDefinition for Retinex {
         let peak = luma.peak();
 
         let gaussian_radius = blur_radius(args.sigma);
-        let blur = gaussian_radius.map(|radius| Gaussian::with_radius(&client, args.sigma, radius));
+        let blur = gaussian_radius
+            .map(|radius| Gaussian::with_radius(&client, args.sigma, radius))
+            .transpose()
+            .map_err(|error| gpu_error(NAME, error))?;
         let binarize_threshold = binarize_threshold(args.brz, peak);
         let settings = RetinexSettings::new(args.sigmas, args.lower_thr, args.upper_thr, peak);
-        let retinex_blurs = RetinexBlurs::new(&client, &settings);
+        let retinex_blurs = RetinexBlurs::new(&client, &settings).map_err(|error| gpu_error(NAME, error))?;
 
         Ok(Box::new(RetinexMask {
             client,

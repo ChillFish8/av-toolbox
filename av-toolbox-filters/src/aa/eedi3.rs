@@ -25,12 +25,13 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
     FrameFormat,
+    GpuClient,
+    GpuError,
     Offered,
     OutputFormats,
     PlaneBuffer,
@@ -46,6 +47,7 @@ use crate::aa::direction::{Direction, FieldPass, checked_dimensions, missing_pla
 use crate::bits::bits_of;
 use crate::checks::between_u32;
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -60,7 +62,6 @@ use crate::masked::{
 use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "aa/eedi3";
 
@@ -458,28 +459,34 @@ impl FilterDefinition for Eedi3 {
 
 /// One EEDI3 field pass, reading `clips` beside its input.
 pub(crate) struct Eedi3FieldPass<'a> {
-    pub(crate) client: &'a Client,
+    pub(crate) client: &'a GpuClient,
     pub(crate) settings: Eedi3Settings,
     pub(crate) clips: Eedi3DeviceClips<'a>,
 }
 
 impl FieldPass for Eedi3FieldPass<'_> {
-    fn run(&self, context: &FrameContext, input: DevicePlane<'_>, output: DevicePlane<'_>, offset: u32) {
+    fn run(
+        &self,
+        context: &FrameContext,
+        input: DevicePlane<'_>,
+        output: DevicePlane<'_>,
+        offset: u32,
+    ) -> Result<(), GpuError> {
         let mdis = self.settings.mdis();
         let buffers = FieldScratch::new(context, input.width(), input.height(), mdis);
         let scratch = buffers.scratch();
 
-        let sizing = Sizing(context);
         eedi3_field(
             self.client,
-            &sizing,
             input,
             output,
             scratch,
             offset,
             &self.settings,
             self.clips,
-        );
+        )?;
+
+        Ok(())
     }
 
     fn run_both(
@@ -488,13 +495,12 @@ impl FieldPass for Eedi3FieldPass<'_> {
         input: DevicePlane<'_>,
         even_output: DevicePlane<'_>,
         odd_output: DevicePlane<'_>,
-    ) {
+    ) -> Result<(), GpuError> {
         // Only the persistent check gains from both passes at once, so the others take one scratch in turn.
         let planned = eedi3_planned_check(self.client, &self.settings, input.width());
         if planned != Eedi3Check::Persistent {
-            self.run(context, input, even_output, 0);
-            self.run(context, input, odd_output, 1);
-            return;
+            self.run(context, input, even_output, 0)?;
+            return self.run(context, input, odd_output, 1);
         }
 
         let mdis = self.settings.mdis();
@@ -503,16 +509,9 @@ impl FieldPass for Eedi3FieldPass<'_> {
         let outputs = [even_output, odd_output];
         let scratches = [even_buffers.scratch(), odd_buffers.scratch()];
 
-        let sizing = Sizing(context);
-        eedi3_fields(
-            self.client,
-            &sizing,
-            input,
-            outputs,
-            scratches,
-            &self.settings,
-            self.clips,
-        );
+        eedi3_fields(self.client, input, outputs, scratches, &self.settings, self.clips)?;
+
+        Ok(())
     }
 }
 
@@ -538,17 +537,17 @@ impl FieldScratch {
 
     fn scratch(&self) -> Eedi3Scratch<'_> {
         Eedi3Scratch {
-            rebuilt: self.rebuilt.handle(),
-            directions: self.directions.handle(),
-            backpointers: self.backpointers.handle(),
-            lenders: self.lenders.handle(),
+            rebuilt: self.rebuilt.gpu_buffer(),
+            directions: self.directions.gpu_buffer(),
+            backpointers: self.backpointers.gpu_buffer(),
+            lenders: self.lenders.gpu_buffer(),
         }
     }
 }
 
 /// Runs `aa/eedi3` on every selected plane of a frame.
 struct Antialiaser {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     direction: Direction,
     settings: Eedi3Settings,
@@ -568,9 +567,8 @@ impl PlaneFilter for Antialiaser {
             clips: Eedi3DeviceClips::default(),
         };
 
-        run_direction(&self.client, context, &pass, &pass, input, output, self.direction);
-
-        Ok(())
+        run_direction(&self.client, context, &pass, &pass, input, output, self.direction)
+            .map_err(|error| gpu_error(STAGE, error))
     }
 }
 

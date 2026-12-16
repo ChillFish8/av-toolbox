@@ -17,6 +17,7 @@ pub(super) struct SourceRegion {
     pub(super) runner: RegionRunner,
     pub(super) context: FrameContext,
     pub(super) budget: Arc<FrameBudget>,
+    pub(super) step_headroom: usize,
     pub(super) exhausted: Arc<AtomicBool>,
     pub(super) downstream: Vec<DownstreamLink>,
 }

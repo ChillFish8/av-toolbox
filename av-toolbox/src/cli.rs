@@ -27,7 +27,7 @@ pub(crate) struct Args {
     ///
     /// The first backend that starts is used. If none do, the program exits with an error.
     ///
-    /// The list is comma-separated, for example `cuda,vulkan`.
+    /// The list is comma-separated, for example `metal,vulkan`.
     #[arg(
         short = 'A',
         long,
@@ -42,7 +42,7 @@ pub(crate) struct Args {
     ///
     /// `default` lets the backend pick.
     ///
-    /// `discrete[:N]` picks the Nth discrete GPU (default 0). Works on CUDA, ROCm, Vulkan and Metal.
+    /// `discrete[:N]` picks the Nth discrete GPU (default 0). Works on Vulkan and Metal.
     /// Metal counts discrete GPUs first and then integrated ones, so on Apple Silicon `discrete:0`
     /// is the built-in GPU.
     ///
@@ -55,7 +55,7 @@ pub(crate) struct Args {
     #[arg(short, long, env = "AVTB_DEVICE", default_value = "default", global = true)]
     pub(crate) device: Device,
 
-    /// How the av-denoise stages pick between their candidate kernels.
+    /// How tunable GPU stages (av-denoise and CNN filters) pick between their candidate kernels.
     ///
     /// `auto` times the candidates of any kernel without a stored result and stores the fastest.
     ///

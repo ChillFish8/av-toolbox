@@ -2,19 +2,19 @@ use av_toolbox_core::StageError;
 use av_toolbox_cubek::DevicePlane;
 use av_toolbox_gpu::{
     Channel,
-    Client,
     Frame,
     FrameContext,
     FrameError,
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Plane,
 };
 
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 /// Filters one plane at a time, in f32 code values.
 pub(crate) trait PlaneFilter {
@@ -55,7 +55,7 @@ impl Planewise {
     /// The rest are shared when they are already stored as the output's sample, and converted when not.
     pub(crate) fn run<F: PlaneFilter>(
         &self,
-        client: &Client,
+        client: &GpuClient,
         context: &FrameContext,
         frame: Frame,
         filter: &F,
@@ -95,7 +95,7 @@ impl Planewise {
     /// Stores `source` as the output's sample, through `filter` when there is one.
     fn output_plane(
         &self,
-        client: &Client,
+        client: &GpuClient,
         context: &FrameContext,
         source: &Plane,
         plane_index: usize,
@@ -103,7 +103,6 @@ impl Planewise {
         filter: Option<&impl PlaneFilter>,
     ) -> Result<Plane, StageError> {
         let (width, height) = source.dimensions();
-        let sizing = Sizing(context);
         let plane_format = FrameFormat {
             width,
             height,
@@ -116,33 +115,30 @@ impl Planewise {
             return Err(missing_channel(self.stage, Channel::Y));
         };
 
-        let source_handle = source.buffer().handle();
-        let target_handle = output.buffer().handle();
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let source_plane = unsafe { DevicePlane::new(source_handle, width, height) };
-
-        // Safety: a frame's plane holds exactly `width * height` samples of its sample format.
-        let target_plane = unsafe { DevicePlane::new(target_handle, width, height) };
+        let source_plane = DevicePlane::from_plane(source);
+        let target_plane = DevicePlane::from_plane(output);
 
         let channel = self.format.channels()[plane_index];
 
         let Some(filter) = filter else {
             self.codes
-                .convert(client, &sizing, source_plane, target_plane, channel);
+                .convert(client, source_plane, target_plane, channel)
+                .map_err(|error| gpu_error(self.stage, error))?;
             return Ok(output.clone());
         };
 
         let input_values = Scratch::new::<f32>(context, width, height);
         let input_plane = input_values.plane();
         self.codes
-            .widen(client, &sizing, source_plane, input_plane, channel);
+            .widen(client, source_plane, input_plane, channel)
+            .map_err(|error| gpu_error(self.stage, error))?;
 
         let output_values = Scratch::new::<f32>(context, width, height);
         let output_plane = output_values.plane();
         filter.filter(context, plane_index, input_plane, output_plane)?;
         self.codes
-            .store(client, &sizing, output_plane, target_plane, channel);
+            .store(client, output_plane, target_plane, channel)
+            .map_err(|error| gpu_error(self.stage, error))?;
 
         Ok(output.clone())
     }

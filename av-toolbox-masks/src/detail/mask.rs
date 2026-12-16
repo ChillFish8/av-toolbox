@@ -12,8 +12,6 @@ use av_toolbox_core::{
     StreamType,
 };
 use av_toolbox_cubek::blur::{BlurPlanes, Gaussian};
-use av_toolbox_cubek::edges::{EdgeLimits, Operator, binarize, edges};
-use av_toolbox_cubek::neighbourhood::NeighbourPlanes;
 use av_toolbox_cubek::rgvs::{GrainBorder, RemoveGrainMode, RemoveGrainPlanes, remove_grain};
 use av_toolbox_gpu::{
     BuildContext,
@@ -21,20 +19,21 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
     Mask as GpuMask,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
 };
-use cubecl::prelude::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{join_maximum, range};
+use super::{kirsch_binarize_join, range};
+use crate::dispatch::gpu_error;
 use crate::gauss::gaussian_for;
 use crate::luma::{Luma, accepts_luma, load_luma_code_values, produces_luma_mask, store_mask};
-use crate::sizing::{Scratch, Sizing, mask_plane};
+use crate::sizing::{Scratch, mask_plane};
 
 const NAME: &str = "detail/mask";
 
@@ -102,7 +101,7 @@ fn no_frame() -> StageError {
 }
 
 struct DetailMasker {
-    client: Client,
+    client: GpuClient,
     luma: Luma,
     blur: Option<Gaussian>,
     radius: u32,
@@ -117,14 +116,13 @@ impl Mask for DetailMasker {
         let frame = inputs.take_frame(0).ok_or_else(no_frame)?;
 
         let context = &*context;
-        let sizing = Sizing(context);
         let width = self.luma.width;
         let height = self.luma.height;
         let peak = self.luma.peak();
 
         let luma_scratch = Scratch::new::<f32>(context, width, height);
         let luma_plane = luma_scratch.plane();
-        load_luma_code_values(&self.client, &sizing, NAME, &frame, &self.luma, luma_plane)?;
+        load_luma_code_values(&self.client, NAME, &frame, &self.luma, luma_plane)?;
 
         let first_scratch = Scratch::new::<f32>(context, width, height);
         let second_scratch = Scratch::new::<f32>(context, width, height);
@@ -142,7 +140,9 @@ impl Mask for DetailMasker {
                 scratch: first_plane,
                 output: output_scratch.plane(),
             };
-            gaussian.apply(&self.client, &sizing, blur_planes);
+            gaussian
+                .apply(&self.client, blur_planes)
+                .map_err(|error| gpu_error(NAME, error))?;
 
             blurred_scratch = Some(output_scratch);
         }
@@ -154,38 +154,24 @@ impl Mask for DetailMasker {
 
         range(
             &self.client,
-            &sizing,
             base_plane,
             first_plane,
             second_plane,
             third_plane,
             self.radius,
-        );
-        let range_planes = NeighbourPlanes {
-            input: third_plane,
-            output: first_plane,
-        };
-        binarize(&self.client, &sizing, range_planes, self.range_threshold, peak);
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
-        let open_limits = EdgeLimits::open(peak);
-        let kirsch_planes = NeighbourPlanes {
-            input: base_plane,
-            output: second_plane,
-        };
-        edges(
+        kirsch_binarize_join(
             &self.client,
-            &sizing,
-            kirsch_planes,
-            Operator::Kirsch,
-            open_limits,
-        );
-        let edge_planes = NeighbourPlanes {
-            input: second_plane,
-            output: third_plane,
-        };
-        binarize(&self.client, &sizing, edge_planes, self.edge_threshold, peak);
-
-        join_maximum(&self.client, &sizing, first_plane, third_plane, second_plane);
+            base_plane,
+            third_plane,
+            second_plane,
+            self.range_threshold,
+            self.edge_threshold,
+            peak,
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         let smooth_planes = RemoveGrainPlanes {
             input: second_plane,
@@ -193,28 +179,28 @@ impl Mask for DetailMasker {
         };
         remove_grain(
             &self.client,
-            &sizing,
             smooth_planes,
             RemoveGrainMode::TwentyTwo,
             GrainBorder::Reflect,
-        );
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
         let clean_planes = RemoveGrainPlanes {
             input: first_plane,
             output: third_plane,
         };
         remove_grain(
             &self.client,
-            &sizing,
             clean_planes,
             RemoveGrainMode::Eleven,
             GrainBorder::Reflect,
-        );
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         let meta = frame.meta().clone();
         let format = self.luma.mask_format();
         let output = context.alloc_mask(&format, meta);
         let output_plane = mask_plane(&output);
-        store_mask(&self.client, &sizing, third_plane, output_plane, peak);
+        store_mask(&self.client, third_plane, output_plane, peak).map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }
@@ -284,7 +270,11 @@ impl MaskDefinition for DetailMask {
         let client = context.client().clone();
         let peak = luma.peak();
 
-        let blur = args.sigma.map(|sigma| gaussian_for(&client, sigma));
+        let blur = args
+            .sigma
+            .map(|sigma| gaussian_for(&client, sigma))
+            .transpose()
+            .map_err(|error| gpu_error(NAME, error))?;
         let range_threshold = (args.brz_mm * peak).round();
         let edge_threshold = (args.brz_ed * peak).round();
 

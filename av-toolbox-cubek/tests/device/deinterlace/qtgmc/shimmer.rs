@@ -3,7 +3,7 @@ use av_toolbox_cubek::testing::{assert_plane_within, qtgmc_fixture, reference_sh
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use super::{FIXTURE_TOLERANCE, assert_fixture_within, codes};
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// One plane repaired by `shimmer` on the device.
 struct ShimmerRun {
@@ -19,7 +19,6 @@ impl BuildTask for ShimmerRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let bytes = self.input.len() * size_of::<f32>();
 
         let input = upload_f32(client, &self.input);
@@ -39,9 +38,7 @@ impl BuildTask for ShimmerRun {
             negative_choke: plane(&negative_choke, self.width, self.height),
             output: plane(&output, self.width, self.height),
         };
-        shimmer(client, &sizing, planes, self.bits);
-
-        cubecl::future::block_on(client.sync()).expect("the device should finish");
+        shimmer(client, planes, self.bits).expect("shimmer should dispatch");
 
         read_f32(client, &output)
     }

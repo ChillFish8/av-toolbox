@@ -1,9 +1,28 @@
-use av_toolbox_core::{AnyDemand, Granularity, PipelineRegistry, PreparedStage, Residency};
+use av_toolbox_core::{
+    AnyDemand,
+    Crossing,
+    Granularity,
+    PipelineRegistry,
+    PreparedStage,
+    Residency,
+    StageKind,
+};
 use av_toolbox_gpu::ChunkRoute;
 
 use crate::diagnostic::stage_path;
 use crate::graph::{CompiledGraph, Node, NodeId, NodeRole};
 use crate::{Diagnostic, DiagnosticCode, Diagnostics};
+
+const MAX_REQUESTED_QUEUES: usize = 16;
+
+/// Pre-open estimate of how many compute queues a graph can use.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct QueueEstimate {
+    /// Queues to request when opening the backend, or `0` for the single-queue default.
+    pub requested_queues: u32,
+    /// Independent GPU region heads whose stages can widen past one worker.
+    pub widenable_gpu_heads: usize,
+}
 
 /// A region's position in the plan.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
@@ -235,6 +254,8 @@ pub fn plan(graph: &CompiledGraph, registry: &PipelineRegistry) -> Result<Execut
         planner.decide(*id);
     }
 
+    planner.promote_uploads();
+
     // A region with more than one exit always yields a node not sealed before, so the loop ends.
     loop {
         planner.place_regions();
@@ -359,6 +380,35 @@ impl Planner<'_> {
 
     fn width_of(&self, id: NodeId) -> usize {
         self.nodes[id.index()].as_ref().map(NodePlan::width).unwrap_or(1)
+    }
+
+    /// Pulls a sole-consumer upload into its consumer's widened region when the consumer reads
+    /// only from that upload.
+    fn promote_uploads(&mut self) {
+        for &id in self.graph.order() {
+            let node = self.graph.node(id);
+            if *node.role() != NodeRole::Crossing(Crossing::Upload) {
+                continue;
+            }
+
+            let Some(consumer_id) = sole_upload_consumer(self.graph, id) else {
+                continue;
+            };
+
+            if runs_alone(self.graph.node(consumer_id), &self.prepared) {
+                continue;
+            }
+
+            let consumer_width = self.width_of(consumer_id);
+            let current_width = self.width_of(id);
+            if consumer_width > 1
+                && consumer_width != current_width
+                && let Some(plan) = self.nodes[id.index()].as_mut()
+            {
+                plan.width = consumer_width;
+                plan.narrowed = None;
+            }
+        }
     }
 
     /// Places every node into a region from scratch, in topological order.
@@ -734,4 +784,160 @@ fn clamp_to_granularity(
     }
 
     (1, Some(Narrowed::Granularity))
+}
+
+/// The single consumer of `upload` when every input of that consumer comes from `upload`.
+fn sole_upload_consumer(graph: &CompiledGraph, upload: NodeId) -> Option<NodeId> {
+    let consumers = graph.node(upload).consumers();
+    let first = *consumers.first()?;
+    if !consumers.iter().all(|&consumer| consumer == first) {
+        return None;
+    }
+
+    let all_from_upload = graph
+        .node(first)
+        .inputs()
+        .iter()
+        .all(|edge| edge.source() == upload);
+    all_from_upload.then_some(first)
+}
+
+fn follow_inputs(node: &Node, authority: Option<usize>, sides: &[Residency]) -> Residency {
+    let by_authority = authority.and_then(|slot| node.inputs().iter().find(|edge| edge.slot() == slot));
+    let edge = by_authority.or_else(|| node.inputs().first());
+
+    edge.map(|edge| sides[edge.source().index()])
+        .unwrap_or(Residency::Device)
+}
+
+impl CompiledGraph {
+    /// Estimates how many independent compute queues this graph can use before a device is opened.
+    pub fn queue_estimate(&self, registry: &PipelineRegistry) -> QueueEstimate {
+        let mut diagnostics = Diagnostics::new();
+        let prepared = self.prepare_stages(registry, &mut diagnostics);
+
+        let mut sides = vec![Residency::Device; self.len()];
+        let mut widths = vec![1usize; self.len()];
+        let mut gpu_head: Vec<Option<NodeId>> = vec![None; self.len()];
+        let mut total_slots = 0usize;
+        let mut widenable_gpu_heads = 0usize;
+
+        for &id in self.order() {
+            let node = self.node(id);
+            let stage = prepared[id.index()].as_ref();
+
+            let side = match (node.role(), stage) {
+                (NodeRole::Crossing(crossing), _) => crossing.to_side(),
+                (_, Some(stage)) => match stage.residency() {
+                    Residency::Either => follow_inputs(node, stage.chunk_authority(), &sides),
+                    fixed => fixed,
+                },
+                (NodeRole::Provider(placement), None) => {
+                    let registered = registry.provider_side(placement.kind).unwrap_or(placement.side);
+                    match registered {
+                        Residency::Either => follow_inputs(node, None, &sides),
+                        fixed => fixed,
+                    }
+                },
+                (_, None) => match node.kind() {
+                    StageKind::Filter | StageKind::Mask => Residency::Device,
+                    StageKind::Source | StageKind::Provider | StageKind::Crossing | StageKind::Sink => {
+                        Residency::Host
+                    },
+                },
+            };
+            sides[id.index()] = side;
+
+            let can_widen = match stage {
+                Some(stage) => stage.parallelism().granularity() != Granularity::Stream,
+                None => matches!(node.kind(), StageKind::Filter | StageKind::Mask),
+            };
+
+            let width = if !can_widen {
+                1
+            } else if let Some(workers) = node.workers() {
+                workers.max(1)
+            } else if let Some(suggested) = stage
+                .and_then(PreparedStage::suggested_workers)
+                .filter(|w| *w > 0)
+            {
+                suggested
+            } else {
+                inherited_width(node, &widths)
+            };
+            widths[id.index()] = width;
+
+            if side == Residency::Host || *node.role() == NodeRole::Crossing(Crossing::Upload) {
+                continue;
+            }
+
+            if let Some(head) = joined_gpu_head(self, node, &prepared, &sides, &widths, &gpu_head) {
+                gpu_head[id.index()] = Some(head);
+            } else {
+                gpu_head[id.index()] = Some(id);
+                total_slots = total_slots.saturating_add(width);
+                if can_widen {
+                    widenable_gpu_heads += 1;
+                }
+            }
+        }
+
+        let requested_queues = if total_slots <= 1 {
+            0
+        } else {
+            total_slots.min(MAX_REQUESTED_QUEUES) as u32
+        };
+
+        QueueEstimate {
+            requested_queues,
+            widenable_gpu_heads,
+        }
+    }
+}
+
+fn inherited_width(node: &Node, widths: &[usize]) -> usize {
+    let inputs = node.inputs();
+    let Some(first) = inputs.first() else {
+        return 1;
+    };
+
+    let leading = widths[first.source().index()];
+    let agrees = inputs.iter().all(|edge| widths[edge.source().index()] == leading);
+    if agrees { leading } else { 1 }
+}
+
+fn joined_gpu_head(
+    graph: &CompiledGraph,
+    node: &Node,
+    prepared: &[Option<PreparedStage>],
+    sides: &[Residency],
+    widths: &[usize],
+    gpu_head: &[Option<NodeId>],
+) -> Option<NodeId> {
+    if runs_alone(node, prepared) || node.inputs().is_empty() {
+        return None;
+    }
+
+    let width = widths[node.id().index()];
+    let mut shared_head: Option<NodeId> = None;
+
+    for edge in node.inputs() {
+        let source = edge.source();
+        if sides[source.index()] != Residency::Device {
+            return None;
+        }
+
+        if runs_alone(graph.node(source), prepared) || widths[source.index()] != width {
+            return None;
+        }
+
+        let head = gpu_head[source.index()]?;
+        match shared_head {
+            Some(existing) if existing != head => return None,
+            Some(_) => {},
+            None => shared_head = Some(head),
+        }
+    }
+
+    shared_head
 }

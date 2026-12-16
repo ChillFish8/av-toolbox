@@ -1,78 +1,68 @@
 mod add;
 mod direct;
 mod strided;
-mod tune;
 mod winograd;
 
 #[cfg(test)]
 mod tests;
 
-use cubecl::ir::DeviceProperties;
-use cubecl::prelude::Client;
-use cubecl::server::Handle;
+use av_toolbox_gpu::tune::{ErrorBound, Families, FamilyId, Fidelity, FlatFamily, SiteCandidate};
+use av_toolbox_gpu::{GpuBuffer, GpuClient, KernelEntry};
 
-use self::add::add_maps;
-pub use self::direct::{DirectVariant, WeightStaging};
-use self::direct::{WRITE_WIDTH, check_variant, run_direct};
+pub use self::add::add_in_place;
+#[cfg(feature = "vulkan")]
+pub(crate) use self::direct::{
+    coop_halo_128x64_entry,
+    coop_halo_256x64_entry,
+    coop_igemm_64x64_entry,
+    coop_igemm_128x64_entry,
+    coop_igemm_entry,
+    coop_mat_subgroup_width,
+    winograd_coop_entry,
+};
+pub(crate) use self::direct::{dispatch_body_conv, dispatch_body_conv_spec, epilogue_flags};
+pub use self::direct::{run_gemm, supports_coop_mat_16};
+pub use self::strided::{Stride, StridedLayer, run_strided};
 #[cfg(any(test, feature = "test-support"))]
-pub use self::direct::{direct_variants, offered_plane_width};
-pub use self::strided::{Stride, StridedLayer, StridedVariant, run_strided, strided_variant};
-pub(crate) use self::tune::takes_tuner;
-pub use self::tune::{Epilogue, Kernels, offered_candidates, run_tuned};
-#[cfg(any(test, feature = "test-support"))]
-pub use self::tune::{TunedRun, fixed_candidate};
-pub use self::winograd::WinogradVariant;
-pub(crate) use self::winograd::transform_values;
-use self::winograd::{POSITIONS, run_winograd};
-#[cfg(any(test, feature = "test-support"))]
-pub use self::winograd::{transform_input, winograd_variants};
-use crate::cnn::convolution::{Operands, launch_fused_convolution};
+pub use self::winograd::transform_input;
+use self::winograd::{POSITIONS, run_winograd, run_winograd_coop};
+pub(crate) use self::winograd::{WinogradScratch, transform_values};
 use crate::cnn::{Activation, CnnError, ConvLayer, Finish, Precision, Region};
+use crate::shaders::cnn as shaders;
 
-/// One body convolution of f16 NHWC maps, with its bias and what it applies as it writes.
-///
-/// The weights are laid out by output channel, row, column and input channel, and the bias, if any, is in
-/// f16. The output is the convolution plus the bias, through `activation`, plus `residual` and then `skip`
-/// if given.
-///
-/// `transformed` holds the layer's Winograd weights, by position, output channel and input channel.
-/// `winograd` is whether the layer is offered the Winograd candidates.
+/// One 3x3 body convolution over NHWC maps, with its bias and fused epilogue.
 #[derive(Clone, Copy)]
 pub struct BodyConvolution<'a> {
-    pub input: &'a Handle,
-    pub weights: &'a Handle,
-    pub transformed: Option<&'a Handle>,
+    pub input: &'a GpuBuffer,
+    pub weights: &'a GpuBuffer,
+    pub transformed: Option<&'a GpuBuffer>,
+    pub packed_weights: Option<&'a GpuBuffer>,
     pub winograd: bool,
-    pub bias: Option<&'a Handle>,
-    pub residual: Option<&'a Handle>,
-    pub skip: Option<&'a Handle>,
+    pub bias: Option<&'a GpuBuffer>,
+    pub residual: Option<&'a GpuBuffer>,
+    pub skip: Option<&'a GpuBuffer>,
     pub activation: Activation,
-    pub output: &'a Handle,
+    pub output: &'a GpuBuffer,
     pub width: u32,
     pub height: u32,
     pub features: u32,
+    pub precision: Precision,
 }
 
 impl<'a> BodyConvolution<'a> {
-    /// `layer` over the maps of `region`, applying `finish`.
-    ///
-    /// Panics if the layer's maps are not f16.
+    /// Builds a body convolution for `layer` over `region`, applying `finish`.
     pub fn of_conv(
         layer: &'a ConvLayer,
-        input: &'a Handle,
-        output: &'a Handle,
+        input: &'a GpuBuffer,
+        output: &'a GpuBuffer,
         region: Region,
         finish: Finish<'a>,
     ) -> Self {
-        assert!(
-            layer.precision == Precision::F16,
-            "the body convolutions run on f16 maps"
-        );
-
         Self {
             input,
             weights: &layer.weights,
             transformed: layer.transformed.as_ref(),
+            packed_weights: layer.packed_weights.as_ref(),
             winograd: layer.winograd,
             bias: layer.bias.as_ref(),
             residual: finish.residual,
@@ -82,207 +72,447 @@ impl<'a> BodyConvolution<'a> {
             width: region.width,
             height: region.height,
             features: layer.features,
+            precision: layer.precision,
         }
     }
 
-    fn region(&self) -> Region {
-        Region {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }
-    }
-
-    fn finish(&self) -> Finish<'a> {
-        Finish {
-            activation: self.activation,
-            residual: self.residual,
-            skip: self.skip,
-        }
-    }
-
-    /// Asserts that every buffer holds what the convolution reads or writes through it, and that the output
-    /// is not the input, the residual or the skip.
-    fn check(&self) {
-        let half = size_of::<half::f16>() as u64;
+    /// Asserts that every buffer holds what the convolution reads or writes and that output is distinct.
+    pub(crate) fn check(&self) {
+        let elem = self.precision.bytes() as u64;
         let features = u64::from(self.features);
-        let map_bytes = u64::from(self.width) * u64::from(self.height) * features * half;
-        let weight_bytes = features * 9 * features * half;
-        let bias_bytes = features * half;
+        let map_bytes = u64::from(self.width) * u64::from(self.height) * features * elem;
+        let weight_bytes = features * 9 * features * elem;
+        let bias_bytes = features * elem;
 
         assert!(
-            self.features.is_multiple_of(16),
-            "the features are not a multiple of 16"
-        );
-        assert!(
-            self.input.size_in_used() >= map_bytes,
+            self.input.bytes() >= map_bytes,
             "the input is smaller than the maps"
         );
         assert!(
-            self.output.size_in_used() >= map_bytes,
+            self.output.bytes() >= map_bytes,
             "the output is smaller than the maps"
         );
         assert!(
-            self.weights.size_in_used() >= weight_bytes,
+            self.weights.bytes() >= weight_bytes,
             "the weights are smaller than the layer's"
         );
 
         if let Some(bias) = self.bias {
             assert!(
-                bias.size_in_used() >= bias_bytes,
+                bias.bytes() >= bias_bytes,
                 "the bias is smaller than the features"
             );
         }
 
-        assert!(!same_buffer(self.input, self.output), "the output is the input");
+        assert!(!std::ptr::eq(self.input, self.output), "the output is the input");
 
         if let Some(transformed) = self.transformed {
+            let half = size_of::<half::f16>() as u64;
             assert!(
-                transformed.size_in_used() >= u64::from(POSITIONS) * features * features * half,
+                transformed.bytes() >= u64::from(POSITIONS) * features * features * half,
                 "the transformed weights are smaller than the layer's"
+            );
+        }
+
+        if let Some(packed) = self.packed_weights {
+            let half = size_of::<half::f16>() as u64;
+            let k_chunks = u64::from(self.features.div_ceil(16));
+            let oc_tiles = u64::from(self.features.div_ceil(64) * 4);
+            let required_packed_bytes = k_chunks * 9 * oc_tiles * 16 * 16 * half;
+            assert!(
+                packed.bytes() >= required_packed_bytes,
+                "the packed weights are smaller than the layer's"
             );
         }
 
         if let Some(residual) = self.residual {
             assert!(
-                residual.size_in_used() >= map_bytes,
+                residual.bytes() >= map_bytes,
                 "the residual is smaller than the maps"
             );
-            assert!(!same_buffer(residual, self.output), "the output is the residual");
+            assert!(!std::ptr::eq(residual, self.output), "the output is the residual");
         }
 
         if let Some(skip) = self.skip {
-            assert!(
-                skip.size_in_used() >= map_bytes,
-                "the skip is smaller than the maps"
-            );
-            assert!(!same_buffer(skip, self.output), "the output is the skip");
+            assert!(skip.bytes() >= map_bytes, "the skip is smaller than the maps");
+            assert!(!std::ptr::eq(skip, self.output), "the output is the skip");
         }
     }
 }
 
-/// Whether `first` and `second` are the same handle. Two handles to one buffer are not caught.
-fn same_buffer(first: &Handle, second: &Handle) -> bool {
-    std::ptr::eq(first, second)
-}
-
-/// A kernel that can run a body convolution.
+/// A native `rust-gpu` kernel candidate that can execute a 3x3 body convolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Candidate {
-    /// The direct implicit-GEMM convolution on cooperative matrices.
-    Direct(DirectVariant),
-    /// Winograd F(2x2, 3x3) on cooperative matrices, for layers offered Winograd.
-    Winograd(WinogradVariant),
-    /// `cubek-convolution` with the epilogue applied as it writes.
-    FusedCubek,
+    /// Tiled 32x32 shared-memory implicit-GEMM (baseline, legal on every device).
+    TiledGemm32x32,
+    /// Tiled 32x64 shared-memory implicit-GEMM.
+    TiledGemm32x64,
+    /// Tiled 64x64 shared-memory implicit-GEMM.
+    TiledGemm64x64,
+    /// Direct spatial-tiled 3x3 convolution.
+    Direct3x3,
+    /// Fused Winograd F(2x2, 3x3) for f16 layers with transformed weights.
+    Winograd,
+    /// Vulkan `CooperativeMatrixKHR` decoupled Winograd F(2x2, 3x3) for f16 layers.
+    WinogradCoop,
+    /// Vulkan `CooperativeMatrixKHR` 16x16x16 f16 implicit-GEMM.
+    CoopMat16x16,
+    /// Vulkan `CooperativeMatrixKHR` multi-wave 64x64 f16 implicit-GEMM.
+    CoopMat64x64,
+    /// Vulkan `CooperativeMatrixKHR` 8-wave 128x64 f16 implicit-GEMM.
+    CoopMat128x64,
+    /// Vulkan `CooperativeMatrixKHR` 8-wave 128x64 f16 Halo-LDS direct 3x3 convolution.
+    CoopMatHalo128x64,
+    /// Vulkan `CooperativeMatrixKHR` 8-wave 256x64 f16 Halo-LDS direct 3x3 convolution.
+    CoopMatHalo256x64,
 }
 
 impl Candidate {
-    /// A short name that tells every candidate apart.
-    pub fn name(&self) -> String {
-        let variant = match self {
-            Candidate::Direct(variant) => variant,
-            Candidate::Winograd(variant) => return winograd_name(variant),
-            Candidate::FusedCubek => return "fused-cubek".to_string(),
-        };
-
-        let staging = match variant.weights {
-            WeightStaging::Global => "global",
-            WeightStaging::Single => "single",
-            WeightStaging::Double => "double",
-        };
-
-        let chunk = match variant.input_chunk {
-            Some(channels) => format!("-chunk{channels}"),
-            None => String::new(),
-        };
-
-        format!(
-            "direct-{}x{}-groups{}-planes{}x{}-{staging}{chunk}-width{}",
-            variant.rows,
-            variant.columns,
-            variant.channel_groups,
-            variant.planes_m,
-            variant.planes_n,
-            variant.plane_width,
-        )
+    /// Stable short name used in tuning stores and diagnostics.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TiledGemm32x32 => "tiled-gemm-32x32",
+            Self::TiledGemm32x64 => "tiled-gemm-32x64",
+            Self::TiledGemm64x64 => "tiled-gemm-64x64",
+            Self::Direct3x3 => "direct-3x3",
+            Self::Winograd => "winograd-f2x2",
+            Self::WinogradCoop => "winograd-coop-f2x2",
+            Self::CoopMat16x16 => "coop-mat-16x16",
+            Self::CoopMat64x64 => "coop-mat-64x64",
+            Self::CoopMat128x64 => "coop-mat-128x64",
+            Self::CoopMatHalo128x64 => "coop-mat-halo-128x64",
+            Self::CoopMatHalo256x64 => "coop-mat-halo-256x64",
+        }
     }
 
-    /// Whether a device with `properties` can run this candidate on maps of `features` channels, as far as
-    /// is known before it launches.
-    pub(crate) fn check(&self, properties: &DeviceProperties, features: u32) -> Result<(), String> {
+    /// Whether this candidate has a compiled kernel entry supported on `client` at `precision`.
+    pub fn is_supported(self, client: &GpuClient, precision: Precision) -> bool {
+        self.entry(client, precision).is_some()
+    }
+
+    /// Resolves the compiled [KernelEntry] for this candidate at `precision`, if legal on `client`.
+    pub(crate) fn entry(self, client: &GpuClient, precision: Precision) -> Option<&'static KernelEntry> {
+        match (self, precision) {
+            (Self::TiledGemm32x32, Precision::F32) => Some(&shaders::CNN_IGEMM_32X32_F32),
+            (Self::TiledGemm32x32, Precision::F16) => Some(&shaders::CNN_IGEMM_32X32_F16),
+            (Self::TiledGemm32x64, Precision::F32) => Some(&shaders::CNN_IGEMM_32X64_F32),
+            (Self::TiledGemm32x64, Precision::F16) => Some(&shaders::CNN_IGEMM_32X64_F16),
+            (Self::TiledGemm64x64, Precision::F32) => Some(&shaders::CNN_IGEMM_64X64_F32),
+            (Self::TiledGemm64x64, Precision::F16) => Some(&shaders::CNN_IGEMM_64X64_F16),
+            (Self::Direct3x3, Precision::F32) => Some(&shaders::CNN_DIRECT_3X3_F32),
+            (Self::Direct3x3, Precision::F16) => Some(&shaders::CNN_DIRECT_3X3_F16),
+            (Self::Winograd, Precision::F16) => Some(&shaders::CNN_WINOGRAD_FUSED_F16),
+            (Self::Winograd, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::WinogradCoop, Precision::F16) => winograd_coop_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::WinogradCoop, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::WinogradCoop, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMat16x16, Precision::F16) => coop_igemm_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMat16x16, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMat16x16, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMat64x64, Precision::F16) => coop_igemm_64x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMat64x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMat64x64, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMat128x64, Precision::F16) => coop_igemm_128x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMat128x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMat128x64, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMatHalo128x64, Precision::F16) => coop_halo_128x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMatHalo128x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMatHalo128x64, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMatHalo256x64, Precision::F16) => coop_halo_256x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMatHalo256x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMatHalo256x64, Precision::F32) => None,
+        }
+    }
+
+    /// Bytes of workgroup shared memory allocated by this candidate.
+    pub(crate) fn shared_bytes(self) -> usize {
         match self {
-            Candidate::Direct(variant) => check_variant(properties, variant, features),
-            Candidate::Winograd(variant) => winograd::check_variant(properties, variant, features),
-            Candidate::FusedCubek => Ok(()),
+            Self::TiledGemm32x32 => (32 * 16 + 16 * 32) * size_of::<f32>() + 128 * size_of::<i32>(),
+            Self::TiledGemm32x64 => (32 * 16 + 16 * 64) * size_of::<f32>() + 128 * size_of::<i32>(),
+            Self::TiledGemm64x64 => (64 * 16 + 16 * 64) * size_of::<f32>() + 128 * size_of::<i32>(),
+            Self::Direct3x3 => (36 * 16 + 16 * 16) * size_of::<f32>(),
+            Self::Winograd => (100 * 16 + 16 * 16 + 16 * 16) * size_of::<f32>(),
+            Self::WinogradCoop => (4 * 64 * 10 + 2 * 64 * 10) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
+            Self::CoopMat16x16 => 256 * size_of::<half::f16>() * 2 + 256 * size_of::<f32>(),
+            Self::CoopMat64x64 => (2 * 64 * 10 * 2) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
+            Self::CoopMat128x64 => {
+                (2 * 128 * 10 + 2 * 64 * 10) * size_of::<u32>() + 8 * 256 * size_of::<f32>()
+            },
+            Self::CoopMatHalo128x64 => 180 * 12 * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
+            Self::CoopMatHalo256x64 => 324 * 8 * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
         }
     }
 }
 
-fn winograd_name(variant: &WinogradVariant) -> String {
-    format!(
-        "winograd-{}x{}-planes{}x{}-width{}",
-        variant.tile_rows, variant.tile_columns, variant.planes_m, variant.planes_n, variant.plane_width,
-    )
+impl SiteCandidate for Candidate {
+    const SITE: &'static str = "cnn_conv3x3";
+    const ALL: &'static [Self] = &[
+        Self::TiledGemm32x32,
+        Self::TiledGemm32x64,
+        Self::TiledGemm64x64,
+        Self::Direct3x3,
+        Self::Winograd,
+        Self::WinogradCoop,
+        Self::CoopMat16x16,
+        Self::CoopMat64x64,
+        Self::CoopMat128x64,
+        Self::CoopMatHalo128x64,
+        Self::CoopMatHalo256x64,
+    ];
+
+    fn name(self) -> &'static str {
+        Candidate::name(self)
+    }
+
+    fn fidelity(self) -> Fidelity {
+        match self {
+            Self::TiledGemm32x32 => Fidelity::Exact,
+            Self::TiledGemm32x64 | Self::TiledGemm64x64 | Self::Direct3x3 => Fidelity::Approximate {
+                bound: ErrorBound {
+                    min_psnr: 55.0,
+                    max_abs: 2e-2,
+                },
+                rationale: "reordered f32 accumulation across different tile shapes",
+            },
+            Self::Winograd | Self::WinogradCoop => Fidelity::Approximate {
+                bound: ErrorBound {
+                    min_psnr: 42.0,
+                    max_abs: 6e-2,
+                },
+                rationale: "Winograd F(2x2, 3x3) f16 transform rounding",
+            },
+            Self::CoopMat16x16
+            | Self::CoopMat64x64
+            | Self::CoopMat128x64
+            | Self::CoopMatHalo128x64
+            | Self::CoopMatHalo256x64 => Fidelity::Approximate {
+                bound: ErrorBound {
+                    min_psnr: 50.0,
+                    max_abs: 2e-2,
+                },
+                rationale: "hardware cooperative-matrix f16 dot-product rounding",
+            },
+        }
+    }
+
+    fn families() -> Families<Self> {
+        Families::Flat(&[
+            FlatFamily {
+                id: FamilyId("baseline"),
+                representative: Self::TiledGemm32x32,
+                members: &[Self::TiledGemm32x32],
+            },
+            FlatFamily {
+                id: FamilyId("tiled-gemm-large"),
+                representative: Self::TiledGemm64x64,
+                members: &[Self::TiledGemm64x64, Self::TiledGemm32x64],
+            },
+            FlatFamily {
+                id: FamilyId("direct"),
+                representative: Self::Direct3x3,
+                members: &[Self::Direct3x3],
+            },
+            FlatFamily {
+                id: FamilyId("winograd"),
+                representative: Self::Winograd,
+                members: &[Self::Winograd],
+            },
+            FlatFamily {
+                id: FamilyId("winograd-coop"),
+                representative: Self::WinogradCoop,
+                members: &[Self::WinogradCoop],
+            },
+            FlatFamily {
+                id: FamilyId("coop-mat"),
+                representative: Self::CoopMat16x16,
+                members: &[Self::CoopMat16x16],
+            },
+            FlatFamily {
+                id: FamilyId("coop-mat-64x64"),
+                representative: Self::CoopMat64x64,
+                members: &[Self::CoopMat64x64],
+            },
+            FlatFamily {
+                id: FamilyId("coop-mat-128x64"),
+                representative: Self::CoopMat128x64,
+                members: &[Self::CoopMat128x64],
+            },
+            FlatFamily {
+                id: FamilyId("coop-mat-halo"),
+                representative: Self::CoopMatHalo256x64,
+                members: &[Self::CoopMatHalo256x64, Self::CoopMatHalo128x64],
+            },
+        ])
+    }
 }
 
 /// Runs `convolution` with `candidate`.
-///
-/// Gives an error if the candidate cannot run on the device or with this convolution's shape.
-#[cfg(any(test, feature = "test-support"))]
 pub fn run_candidate(
-    client: &Client,
+    client: &GpuClient,
     candidate: Candidate,
     convolution: &BodyConvolution<'_>,
 ) -> Result<(), CnnError> {
-    launch_candidate(client, candidate, convolution)?;
-
-    Ok(())
+    run_candidate_with_scratch(client, candidate, convolution, None)
 }
 
-/// Runs `convolution` with `candidate`, giving whether the forced blueprint ran.
-///
-/// Gives an error if the candidate cannot run on the device or with this convolution's shape.
-pub(crate) fn launch_candidate(
-    client: &Client,
+pub(crate) fn run_candidate_with_scratch(
+    client: &GpuClient,
     candidate: Candidate,
     convolution: &BodyConvolution<'_>,
-) -> Result<bool, CnnError> {
+    winograd_scratch: Option<&WinogradScratch>,
+) -> Result<(), CnnError> {
     convolution.check();
 
-    match candidate {
-        Candidate::Direct(variant) => {
-            run_direct(client, variant, convolution)?;
+    if candidate == Candidate::Winograd {
+        if convolution.precision != Precision::F16
+            || !convolution.winograd
+            || convolution.features == 0
+            || !convolution.features.is_multiple_of(16)
+        {
+            return Err(CnnError::Unsupported(
+                "Winograd requires an f16 layer with transformed weights and features divisible by 16"
+                    .to_string(),
+            ));
+        }
 
-            Ok(false)
-        },
-        Candidate::Winograd(variant) => {
-            run_winograd(client, variant, convolution)?;
-
-            Ok(false)
-        },
-        Candidate::FusedCubek => run_fused_cubek(client, convolution),
+        return run_winograd(client, convolution);
     }
-}
 
-fn run_fused_cubek(client: &Client, convolution: &BodyConvolution<'_>) -> Result<bool, CnnError> {
-    let features = convolution.features as usize;
-    let operands = Operands::body(convolution.weights, convolution.bias, features, Precision::F16);
-    let region = convolution.region();
-    let finish = Finish {
-        skip: None,
-        ..convolution.finish()
+    if candidate == Candidate::WinogradCoop {
+        return run_winograd_coop(client, convolution, winograd_scratch);
+    }
+
+    if matches!(
+        candidate,
+        Candidate::CoopMat64x64
+            | Candidate::CoopMat128x64
+            | Candidate::CoopMatHalo128x64
+            | Candidate::CoopMatHalo256x64
+    ) && (convolution.precision != Precision::F16
+        || convolution.features == 0
+        || !convolution.features.is_multiple_of(16))
+    {
+        return Err(CnnError::Unsupported(format!(
+            "candidate {} requires f16 precision and features divisible by 16",
+            candidate.name(),
+        )));
+    }
+
+    let kernel = candidate.entry(client, convolution.precision).ok_or_else(|| {
+        CnnError::Unsupported(format!(
+            "candidate {} is not supported at {:?} on this device",
+            candidate.name(),
+            convolution.precision,
+        ))
+    })?;
+
+    let m_total = convolution.width * convolution.height;
+    let features = convolution.features;
+    let groups = match candidate {
+        Candidate::TiledGemm32x32 => [m_total.div_ceil(32), features.div_ceil(32), 1],
+        Candidate::TiledGemm32x64 => [m_total.div_ceil(32), features.div_ceil(64), 1],
+        Candidate::TiledGemm64x64 => [m_total.div_ceil(64), features.div_ceil(64), 1],
+        Candidate::Direct3x3 => [
+            convolution.width.div_ceil(4),
+            convolution.height.div_ceil(4),
+            features.div_ceil(16),
+        ],
+        Candidate::CoopMat16x16 => [m_total.div_ceil(16), features.div_ceil(16), 1],
+        Candidate::CoopMat64x64 => [
+            convolution.width.div_ceil(16),
+            convolution.height.div_ceil(4),
+            features.div_ceil(64),
+        ],
+        Candidate::CoopMat128x64 | Candidate::CoopMatHalo128x64 => [
+            convolution.width.div_ceil(16),
+            convolution.height.div_ceil(8),
+            features.div_ceil(64),
+        ],
+        Candidate::CoopMatHalo256x64 => [
+            convolution.width.div_ceil(16),
+            convolution.height.div_ceil(16),
+            features.div_ceil(64),
+        ],
+        Candidate::Winograd | Candidate::WinogradCoop => unreachable!("Winograd handled above"),
     };
-    let input = convolution.input;
-    let output = convolution.output;
 
-    let forced = launch_fused_convolution(client, &operands, input, output, region, finish, true)?;
-
-    if let Some(skip) = convolution.skip {
-        let quads = region.samples() as usize * features / WRITE_WIDTH as usize;
-        add_maps(client, output, skip, quads);
+    if matches!(
+        candidate,
+        Candidate::CoopMatHalo128x64 | Candidate::CoopMatHalo256x64
+    ) {
+        let Some(packed) = convolution.packed_weights else {
+            return Err(CnnError::Unsupported(format!(
+                "candidate {} requires pre-packed f16 weights",
+                candidate.name(),
+            )));
+        };
+        let flags = epilogue_flags(
+            convolution.bias.is_some(),
+            convolution.activation,
+            convolution.residual.is_some(),
+            convolution.skip.is_some(),
+        );
+        return dispatch_body_conv_spec(
+            client,
+            kernel,
+            &[flags],
+            groups,
+            convolution.width,
+            convolution.height,
+            features,
+            convolution.activation,
+            convolution.input,
+            packed,
+            convolution.bias,
+            convolution.residual,
+            convolution.skip,
+            convolution.output,
+        );
     }
 
-    Ok(forced)
+    dispatch_body_conv(
+        client,
+        kernel,
+        groups,
+        convolution.width,
+        convolution.height,
+        features,
+        convolution.activation,
+        convolution.input,
+        convolution.weights,
+        convolution.bias,
+        convolution.residual,
+        convolution.skip,
+        convolution.output,
+    )
 }

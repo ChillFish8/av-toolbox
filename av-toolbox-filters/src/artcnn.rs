@@ -1,9 +1,8 @@
 use av_toolbox_core::StageError;
 use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::artcnn::{
-    BodyPath,
     CnnError,
-    Kernels,
+    CnnPlan,
     LayerRun,
     Maps,
     Model,
@@ -17,7 +16,7 @@ use av_toolbox_cubek::artcnn::{
     tile_side,
     warm_up,
 };
-use av_toolbox_gpu::{BuildContext, Client, FrameContext, PlaneBuffer};
+use av_toolbox_gpu::{BuildContext, FrameContext, GpuClient, PlaneBuffer};
 use av_toolbox_models::{Located, MissingModel, Store};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -25,19 +24,14 @@ use serde::Deserialize;
 use crate::cnn::{
     PrecisionName,
     allocation_cap,
-    body_path,
     broken_model,
     checked_precision,
+    cnn_plan,
     failed_run,
+    failed_warm_up,
     kernel_summary,
-    path_name,
     unreadable_model,
-    warmed_path,
 };
-use crate::sizing::Sizing;
-
-/// The variable that pins ArtCNN's body convolutions to one fixed kernel.
-pub(crate) const KERNEL_ENV: &str = "AVTB_ARTCNN_KERNEL";
 
 /// An ArtCNN network, as a stage's arguments name it.
 #[derive(Debug, Default, Deserialize, JsonSchema, Copy, Clone, PartialEq, Eq)]
@@ -71,30 +65,6 @@ fn model_missing(stage: &str, name: ModelName, missing: MissingModel) -> StageEr
     StageError::msg(message)
 }
 
-fn unknown_kernel(stage: &str, value: &str) -> StageError {
-    let message = format!(
-        "{stage} does not understand {KERNEL_ENV}=\"{value}\". Set it to \"fixed\" to pin one kernel, or \
-         leave it unset or empty to tune"
-    );
-
-    StageError::msg(message)
-}
-
-/// How the body convolutions choose their kernel, from the value of [KERNEL_ENV].
-///
-/// `fixed` runs one fixed kernel, the same on every device that offers it. Unset or empty, autotune chooses.
-pub(crate) fn kernels_from_value(stage: &str, value: Option<&str>) -> Result<Kernels, StageError> {
-    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
-        return Ok(Kernels::Tuned);
-    };
-
-    if text.eq_ignore_ascii_case("fixed") {
-        return Ok(Kernels::Fixed);
-    }
-
-    Err(unknown_kernel(stage, text))
-}
-
 /// Finds `name`'s weight file in `store`, or the copy built into the binary.
 pub(crate) fn locate(stage: &str, store: &Store, name: ModelName) -> Result<Located, StageError> {
     let model = name.model();
@@ -109,7 +79,7 @@ pub(crate) fn locate(stage: &str, store: &Store, name: ModelName) -> Result<Loca
 /// Reads, parses and uploads `name`'s weights in `precision`'s type.
 fn load_network(
     stage: &str,
-    client: &Client,
+    client: &GpuClient,
     store: &Store,
     name: ModelName,
     precision: Precision,
@@ -136,7 +106,7 @@ fn load_network(
     }
 }
 
-/// The tile side a `width` by `height` frame runs at on `path`.
+/// The tile side a `width` by `height` frame runs at.
 ///
 /// That is the frame's longer side, one tile, when the whole frame fits the scratch budget and `cap`, the
 /// device's largest buffer. Otherwise it is the largest square tile they allow.
@@ -144,75 +114,58 @@ pub(crate) fn frame_tile(
     features: u32,
     halo: u32,
     precision: Precision,
-    path: BodyPath,
     cap: usize,
     width: u32,
     height: u32,
 ) -> u32 {
-    let whole = fits_whole(features, precision, path, width, height, TILE_BUDGET, cap);
+    let whole = fits_whole(features, precision, width, height, TILE_BUDGET, cap);
 
     if whole {
         return width.max(height);
     }
 
-    tile_side(features, halo, precision, path, TILE_BUDGET, cap)
+    tile_side(features, halo, precision, TILE_BUDGET, cap)
 }
 
-fn tile_for(network: &Network, path: BodyPath, cap: usize, width: u32, height: u32) -> u32 {
+fn tile_for(network: &Network, cap: usize, width: u32, height: u32) -> u32 {
     let features = network.features();
     let halo = network.halo();
     let precision = network.precision();
 
-    frame_tile(features, halo, precision, path, cap, width, height)
+    frame_tile(features, halo, precision, cap, width, height)
 }
 
-/// The four feature maps and, on the im2col path, the columns that a frame's tiles work in.
+/// The four feature maps that a frame's tiles work in.
 struct MapBuffers {
     conv0: PlaneBuffer,
     first: PlaneBuffer,
     second: PlaneBuffer,
     third: PlaneBuffer,
-    columns: Option<PlaneBuffer>,
 }
 
 impl MapBuffers {
     /// Takes scratch for a `width` by `height` frame split into tiles of `tile`.
-    fn new(
-        context: &FrameContext,
-        network: &Network,
-        path: BodyPath,
-        tile: u32,
-        width: u32,
-        height: u32,
-    ) -> Self {
-        let sizes = scratch_sizes(network, path, tile, width, height);
+    fn new(context: &FrameContext, network: &Network, tile: u32, width: u32, height: u32) -> Self {
+        let sizes = scratch_sizes(network, tile, width, height);
         let conv0 = context.scratch(sizes.conv0_bytes);
         let first = context.scratch(sizes.map_bytes);
         let second = context.scratch(sizes.map_bytes);
         let third = context.scratch(sizes.map_bytes);
-        let columns = match path {
-            BodyPath::Convolution | BodyPath::UnfusedConvolution => None,
-            BodyPath::Im2col => Some(context.scratch(sizes.column_bytes)),
-        };
 
         Self {
             conv0,
             first,
             second,
             third,
-            columns,
         }
     }
 
     fn maps(&self) -> Maps<'_> {
-        let columns = self.columns.as_ref().map(PlaneBuffer::handle);
-
         Maps {
-            conv0: self.conv0.handle(),
-            first: self.first.handle(),
-            second: self.second.handle(),
-            third: self.third.handle(),
-            columns,
+            conv0: self.conv0.gpu_buffer(),
+            first: self.first.gpu_buffer(),
+            second: self.second.gpu_buffer(),
+            third: self.third.gpu_buffer(),
         }
     }
 }
@@ -223,27 +176,20 @@ struct Warmed {
     layers: Vec<LayerRun>,
 }
 
-/// Warms the network up on `path` at the frame's size, with the last write rounded when `rounded` is set.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the warm-up"
-)]
-fn warm_up_on(
-    client: &Client,
+fn warm_up_network(
+    client: &GpuClient,
     context: &FrameContext,
     network: &Network,
-    path: BodyPath,
     cap: usize,
     width: u32,
     height: u32,
     rounded: bool,
 ) -> Result<Warmed, CnnError> {
-    let tile = tile_for(network, path, cap, width, height);
-    let buffers = MapBuffers::new(context, network, path, tile, width, height);
+    let tile = tile_for(network, cap, width, height);
+    let buffers = MapBuffers::new(context, network, tile, width, height);
     let maps = buffers.maps();
-    let sizing = Sizing(context);
 
-    let layers = warm_up(client, &sizing, network, path, width, height, rounded, tile, maps)?;
+    let layers = warm_up(client, network, width, height, rounded, tile, maps)?;
 
     Ok(Warmed { tile, layers })
 }
@@ -252,7 +198,6 @@ fn warm_up_on(
 pub(crate) struct Supersampler {
     stage: &'static str,
     network: Network,
-    path: BodyPath,
     tile: u32,
     rounded: bool,
     #[cfg(all(test, feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
@@ -262,10 +207,7 @@ pub(crate) struct Supersampler {
 impl Supersampler {
     /// Finds and reads `model` at `precision`, then warms it up on a `width` by `height` plane.
     ///
-    /// Its output is rounded to whole codes when `rounded` is set. The fused convolution path is taken
-    /// when the device offers it, falling back to the unfused convolution and then to im2col when it
-    /// cannot run there. Its f16 body convolutions choose their kernel by autotune, which benchmarks
-    /// during the warm-up, unless [KERNEL_ENV] pins one.
+    /// Its output is rounded to whole codes when `rounded` is set.
     pub(crate) fn load(
         stage: &'static str,
         context: &BuildContext,
@@ -275,19 +217,18 @@ impl Supersampler {
         height: u32,
         rounded: bool,
     ) -> Result<Self, StageError> {
-        let pinned = std::env::var(KERNEL_ENV).ok();
-        let kernels = kernels_from_value(stage, pinned.as_deref())?;
+        let plan = cnn_plan(context);
 
-        Self::load_with(stage, context, model, precision, width, height, rounded, kernels)
+        Self::load_with_plan(stage, context, model, precision, width, height, rounded, plan)
     }
 
-    /// The same as [Supersampler::load](crate::artcnn::Supersampler::load), with the body convolutions
-    /// choosing their kernel by `kernels`.
+    /// The same as [Supersampler::load](crate::artcnn::Supersampler::load), using `plan` for body
+    /// convolution candidate selection.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is a distinct input of the load"
     )]
-    pub(crate) fn load_with(
+    pub(crate) fn load_with_plan(
         stage: &'static str,
         context: &BuildContext,
         model: ModelName,
@@ -295,7 +236,7 @@ impl Supersampler {
         width: u32,
         height: u32,
         rounded: bool,
-        kernels: Kernels,
+        plan: CnnPlan,
     ) -> Result<Self, StageError> {
         let capabilities = context.capabilities();
         let precision = checked_precision(stage, capabilities, precision)?;
@@ -303,36 +244,22 @@ impl Supersampler {
         let client = context.client();
         let store = Store::from_environment();
         let uploaded = load_network(stage, client, &store, model, precision)?;
-        let network = uploaded.with_kernels(kernels);
+        let network = uploaded.with_plan(plan);
 
         let frame_context = context.frame_context();
-        let chosen = body_path(capabilities, precision);
         let cap = allocation_cap(capabilities);
-        let warmed = warmed_path(stage, chosen, |path| {
-            warm_up_on(
-                client,
-                &frame_context,
-                &network,
-                path,
-                cap,
-                width,
-                height,
-                rounded,
-            )
-        })?;
-        let (path, outcome) = warmed;
+        let outcome = warm_up_network(client, &frame_context, &network, cap, width, height, rounded)
+            .map_err(|error| failed_warm_up(stage, error))?;
 
-        let path_label = path_name(path);
         let summary = kernel_summary(&outcome.layers);
         tracing::info!(
             stage = stage,
-            "warmed up on the {path_label} path, with the body convolutions on {summary}",
+            "warmed up ArtCNN, with the body convolutions on {summary}",
         );
 
         Ok(Self {
             stage,
             network,
-            path,
             tile: outcome.tile,
             rounded,
             #[cfg(all(test, feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
@@ -341,19 +268,8 @@ impl Supersampler {
     }
 
     #[cfg(all(test, feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
-    pub(crate) fn path(&self) -> BodyPath {
-        self.path
-    }
-
-    #[cfg(all(test, feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
     pub(crate) fn tile(&self) -> u32 {
         self.tile
-    }
-
-    /// How the body convolutions choose their kernel.
-    #[cfg(all(test, feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
-    pub(crate) fn kernels(&self) -> &Kernels {
-        self.network.kernels()
     }
 
     /// The model the network was uploaded as.
@@ -375,7 +291,7 @@ impl Supersampler {
     /// chosen there.
     pub(crate) fn run(
         &self,
-        client: &Client,
+        client: &GpuClient,
         context: &FrameContext,
         input: DevicePlane<'_>,
         peak: f32,
@@ -383,26 +299,19 @@ impl Supersampler {
     ) -> Result<(), StageError> {
         let width = input.width();
         let height = input.height();
-        let buffers = MapBuffers::new(context, &self.network, self.path, self.tile, width, height);
+        let buffers = MapBuffers::new(context, &self.network, self.tile, width, height);
         let maps = buffers.maps();
-        let sizing = Sizing(context);
 
-        let ran = artcnn(
+        artcnn(
             client,
-            &sizing,
             &self.network,
-            self.path,
             input,
             peak,
             self.rounded,
             self.tile,
             maps,
             output,
-        );
-
-        match ran {
-            Ok(()) => Ok(()),
-            Err(error) => Err(failed_run(self.stage, self.path, error)),
-        }
+        )
+        .map_err(|error| failed_run(self.stage, error))
     }
 }

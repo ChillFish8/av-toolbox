@@ -119,30 +119,31 @@ impl HostPool {
         }
     }
 
-    /// Takes `bytes` over as a buffer that is freed when it drops, without charging it.
-    pub(crate) fn adopt(bytes: Vec<u8>) -> HostBuffer {
-        HostBuffer {
-            bytes,
-            pool: None,
-            budget: None,
-        }
-    }
-
-    /// A host item made from `planes`, moved rather than copied, each freed once the item is done
-    /// with it.
-    pub(crate) fn adopt_item(format: StreamFormat, planes: Vec<Vec<u8>>, meta: FrameMeta) -> HostStreamItem {
+    /// Copies `slices` into recycled buffers from this pool, without charging them to a budget.
+    pub(crate) fn copy_item(
+        &self,
+        format: StreamFormat,
+        slices: &[&[u8]],
+        meta: FrameMeta,
+    ) -> HostStreamItem {
         match format {
             StreamFormat::Frames(format) => {
+                assert_eq!(
+                    slices.len(),
+                    format.channels().len(),
+                    "a frame lands as one plane per channel its format carries",
+                );
+
                 let planes = format
                     .channels()
                     .iter()
-                    .zip(planes)
-                    .map(|(channel, bytes)| {
+                    .zip(slices)
+                    .map(|(channel, slice)| {
                         let (width, height) = format
                             .channel_dimensions(*channel)
                             .expect("the layout carries every channel it lists");
-
-                        let buffer = Self::adopt(bytes);
+                        let mut buffer = self.reserve(slice.len(), false);
+                        buffer.bytes_mut().copy_from_slice(slice);
 
                         HostPlane::new(buffer, width, height)
                     })
@@ -153,19 +154,21 @@ impl HostPool {
             StreamFormat::Mask(format) => {
                 let stream_format = StreamFormat::Mask(format);
                 assert_eq!(
-                    planes.len(),
+                    slices.len(),
                     stream_format.plane_sizes().len(),
                     "a mask lands as one plane per plane its format carries",
                 );
 
-                let mut planes = planes.into_iter();
-                let full_bytes = planes.next().expect("a mask carries a full plane");
-                let full_buffer = Self::adopt(full_bytes);
+                let mut slices = slices.iter();
+                let full_slice = slices.next().expect("a mask carries a full plane");
+                let mut full_buffer = self.reserve(full_slice.len(), false);
+                full_buffer.bytes_mut().copy_from_slice(full_slice);
                 let plane = HostPlane::new(full_buffer, format.width, format.height);
 
                 let chroma = format.chroma_dimensions().map(|(width, height)| {
-                    let chroma_bytes = planes.next().expect("the count was checked above");
-                    let chroma_buffer = Self::adopt(chroma_bytes);
+                    let chroma_slice = slices.next().expect("the count was checked above");
+                    let mut chroma_buffer = self.reserve(chroma_slice.len(), false);
+                    chroma_buffer.bytes_mut().copy_from_slice(chroma_slice);
 
                     HostPlane::new(chroma_buffer, width, height)
                 });
@@ -324,16 +327,6 @@ mod tests {
         let _buffer = pool.reserve(100, false);
 
         assert_eq!(budget.outstanding(), 0);
-    }
-
-    #[test]
-    fn an_adopted_buffer_keeps_the_memory_it_was_given() {
-        let bytes = vec![7; 16];
-        let address = bytes.as_ptr();
-
-        let adopted = HostPool::adopt(bytes);
-
-        assert_eq!(adopted.bytes().as_ptr(), address);
     }
 
     #[test]

@@ -1,16 +1,6 @@
-use crate::probe::probe_client;
-#[cfg(feature = "metal")]
-use crate::resolve::MetalGpus;
-use crate::resolve::wgpu_selector;
-use crate::{Accelerator, Device};
+use av_gpu_client::{EnumeratedDevice, GpuClient};
 
-/// One selector of each kind [Device] can name, used to ask a backend for the devices of that kind.
-const KIND_PROBES: [Device; 4] = [
-    Device::Discrete { index: 0 },
-    Device::Integrated { index: 0 },
-    Device::Virtual { index: 0 },
-    Device::Cpu,
-];
+use crate::{Accelerator, Device};
 
 /// What one backend reports about this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,55 +25,42 @@ pub struct BackendDevices {
 pub fn enumerate_devices(accelerators: &[Accelerator]) -> Vec<BackendDevices> {
     accelerators
         .iter()
-        .map(|accelerator| {
-            let available = probe_client(*accelerator, Device::Default).is_some();
-            let devices = if available {
-                listed_devices(*accelerator)
-            } else {
-                Vec::new()
-            };
-
-            BackendDevices {
-                accelerator: *accelerator,
-                available,
-                devices,
-            }
-        })
+        .map(|accelerator| enumerate_one(*accelerator))
         .collect()
 }
 
-/// Every device `accelerator` lists that [Device] is able to name.
-///
-/// The backend is asked once per kind of device. A kind the backend cannot express is skipped.
-/// Metal names every GPU by its index, so it lists one selector per GPU it counts.
-fn listed_devices(accelerator: Accelerator) -> Vec<Device> {
-    #[cfg(feature = "metal")]
-    if accelerator == Accelerator::Metal {
-        let gpus = MetalGpus::count();
-        return gpus.selectors();
+fn enumerate_one(accelerator: Accelerator) -> BackendDevices {
+    let api = accelerator.to_gpu_api();
+    match GpuClient::enumerate(api) {
+        Ok(listed) => {
+            let devices = collect_devices(&listed);
+            BackendDevices {
+                accelerator,
+                available: true,
+                devices,
+            }
+        },
+        Err(error) => {
+            tracing::debug!(
+                accelerator = %accelerator,
+                error = %error,
+                "could not enumerate backend devices"
+            );
+            BackendDevices {
+                accelerator,
+                available: false,
+                devices: Vec::new(),
+            }
+        },
     }
-
-    let mut listed = Vec::new();
-
-    for probe in KIND_PROBES {
-        let Ok(kind_device) = probe.to_cubecl(accelerator) else {
-            continue;
-        };
-
-        let ids = cubecl::Device::enumerate(kind_device.to_id());
-        listed.extend(ids.into_iter().map(cubecl::Device::from_id));
-    }
-
-    collect_devices(listed)
 }
 
-/// Maps CubeCL devices onto selectors, keeping the first of any repeat.
-fn collect_devices(listed: impl IntoIterator<Item = cubecl::Device>) -> Vec<Device> {
-    let mut devices: Vec<Device> = Vec::new();
-    for cubecl_device in listed {
-        if let Some(device) = to_device(&cubecl_device)
-            && !devices.contains(&device)
-        {
+fn collect_devices(listed: &[EnumeratedDevice]) -> Vec<Device> {
+    let mut devices = Vec::with_capacity(listed.len());
+
+    for entry in listed {
+        let device = Device::from_gpu_device(entry.selector);
+        if !devices.contains(&device) {
             devices.push(device);
         }
     }
@@ -91,104 +68,39 @@ fn collect_devices(listed: impl IntoIterator<Item = cubecl::Device>) -> Vec<Devi
     devices
 }
 
-/// Maps a CubeCL device onto the selector that names it.
-///
-/// A device of a kind this tool cannot select returns `None`.
-fn to_device(cubecl_device: &cubecl::Device) -> Option<Device> {
-    match cubecl_device {
-        cubecl::Device::Cuda(cuda_device) => Some(Device::Discrete {
-            index: cuda_device.index,
-        }),
-        cubecl::Device::Hip(amd_device) => Some(Device::Discrete {
-            index: amd_device.index,
-        }),
-        cubecl::Device::Wgpu(wgpu_device) => wgpu_selector(&wgpu_device.kind),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use cubecl::device::{CudaDevice, WgpuBackend, WgpuDevice, WgpuDeviceKind};
-
     use super::*;
 
-    fn vulkan(kind: WgpuDeviceKind) -> cubecl::Device {
-        let wgpu_device = WgpuDevice::new(kind).on(WgpuBackend::Vulkan);
-        cubecl::Device::Wgpu(wgpu_device)
-    }
-
-    fn cuda(index: usize) -> cubecl::Device {
-        cubecl::Device::Cuda(CudaDevice::new(index))
-    }
-
-    #[test]
-    fn a_wgpu_kind_maps_onto_the_selector_that_names_it() {
-        assert_eq!(
-            to_device(&vulkan(WgpuDeviceKind::DiscreteGpu(1))),
-            Some(Device::Discrete { index: 1 })
-        );
-        assert_eq!(
-            to_device(&vulkan(WgpuDeviceKind::IntegratedGpu(0))),
-            Some(Device::Integrated { index: 0 })
-        );
-        assert_eq!(
-            to_device(&vulkan(WgpuDeviceKind::VirtualGpu(2))),
-            Some(Device::Virtual { index: 2 })
-        );
-        assert_eq!(to_device(&vulkan(WgpuDeviceKind::Cpu)), Some(Device::Cpu));
+    fn enumerated(selector: av_gpu_client::Device, name: &str) -> EnumeratedDevice {
+        EnumeratedDevice {
+            selector,
+            name: name.to_string(),
+            vendor_id: 0x1002,
+            device_id: 0x1234,
+            is_discrete: matches!(selector, av_gpu_client::Device::Discrete { .. }),
+            device_memory_bytes: 0,
+        }
     }
 
     #[test]
-    fn a_cuda_device_maps_onto_a_discrete_selector() {
-        assert_eq!(to_device(&cuda(3)), Some(Device::Discrete { index: 3 }));
-    }
-
-    #[test]
-    fn an_unknown_kind_is_skipped() {
-        assert_eq!(to_device(&vulkan(WgpuDeviceKind::Other(0))), None);
-        assert_eq!(to_device(&vulkan(WgpuDeviceKind::DefaultDevice)), None);
-    }
-
-    #[test]
-    fn a_device_reported_once_per_kind_is_kept_once() {
-        let repeated = [cuda(0), cuda(1), cuda(0), cuda(1)];
-
-        let devices = collect_devices(repeated);
-        assert_eq!(
-            devices,
-            vec![Device::Discrete { index: 0 }, Device::Discrete { index: 1 }]
-        );
-    }
-
-    #[test]
-    fn distinct_kinds_at_the_same_index_are_all_kept() {
-        let mixed = [
-            vulkan(WgpuDeviceKind::DiscreteGpu(0)),
-            vulkan(WgpuDeviceKind::IntegratedGpu(0)),
-            vulkan(WgpuDeviceKind::VirtualGpu(0)),
+    fn repeated_selectors_are_deduplicated_in_order() {
+        let listed = [
+            enumerated(av_gpu_client::Device::Discrete { index: 0 }, "GPU 0"),
+            enumerated(av_gpu_client::Device::Integrated { index: 0 }, "iGPU 0"),
+            enumerated(av_gpu_client::Device::Discrete { index: 0 }, "GPU 0 dup"),
+            enumerated(av_gpu_client::Device::Cpu, "CPU"),
         ];
 
-        let devices = collect_devices(mixed);
+        let devices = collect_devices(&listed);
         assert_eq!(
             devices,
             vec![
                 Device::Discrete { index: 0 },
                 Device::Integrated { index: 0 },
-                Device::Virtual { index: 0 },
-            ],
+                Device::Cpu,
+            ]
         );
-    }
-
-    #[test]
-    fn an_unknown_kind_is_dropped_rather_than_guessed_at() {
-        let unknown = [
-            vulkan(WgpuDeviceKind::Other(0)),
-            vulkan(WgpuDeviceKind::DiscreteGpu(0)),
-        ];
-
-        let devices = collect_devices(unknown);
-        assert_eq!(devices, vec![Device::Discrete { index: 0 }]);
     }
 
     #[test]

@@ -1,10 +1,11 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use super::{assert_bits, havsfunc_scale};
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::resize::Taps;
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::shaders::deinterlace as shader;
+use crate::{DevicePlane, assert_plane};
 
 /// How many samples each side of a sample fmtc's gaussian reaches at its default `taps` of 4.
 const GAUSS_REACH: f64 = 4.0;
@@ -70,99 +71,56 @@ pub fn sharpness_strength(sharpness: f32, tr1: u32, tr2: u32) -> f32 {
     sharpness * 2.0 * smoothing
 }
 
-#[cube(launch_unchecked)]
-fn search_kernel(
-    blur: &[f32],
-    repaired: &[f32],
-    bob: &[f32],
-    output: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SearchClipPush {
+    samples: u32,
+    row_stride: u32,
     tolerance: f32,
     near: f32,
     far: f32,
     peak: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let centre = repaired[ABSOLUTE_POS];
-    let limited = f32::clamp(bob[ABSOLUTE_POS], centre - tolerance, centre + tolerance);
-    let tweaked = f32::clamp(limited, 0.0, peak);
-
-    let smoothed = blur[ABSOLUTE_POS];
-    let mut result = (smoothed * 51.0 + tweaked * 49.0) / 100.0;
-    if smoothed + far < tweaked {
-        result = smoothed + near;
-    }
-    if smoothed - far > tweaked {
-        result = smoothed - near;
-    }
-
-    output[ABSOLUTE_POS] = f32::clamp(result, 0.0, peak);
 }
 
-#[cube(launch_unchecked)]
-fn resharpen_kernel(input: &[f32], blurred: &[f32], output: &mut [f32], strength: f32, peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let sample = input[ABSOLUTE_POS];
-    let sharpened = sample + (sample - blurred[ABSOLUTE_POS]) * strength;
-
-    output[ABSOLUTE_POS] = f32::clamp(sharpened, 0.0, peak);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ResharpenPush {
+    samples: u32,
+    row_stride: u32,
+    strength: f32,
+    peak: f32,
 }
 
-#[cube(launch_unchecked)]
-fn midpoint_kernel(input: &[f32], output: &mut [f32], width: u32, height: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % width;
-    let row = (position / width) as i32;
-
-    let last = height as i32 - 1;
-    let above = i32::clamp(row - 1, 0, last) as u32;
-    let below = i32::clamp(row + 1, 0, last) as u32;
-    let top = input[(above * width + column) as usize];
-    let centre = input[ABSOLUTE_POS];
-    let bottom = input[(below * width + column) as usize];
-
-    let largest = f32::max(centre, f32::max(top, bottom));
-    let smallest = f32::min(centre, f32::min(top, bottom));
-
-    output[ABSOLUTE_POS] = f32::floor((largest + smallest) / 2.0 + 0.5);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct VerticalMidpointPush {
+    samples: u32,
+    width: u32,
+    height: u32,
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn subtract_kernel(input: &[f32], blurred: &[f32], output: &mut [f32], peak: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = f32::clamp(input[ABSOLUTE_POS] - blurred[ABSOLUTE_POS], 0.0, peak);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SubtractPush {
+    samples: u32,
+    row_stride: u32,
+    peak: f32,
 }
 
-#[cube(launch_unchecked)]
-fn clamp_kernel(input: &[f32], upper: &[f32], lower: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let capped = f32::min(input[ABSOLUTE_POS], upper[ABSOLUTE_POS]);
-
-    output[ABSOLUTE_POS] = f32::max(capped, lower[ABSOLUTE_POS]);
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ClampBetweenPush {
+    samples: u32,
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn merge_kernel(first: &[f32], second: &[f32], output: &mut [f32], weight: f32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    output[ABSOLUTE_POS] = first[ABSOLUTE_POS] * (1.0 - weight) + second[ABSOLUTE_POS] * weight;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MergePush {
+    samples: u32,
+    row_stride: u32,
+    weight: f32,
 }
 
 /// The code values `scale(3)`, `scale(7)` and `scale(2)` for `bits` deep samples.
@@ -181,14 +139,13 @@ pub(crate) fn search_levels(bits: u32) -> (f32, f32, f32) {
 /// `blur` is the smoothed clip already merged with `repaired`. It is nudged toward `bob` where they are
 /// far apart and averaged with it where they are close.
 pub fn search_clip(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     blur: DevicePlane<'_>,
     repaired: DevicePlane<'_>,
     bob: DevicePlane<'_>,
     output: DevicePlane<'_>,
     bits: u32,
-) {
+) -> Result<(), GpuError> {
     assert_bits(bits);
 
     let (width, height) = (output.width(), output.height());
@@ -199,42 +156,32 @@ pub fn search_clip(
 
     let peak = ((1u32 << bits) - 1) as f32;
     let (tolerance, far, near) = search_levels(bits);
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let blur_array = blur.array();
-    let repaired_array = repaired.array();
-    let bob_array = bob.array();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::SEARCH_CLIP;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = SearchClipPush {
+        samples: samples as u32,
+        row_stride,
+        tolerance,
+        near,
+        far,
+        peak,
+    };
+    let bindings = [blur.range(), repaired.range(), bob.range(), output.range()];
 
-    // Safety: every plane holds `width` by `height` f32 samples, and each unit reads and writes only its
-    // own sample.
-    unsafe {
-        search_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            blur_array,
-            repaired_array,
-            bob_array,
-            output_array,
-            tolerance,
-            near,
-            far,
-            peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// `x + (x − blurred) × strength`, clamped to the code values of `bits` deep samples.
 pub fn resharpen(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     blurred: DevicePlane<'_>,
     output: DevicePlane<'_>,
     strength: f32,
     bits: u32,
-) {
+) -> Result<(), GpuError> {
     assert_bits(bits);
 
     let (width, height) = (output.width(), output.height());
@@ -243,26 +190,19 @@ pub fn resharpen(
     assert_plane(&output, width, height, "output");
 
     let peak = ((1u32 << bits) - 1) as f32;
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let input_array = input.array();
-    let blurred_array = blurred.array();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::RESHARPEN;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ResharpenPush {
+        samples: samples as u32,
+        row_stride,
+        strength,
+        peak,
+    };
+    let bindings = [input.range(), blurred.range(), output.range()];
 
-    // Safety: every plane holds `width` by `height` f32 samples, and each unit reads and writes only its
-    // own sample.
-    unsafe {
-        resharpen_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input_array,
-            blurred_array,
-            output_array,
-            strength,
-            peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// `(vmax(x) + vmin(x)) / 2` rounded half up to a whole code value, the plane SMode 2 blurs before
@@ -271,36 +211,37 @@ pub fn resharpen(
 /// `vmax` and `vmin` are the largest and smallest of a sample and the samples above and below it. The
 /// rounding is how `std.Merge` stores the midpoint, and sharpening amplifies it.
 pub fn vertical_midpoint(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let (width, height) = (output.width(), output.height());
     assert_plane(&input, width, height, "input");
     assert_plane(&output, width, height, "output");
 
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let input_array = input.array();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::VERTICAL_MIDPOINT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = VerticalMidpointPush {
+        samples: samples as u32,
+        width,
+        height,
+        row_stride,
+    };
+    let bindings = [input.range(), output.range()];
 
-    // Safety: both planes hold `width` by `height` f32 samples, and every row read is clamped inside
-    // the plane.
-    unsafe {
-        midpoint_kernel::launch_unchecked(client, cubes, unit, input_array, output_array, width, height);
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// `x − blurred`, the back-blend's final subtraction, clamped to the code values of `bits` deep samples.
 pub fn subtract(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     blurred: DevicePlane<'_>,
     output: DevicePlane<'_>,
     bits: u32,
-) {
+) -> Result<(), GpuError> {
     assert_bits(bits);
 
     let (width, height) = (output.width(), output.height());
@@ -309,95 +250,70 @@ pub fn subtract(
     assert_plane(&output, width, height, "output");
 
     let peak = ((1u32 << bits) - 1) as f32;
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let input_array = input.array();
-    let blurred_array = blurred.array();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::SUBTRACT;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = SubtractPush {
+        samples: samples as u32,
+        row_stride,
+        peak,
+    };
+    let bindings = [input.range(), blurred.range(), output.range()];
 
-    // Safety: every plane holds `width` by `height` f32 samples, and each unit reads and writes only its
-    // own sample.
-    unsafe {
-        subtract_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input_array,
-            blurred_array,
-            output_array,
-            peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// Clamps `input` between `lower` and `upper`, with `lower` winning where they cross.
 pub fn clamp_between(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     upper: DevicePlane<'_>,
     lower: DevicePlane<'_>,
     output: DevicePlane<'_>,
-) {
+) -> Result<(), GpuError> {
     let (width, height) = (output.width(), output.height());
     assert_plane(&input, width, height, "input");
     assert_plane(&upper, width, height, "upper");
     assert_plane(&lower, width, height, "lower");
     assert_plane(&output, width, height, "output");
 
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let input_array = input.array();
-    let upper_array = upper.array();
-    let lower_array = lower.array();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::CLAMP_BETWEEN;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ClampBetweenPush {
+        samples: samples as u32,
+        row_stride,
+    };
+    let bindings = [input.range(), upper.range(), lower.range(), output.range()];
 
-    // Safety: every plane holds `width` by `height` f32 samples, and each unit reads and writes only its
-    // own sample.
-    unsafe {
-        clamp_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input_array,
-            upper_array,
-            lower_array,
-            output_array,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
 /// `first × (1 − weight) + second × weight`.
 pub fn merge(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     first: DevicePlane<'_>,
     second: DevicePlane<'_>,
     output: DevicePlane<'_>,
     weight: f32,
-) {
+) -> Result<(), GpuError> {
     let (width, height) = (output.width(), output.height());
     assert_plane(&first, width, height, "first");
     assert_plane(&second, width, height, "second");
     assert_plane(&output, width, height, "output");
 
-    let cubes = dispatch.cube_count(output.samples());
-    let unit = dispatch.cube_dim();
-    let first_array = first.array();
-    let second_array = second.array();
-    let output_array = output.array();
+    let samples = output.samples();
+    let kernel = &shader::MERGE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = MergePush {
+        samples: samples as u32,
+        row_stride,
+        weight,
+    };
+    let bindings = [first.range(), second.range(), output.range()];
 
-    // Safety: every plane holds `width` by `height` f32 samples, and each unit reads and writes only its
-    // own sample.
-    unsafe {
-        merge_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            first_array,
-            second_array,
-            output_array,
-            weight,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

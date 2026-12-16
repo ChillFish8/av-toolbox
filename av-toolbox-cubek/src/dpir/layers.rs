@@ -1,31 +1,21 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
-use cubek_matmul::definition::MatmulElems;
-use cubek_matmul::multi_level::Strategy as MatmulStrategy;
-use cubek_std::InputBinding;
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::cnn::convolution::{
-    contiguous,
-    elem_type,
-    matmul_failed,
-    offers_cmma_16,
-    tensor,
-    uniform_globals,
-};
 use crate::cnn::{
-    BodyPath,
     CnnError,
     PADDED_CHANNELS,
     PaddedLastLayer,
     Precision,
     Region,
-    add_taps,
-    encode,
+    add_in_place as cnn_add_in_place,
+    run_gemm,
     run_padded_layer,
+    upload_encoded,
 };
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::dpir::{LayerKind, WIDTHS, WeightLayer};
-use crate::{DevicePlane, Dispatch, assert_plane, mirror};
+use crate::shaders::cnn as shaders;
+use crate::{DevicePlane, assert_plane};
 
 /// The features the head writes.
 const HEAD_FEATURES: u32 = WIDTHS[0];
@@ -48,20 +38,15 @@ pub struct Placement {
 }
 
 /// DRUNet's first 3x3 convolution on the device, from the image and strength channels to 64 features.
-///
-/// The weights are laid out by output channel, row, column and input channel, in the feature maps' type.
 pub struct HeadLayer {
-    weights: Handle,
+    weights: GpuBuffer,
     in_channels: u32,
     precision: Precision,
 }
 
 impl HeadLayer {
     /// Uploads `layer` in `precision`'s type.
-    ///
-    /// Panics if `layer` is not a 3x3 convolution from one or three image channels and the strength channel
-    /// to 64 features.
-    pub fn upload(client: &Client, layer: &WeightLayer, precision: Precision) -> Self {
+    pub fn upload(client: &GpuClient, layer: &WeightLayer, precision: Precision) -> Result<Self, GpuError> {
         let image_channels = layer.in_channels.saturating_sub(1) as usize;
         let shaped = layer.kind == LayerKind::Conv && layer.out_channels == HEAD_FEATURES;
         assert!(
@@ -76,37 +61,19 @@ impl HeadLayer {
             "the head's values do not match its channels"
         );
 
-        let bytes = encode(&layer.values, precision);
-        let weights = client.create_from_slice(&bytes);
+        let weights = upload_encoded(client, &layer.values, precision)?;
 
-        Self {
+        Ok(Self {
             weights,
             in_channels: layer.in_channels,
             precision,
-        }
+        })
     }
 }
 
-/// The sample at `index` of image plane `channel`.
-#[cube]
-fn plane_sample(first: &[f32], second: &[f32], third: &[f32], channel: u32, index: usize) -> f32 {
-    let mut value = first[index];
-    if channel == 1 {
-        value = second[index];
-    } else if channel == 2 {
-        value = third[index];
-    }
-
-    value
-}
-
-#[cube(launch_unchecked)]
-fn head_kernel<F: Float>(
-    first: &[f32],
-    second: &[f32],
-    third: &[f32],
-    weights: &[F],
-    output: &mut [F],
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct HeadPush {
     plane_width: u32,
     plane_height: u32,
     region_x: u32,
@@ -117,171 +84,24 @@ fn head_kernel<F: Float>(
     top: u32,
     image_channels: u32,
     features: u32,
+    count: u32,
+    row_stride: u32,
     peak: f32,
     strength: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let feature = position % features;
-    let sample = position / features;
-    let column = (sample % region_width) as i32;
-    let row = (sample / region_width) as i32;
-    let in_channels = image_channels + 1;
-    let mut sum = 0.0f32;
-
-    for tap in 0..9u32 {
-        let source_column = column + (tap % 3) as i32 - 1;
-        let source_row = row + (tap / 3) as i32 - 1;
-        let inside = source_column >= 0
-            && source_row >= 0
-            && source_column < region_width as i32
-            && source_row < region_height as i32;
-
-        if inside {
-            let padded_column = region_x as i32 + source_column - left as i32;
-            let padded_row = region_y as i32 + source_row - top as i32;
-            let plane_column = mirror(padded_column, plane_width as i32) as u32;
-            let plane_row = mirror(padded_row, plane_height as i32) as u32;
-            let index = (plane_row * plane_width + plane_column) as usize;
-            let tap_start = (feature * 9 + tap) * in_channels;
-
-            for channel in 0..image_channels {
-                let sample_value = plane_sample(first, second, third, channel, index);
-                let weight = f32::cast_from(weights[(tap_start + channel) as usize]);
-                sum += weight * (sample_value / peak);
-            }
-
-            let strength_weight = f32::cast_from(weights[(tap_start + image_channels) as usize]);
-            sum += strength_weight * strength;
-        }
-    }
-
-    output[ABSOLUTE_POS] = F::cast_from(sum);
 }
 
-#[cube(launch_unchecked)]
-fn gather_kernel<F: Float>(input: &[F], output: &mut [F], width: u32, channels: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let gathered = 4 * channels;
-    let gathered_channel = position % gathered;
-    let sample = position / gathered;
-    let half_width = width / 2;
-    let tap = gathered_channel / channels;
-    let channel = gathered_channel % channels;
-    let tap_row = tap / 2;
-    let tap_column = tap % 2;
-    let source_row = (sample / half_width) * 2 + tap_row;
-    let source_column = (sample % half_width) * 2 + tap_column;
-    let source = (source_row * width + source_column) * channels + channel;
-
-    output[ABSOLUTE_POS] = input[source as usize];
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct GatherScatterPush {
+    width: u32,
+    channels: u32,
+    count: u32,
+    row_stride: u32,
 }
 
-#[cube(launch_unchecked)]
-fn scatter_kernel<F: Float>(input: &[F], output: &mut [F], width: u32, channels: u32) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let channel = position % channels;
-    let sample = position / channels;
-    let doubled_width = width * 2;
-    let out_column = sample % doubled_width;
-    let out_row = sample / doubled_width;
-    let tap_row = out_row % 2;
-    let tap_column = out_column % 2;
-    let source_sample = (out_row / 2) * width + out_column / 2;
-    let tap = tap_row * 2 + tap_column;
-    let source = source_sample * 4 * channels + tap * channels + channel;
-
-    output[ABSOLUTE_POS] = input[source as usize];
-}
-
-#[cube(launch_unchecked)]
-fn add_kernel<F: Float>(values: &mut [F], addend: &[F]) {
-    if ABSOLUTE_POS >= values.len() {
-        terminate!();
-    }
-
-    let sum = f32::cast_from(values[ABSOLUTE_POS]) + f32::cast_from(addend[ABSOLUTE_POS]);
-
-    values[ABSOLUTE_POS] = F::cast_from(sum);
-}
-
-#[cube(launch_unchecked)]
-fn direct_tail_kernel<F: Float>(
-    input: &[F],
-    weights: &[F],
-    bias: &[f32],
-    scratch: &mut [f32],
-    region_width: u32,
-    region_height: u32,
-    in_channels: u32,
-    out_channels: u32,
-    scratch_channels: u32,
-) {
-    if ABSOLUTE_POS >= scratch.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let channel = position % scratch_channels;
-    let sample = position / scratch_channels;
-    let column = (sample % region_width) as i32;
-    let row = (sample / region_width) as i32;
-    let mut sum = 0.0f32;
-
-    if channel < out_channels {
-        let bias_value = bias[channel as usize];
-        sum = add_taps::<F>(
-            bias_value,
-            input,
-            weights,
-            column,
-            row,
-            region_width,
-            region_height,
-            channel,
-            in_channels,
-        );
-    }
-
-    scratch[ABSOLUTE_POS] = sum;
-}
-
-/// Writes `value` to `index` of image plane `channel`.
-#[cube]
-fn write_plane(
-    first: &mut [f32],
-    second: &mut [f32],
-    third: &mut [f32],
-    channel: u32,
-    index: usize,
-    value: f32,
-) {
-    if channel == 0 {
-        first[index] = value;
-    } else if channel == 1 {
-        second[index] = value;
-    } else {
-        third[index] = value;
-    }
-}
-
-#[cube(launch_unchecked)]
-fn write_out_kernel(
-    scratch: &[f32],
-    first: &mut [f32],
-    second: &mut [f32],
-    third: &mut [f32],
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct WriteOutPush {
     plane_width: u32,
     plane_height: u32,
     region_x: u32,
@@ -295,36 +115,10 @@ fn write_out_kernel(
     core_samples: u32,
     channels: u32,
     scratch_channels: u32,
+    row_stride: u32,
     peak: f32,
-) {
-    if ABSOLUTE_POS >= (core_samples * channels) as usize {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let channel = position % channels;
-    let sample = position / channels;
-    let padded_column = core_x + sample % core_width;
-    let padded_row = core_y + sample / core_width;
-    let plane_column = padded_column as i32 - left as i32;
-    let plane_row = padded_row as i32 - top as i32;
-    let inside = plane_column >= 0
-        && plane_row >= 0
-        && plane_column < plane_width as i32
-        && plane_row < plane_height as i32;
-
-    if inside {
-        let local = (padded_row - region_y) * region_width + padded_column - region_x;
-        let value = scratch[(local * scratch_channels + channel) as usize];
-        let scaled = f32::clamp(value, 0.0, 1.0) * peak;
-        let index = (plane_row as u32 * plane_width + plane_column as u32) as usize;
-
-        write_plane(first, second, third, channel, index, scaled);
-    }
 }
 
-/// Asserts that `planes` holds between one and three planes of the same size, each held as f32, and gives
-/// their width and height.
 fn check_planes(planes: &[DevicePlane<'_>]) -> (u32, u32) {
     assert!(
         (1..=MAX_IMAGE_CHANNELS).contains(&planes.len()),
@@ -342,42 +136,29 @@ fn check_planes(planes: &[DevicePlane<'_>]) -> (u32, u32) {
     (width, height)
 }
 
-/// The three planes a kernel binds, repeating the last of `planes` where the frame has fewer.
 fn three_planes<'a>(planes: &[DevicePlane<'a>]) -> [DevicePlane<'a>; 3] {
     let last = planes.len() - 1;
-
     [planes[0], planes[1.min(last)], planes[2.min(last)]]
 }
 
-/// Asserts that `handle` holds `values` values of `precision`'s type, naming it `name`.
-fn check_values(handle: &Handle, values: usize, precision: Precision, name: &str) {
+fn check_values(buffer: &GpuBuffer, values: usize, precision: Precision, name: &str) {
     let bytes = (values * precision.bytes()) as u64;
-
     assert!(
-        handle.size_in_used() >= bytes,
+        buffer.bytes() >= bytes,
         "the {name} is smaller than {values} values"
     );
 }
 
 /// Runs the head over the placement's region into NHWC maps of 64 features in `output`.
-///
-/// The input is each of `planes` divided by `peak`, then a constant channel of `strength / 255`. Each region
-/// sample maps onto the planes past the placement's padding, mirroring with the edge repeated, and samples
-/// outside the region are zero in every channel.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
 pub fn head(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     layer: &HeadLayer,
     planes: &[DevicePlane<'_>],
     peak: f32,
     strength: f32,
     placement: Placement,
-    output: &Handle,
-) {
+    output: &GpuBuffer,
+) -> Result<(), CnnError> {
     let (plane_width, plane_height) = check_planes(planes);
     let image_channels = planes.len() as u32;
     assert_eq!(
@@ -393,86 +174,48 @@ pub fn head(
     check_values(output, units, layer.precision, "output");
 
     let [first, second, third] = three_planes(planes);
-    let first_array = first.array();
-    let second_array = second.array();
-    let third_array = third.array();
-    let strength_value = strength / STRENGTH_SCALE;
-    let cubes = dispatch.cube_count(units);
-    let unit = dispatch.cube_dim();
+    let kernel = match layer.precision {
+        Precision::F16 => &shaders::DPIR_HEAD_F16,
+        Precision::F32 => &shaders::DPIR_HEAD_F32,
+    };
+    let (groups, row_stride) = row_stride_1d(units, kernel.workgroup[0], client.properties().max_workgroups);
+    let push = HeadPush {
+        plane_width,
+        plane_height,
+        region_x: region.x,
+        region_y: region.y,
+        region_width: region.width,
+        region_height: region.height,
+        left: placement.left,
+        top: placement.top,
+        image_channels,
+        features: HEAD_FEATURES,
+        count: u32::try_from(units).expect("head count fits in u32"),
+        row_stride,
+        peak,
+        strength: strength / STRENGTH_SCALE,
+    };
+    let bindings = [
+        first.range(),
+        second.range(),
+        third.range(),
+        layer.weights.whole(),
+        output.whole(),
+    ];
 
-    // Safety: the weights hold `64 * 9 * in` values and the output the region times 64, as just asserted, and
-    // every read of a plane is folded inside it by the mirror.
-    unsafe {
-        let weights = BufferArg::from_raw_parts(layer.weights.clone(), weight_count);
-        let output_array = BufferArg::from_raw_parts(output.clone(), units);
-
-        match layer.precision {
-            Precision::F16 => head_kernel::launch_unchecked::<half::f16>(
-                client,
-                cubes,
-                unit,
-                first_array,
-                second_array,
-                third_array,
-                weights,
-                output_array,
-                plane_width,
-                plane_height,
-                region.x,
-                region.y,
-                region.width,
-                region.height,
-                placement.left,
-                placement.top,
-                image_channels,
-                HEAD_FEATURES,
-                peak,
-                strength_value,
-            ),
-            Precision::F32 => head_kernel::launch_unchecked::<f32>(
-                client,
-                cubes,
-                unit,
-                first_array,
-                second_array,
-                third_array,
-                weights,
-                output_array,
-                plane_width,
-                plane_height,
-                region.x,
-                region.y,
-                region.width,
-                region.height,
-                placement.left,
-                placement.top,
-                image_channels,
-                HEAD_FEATURES,
-                peak,
-                strength_value,
-            ),
-        }
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups).map_err(CnnError::from)
 }
 
-/// Gathers each 2x2 block of the `width` by `height` NHWC maps in `input` into one sample of `output`.
-///
-/// Channel `(row * 2 + column) * channels + c` of an output sample holds channel `c` of the block's sample
-/// at that row and column.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
+/// Gathers each 2x2 block of `width` by `height` NHWC maps in `input` into one sample of `output`.
 pub fn gather(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    input: &Handle,
+    client: &GpuClient,
+    input: &GpuBuffer,
     width: u32,
     height: u32,
     channels: u32,
     precision: Precision,
-    output: &Handle,
-) {
+    output: &GpuBuffer,
+) -> Result<(), CnnError> {
     assert!(
         width.is_multiple_of(2) && height.is_multiple_of(2),
         "the maps do not split into 2x2 blocks"
@@ -482,202 +225,105 @@ pub fn gather(
     check_values(input, count, precision, "input");
     check_values(output, count, precision, "output");
 
-    let cubes = dispatch.cube_count(count);
-    let unit = dispatch.cube_dim();
+    let kernel = match precision {
+        Precision::F16 => &shaders::DPIR_GATHER_F16,
+        Precision::F32 => &shaders::DPIR_GATHER_F32,
+    };
+    let (groups, row_stride) = row_stride_1d(count, kernel.workgroup[0], client.properties().max_workgroups);
+    let push = GatherScatterPush {
+        width,
+        channels,
+        count: u32::try_from(count).expect("gather count fits in u32"),
+        row_stride,
+    };
 
-    // Safety: the input and output each hold the maps' values, as just asserted, and every read lands inside
-    // the input's whole 2x2 blocks.
-    unsafe {
-        let input_array = BufferArg::from_raw_parts(input.clone(), count);
-        let output_array = BufferArg::from_raw_parts(output.clone(), count);
-
-        match precision {
-            Precision::F16 => gather_kernel::launch_unchecked::<half::f16>(
-                client,
-                cubes,
-                unit,
-                input_array,
-                output_array,
-                width,
-                channels,
-            ),
-            Precision::F32 => gather_kernel::launch_unchecked::<f32>(
-                client,
-                cubes,
-                unit,
-                input_array,
-                output_array,
-                width,
-                channels,
-            ),
-        }
-    }
+    launch_groups(
+        client,
+        kernel,
+        &[],
+        &push,
+        &[input.whole(), output.whole()],
+        groups,
+    )
+    .map_err(CnnError::from)
 }
 
-/// The matmul a down or up layer's product runs on.
-pub(super) fn product_strategy(precision: Precision, offers_matrix: bool) -> MatmulStrategy {
-    if precision == Precision::F16 && offers_matrix {
-        return MatmulStrategy::SimpleCyclicCmma(Default::default());
-    }
-
-    MatmulStrategy::SimpleUnit(Default::default())
-}
-
-/// Multiplies the `rows` by `depth` matrix in `lhs` by the `depth` by `columns` matrix in `rhs` into the
-/// `rows` by `columns` matrix in `output`, each held contiguously in `precision`'s type.
+/// Multiplies `lhs` (`rows x depth`) by `rhs` (`depth x columns`) into `output` (`rows x columns`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the product"
+    reason = "each argument is a distinct input of the matrix product"
 )]
 pub fn matrix_product(
-    client: &Client,
-    lhs: &Handle,
+    client: &GpuClient,
+    lhs: &GpuBuffer,
     rows: usize,
     depth: usize,
-    rhs: &Handle,
+    rhs: &GpuBuffer,
     columns: usize,
     precision: Precision,
-    output: &Handle,
+    output: &GpuBuffer,
 ) -> Result<(), CnnError> {
-    check_values(lhs, rows * depth, precision, "left matrix");
-    check_values(rhs, depth * columns, precision, "right matrix");
-    check_values(output, rows * columns, precision, "output");
-
-    let dtype = elem_type(precision);
-    let lhs_shape = [rows, depth];
-    let rhs_shape = [depth, columns];
-    let out_shape = [rows, columns];
-    let lhs_strides = contiguous(&lhs_shape);
-    let rhs_strides = contiguous(&rhs_shape);
-    let out_strides = contiguous(&out_shape);
-    // Safety: the left matrix holds `rows x depth` values contiguously, as just asserted.
-    let lhs_tensor = unsafe { tensor(lhs, &lhs_shape, &lhs_strides) };
-    // Safety: the right matrix holds `depth x columns` values contiguously, as just asserted.
-    let rhs_tensor = unsafe { tensor(rhs, &rhs_shape, &rhs_strides) };
-    // Safety: the output holds `rows x columns` values contiguously, as just asserted.
-    let out_tensor = unsafe { tensor(output, &out_shape, &out_strides) };
-
-    let lhs_binding = InputBinding::new(lhs_tensor, dtype);
-    let rhs_binding = InputBinding::new(rhs_tensor, dtype);
-    let globals = uniform_globals(dtype);
-    let mut dtypes = MatmulElems::from_globals(&globals);
-    let offers_matrix = offers_cmma_16(client);
-    let strategy = product_strategy(precision, offers_matrix);
-    let launched = cubek_matmul::launch::launch_ref(
-        &strategy.into(),
-        client,
-        lhs_binding,
-        rhs_binding,
-        out_tensor,
-        &mut dtypes,
-    );
-
-    launched.map_err(matmul_failed)
+    run_gemm(client, lhs, rows, depth, rhs, columns, precision, output)
 }
 
-/// Scatters each sample of the `width` by `height` NHWC maps in `input` into a 2x2 block of `output`.
-///
-/// The output sample at a block's row and column takes input channels from `(row * 2 + column) * channels`,
-/// so `output` is twice as wide and twice as tall, with a quarter of the channels.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
+/// Scatters each sample of `width` by `height` NHWC maps in `input` into a 2x2 block of `output`.
 pub fn scatter(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    input: &Handle,
+    client: &GpuClient,
+    input: &GpuBuffer,
     width: u32,
     height: u32,
     channels: u32,
     precision: Precision,
-    output: &Handle,
-) {
+    output: &GpuBuffer,
+) -> Result<(), CnnError> {
     let count = (width * height * 4 * channels) as usize;
     check_values(input, count, precision, "input");
     check_values(output, count, precision, "output");
 
-    let cubes = dispatch.cube_count(count);
-    let unit = dispatch.cube_dim();
+    let kernel = match precision {
+        Precision::F16 => &shaders::DPIR_SCATTER_F16,
+        Precision::F32 => &shaders::DPIR_SCATTER_F32,
+    };
+    let (groups, row_stride) = row_stride_1d(count, kernel.workgroup[0], client.properties().max_workgroups);
+    let push = GatherScatterPush {
+        width,
+        channels,
+        count: u32::try_from(count).expect("scatter count fits in u32"),
+        row_stride,
+    };
 
-    // Safety: the input and output each hold the maps' values, as just asserted, and every read lands on the
-    // input sample under the output's 2x2 block.
-    unsafe {
-        let input_array = BufferArg::from_raw_parts(input.clone(), count);
-        let output_array = BufferArg::from_raw_parts(output.clone(), count);
-
-        match precision {
-            Precision::F16 => scatter_kernel::launch_unchecked::<half::f16>(
-                client,
-                cubes,
-                unit,
-                input_array,
-                output_array,
-                width,
-                channels,
-            ),
-            Precision::F32 => scatter_kernel::launch_unchecked::<f32>(
-                client,
-                cubes,
-                unit,
-                input_array,
-                output_array,
-                width,
-                channels,
-            ),
-        }
-    }
+    launch_groups(
+        client,
+        kernel,
+        &[],
+        &push,
+        &[input.whole(), output.whole()],
+        groups,
+    )
+    .map_err(CnnError::from)
 }
 
-/// Adds the first `count` values of `addend` to those of `values`, summing in f32.
+/// Adds the first `count` values of `addend` to `values` in place, summing in f32.
 pub fn add_in_place(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    values: &Handle,
-    addend: &Handle,
+    client: &GpuClient,
+    values: &GpuBuffer,
+    addend: &GpuBuffer,
     count: usize,
     precision: Precision,
-) {
-    check_values(values, count, precision, "values");
-    check_values(addend, count, precision, "addend");
-
-    let cubes = dispatch.cube_count(count);
-    let unit = dispatch.cube_dim();
-
-    // Safety: the values and the addend each hold `count` values, as just asserted.
-    unsafe {
-        let values_array = BufferArg::from_raw_parts(values.clone(), count);
-        let addend_array = BufferArg::from_raw_parts(addend.clone(), count);
-
-        match precision {
-            Precision::F16 => {
-                add_kernel::launch_unchecked::<half::f16>(client, cubes, unit, values_array, addend_array)
-            },
-            Precision::F32 => {
-                add_kernel::launch_unchecked::<f32>(client, cubes, unit, values_array, addend_array)
-            },
-        }
-    }
+) -> Result<(), CnnError> {
+    cnn_add_in_place(client, values, addend, count, precision)
 }
 
-/// Writes `core` of the padded tail's maps of the placement's region in `scratch` into `outputs`.
-///
-/// Channel `c` of each core sample goes to plane `c`, clamped to `0..=1` and scaled by `peak`. A core sample
-/// in the padding lies outside the planes and is not written.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the launch"
-)]
+/// Writes `core` of the padded tail's maps in `scratch` into `outputs`.
 pub fn write_out(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    scratch: &Handle,
+    client: &GpuClient,
+    scratch: &GpuBuffer,
     placement: Placement,
     core: Region,
     channels: u32,
     peak: f32,
     outputs: &[DevicePlane<'_>],
-) {
+) -> Result<(), CnnError> {
     let region = placement.region;
     assert!(region.contains(&core), "the core lies outside the region");
 
@@ -693,130 +339,38 @@ pub fn write_out(
 
     let core_samples = core.samples();
     let units = (core_samples * channels) as usize;
-    let scratch_channels = PADDED_CHANNELS as u32;
     let [first, second, third] = three_planes(outputs);
-    let first_array = first.array();
-    let second_array = second.array();
-    let third_array = third.array();
-    let cubes = dispatch.cube_count(units);
-    let unit = dispatch.cube_dim();
+    let kernel = &shaders::DPIR_WRITE_OUT;
+    let (groups, row_stride) = row_stride_1d(units, kernel.workgroup[0], client.properties().max_workgroups);
+    let push = WriteOutPush {
+        plane_width,
+        plane_height,
+        region_x: region.x,
+        region_y: region.y,
+        region_width: region.width,
+        left: placement.left,
+        top: placement.top,
+        core_x: core.x,
+        core_y: core.y,
+        core_width: core.width,
+        core_samples,
+        channels,
+        scratch_channels: PADDED_CHANNELS as u32,
+        row_stride,
+        peak,
+    };
+    let bindings = [scratch.whole(), first.range(), second.range(), third.range()];
 
-    // Safety: the scratch holds the region times 16 values, as just asserted, every read stays inside the
-    // region since the core lies inside it, and every write lands inside a plane, which the kernel checks.
-    unsafe {
-        let scratch_array = BufferArg::from_raw_parts(scratch.clone(), scratch_count);
-
-        write_out_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            scratch_array,
-            first_array,
-            second_array,
-            third_array,
-            plane_width,
-            plane_height,
-            region.x,
-            region.y,
-            region.width,
-            placement.left,
-            placement.top,
-            core.x,
-            core.y,
-            core.width,
-            core_samples,
-            channels,
-            scratch_channels,
-            peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups).map_err(CnnError::from)
 }
 
-/// Runs `layer`, a 3x3 convolution from the features to at most 16 channels, over the NHWC maps of `region`
-/// in `input`, into `scratch` as NHWC maps of 16 f32 channels.
-///
-/// The convolution paths run it on cooperative-matrix tiles. [BodyPath::Im2col](crate::cnn::BodyPath) runs a
-/// direct kernel that needs none.
+/// Runs `layer`, a 3x3 convolution from `in_channels` to at most 16 channels, into `scratch` (16 f32 channels).
 pub fn tail(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     layer: &PaddedLastLayer,
-    path: BodyPath,
-    input: &Handle,
+    input: &GpuBuffer,
     region: Region,
-    scratch: &Handle,
+    scratch: &GpuBuffer,
 ) -> Result<(), CnnError> {
-    match path {
-        BodyPath::Im2col => direct_tail(client, dispatch, layer, input, region, scratch),
-        BodyPath::Convolution | BodyPath::UnfusedConvolution => {
-            run_padded_layer(client, layer, input, region, scratch, true)?;
-        },
-    }
-
-    Ok(())
-}
-
-/// Runs `layer` over the NHWC maps of `region` in `input` one sample and channel a unit, into `scratch` as
-/// NHWC maps of 16 f32 channels.
-fn direct_tail(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    layer: &PaddedLastLayer,
-    input: &Handle,
-    region: Region,
-    scratch: &Handle,
-) {
-    let samples = region.samples() as usize;
-    let in_channels = layer.in_channels as usize;
-    let input_count = samples * in_channels;
-    let weight_count = PADDED_CHANNELS * 9 * in_channels;
-    let units = samples * PADDED_CHANNELS;
-    check_values(input, input_count, layer.precision, "input");
-    check_values(&layer.weights, weight_count, layer.precision, "tail's weights");
-    check_values(&layer.bias, PADDED_CHANNELS, Precision::F32, "tail's bias");
-    check_values(scratch, units, Precision::F32, "scratch");
-
-    let scratch_channels = PADDED_CHANNELS as u32;
-    let cubes = dispatch.cube_count(units);
-    let unit = dispatch.cube_dim();
-
-    // Safety: the input holds the region times `in` values, the weights `16 * 9 * in`, the bias 16 and the
-    // scratch the region times 16, as just asserted, and every read of the input stays inside the region.
-    unsafe {
-        let input_array = BufferArg::from_raw_parts(input.clone(), input_count);
-        let weights = BufferArg::from_raw_parts(layer.weights.clone(), weight_count);
-        let bias = BufferArg::from_raw_parts(layer.bias.clone(), PADDED_CHANNELS);
-        let scratch_array = BufferArg::from_raw_parts(scratch.clone(), units);
-
-        match layer.precision {
-            Precision::F16 => direct_tail_kernel::launch_unchecked::<half::f16>(
-                client,
-                cubes,
-                unit,
-                input_array,
-                weights,
-                bias,
-                scratch_array,
-                region.width,
-                region.height,
-                layer.in_channels,
-                layer.out_channels,
-                scratch_channels,
-            ),
-            Precision::F32 => direct_tail_kernel::launch_unchecked::<f32>(
-                client,
-                cubes,
-                unit,
-                input_array,
-                weights,
-                bias,
-                scratch_array,
-                region.width,
-                region.height,
-                layer.in_channels,
-                layer.out_channels,
-                scratch_channels,
-            ),
-        }
-    }
+    run_padded_layer(client, layer, input, region, scratch)
 }

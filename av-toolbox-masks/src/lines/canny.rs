@@ -20,20 +20,21 @@ use av_toolbox_gpu::{
     DeviceSide,
     FormatSet,
     FrameContext,
+    GpuClient,
     Mask as GpuMask,
     Offered,
     OutputFormats,
     ResolvedFormats,
     StreamFormat,
 };
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::dispatch::{gpu_error, launch_2d, launch_groups, row_stride_1d};
 use crate::luma::{Luma, accepts_luma, load_luma, produces_luma_mask};
-use crate::sizing::{Scratch, Sizing, mask_plane};
+use crate::shaders::lines as lines_shaders;
+use crate::sizing::{Scratch, mask_plane};
 
 const NAME: &str = "lines/canny";
 
@@ -75,75 +76,28 @@ impl CannyArgs {
     }
 }
 
-/// The gradient magnitude at a pixel, or 0 outside the plane.
-#[cube]
-fn magnitude_at(horizontal: &[f32], vertical: &[f32], width: u32, height: u32, column: i32, row: i32) -> f32 {
-    let mut magnitude = 0.0f32;
-
-    if column >= 0 && column < width as i32 && row >= 0 && row < height as i32 {
-        let index = row as u32 * width + column as u32;
-        magnitude = f32::abs(horizontal[index as usize]) + f32::abs(vertical[index as usize]);
-    }
-
-    magnitude
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SuppressPush {
+    samples: u32,
+    width: u32,
+    height: u32,
+    row_stride: u32,
+    low: f32,
+    high: f32,
 }
 
-/// Keeps pixels stronger than the neighbour behind them and at least the one ahead along their
-/// gradient, marking candidates and strong edges.
-#[cube(launch_unchecked)]
-fn suppress(
-    horizontal: &[f32],
-    vertical: &[f32],
-    candidates: &mut [u8],
-    strong: &mut [u8],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SobelSuppressPush {
     width: u32,
     height: u32,
     low: f32,
     high: f32,
-) {
-    if ABSOLUTE_POS >= candidates.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = (position % width) as i32;
-    let row = (position / width) as i32;
-    let across = horizontal[ABSOLUTE_POS];
-    let down = vertical[ABSOLUTE_POS];
-    let magnitude = f32::abs(across) + f32::abs(down);
-
-    let mut step_x = 1i32;
-    let mut step_y = 0i32;
-    if f32::abs(down) > f32::abs(across) * 2.4142135 {
-        step_x = 0i32;
-        step_y = 1i32;
-    } else if f32::abs(down) > f32::abs(across) * 0.41421357 {
-        if across * down > 0.0 {
-            step_y = 1i32;
-        } else {
-            step_y = -1i32;
-        }
-    }
-
-    let ahead = magnitude_at(horizontal, vertical, width, height, column + step_x, row + step_y);
-    let behind = magnitude_at(horizontal, vertical, width, height, column - step_x, row - step_y);
-    let kept = magnitude > behind && magnitude >= ahead;
-
-    if kept && magnitude > low {
-        candidates[ABSOLUTE_POS] = u8::cast_from(255u32);
-    } else {
-        candidates[ABSOLUTE_POS] = u8::cast_from(0u32);
-    }
-
-    if kept && magnitude > high {
-        strong[ABSOLUTE_POS] = u8::cast_from(255u32);
-    } else {
-        strong[ABSOLUTE_POS] = u8::cast_from(0u32);
-    }
 }
 
 struct CannyMask {
-    client: Client,
+    client: GpuClient,
     luma: Luma,
     smooth: Gaussian,
     low: f32,
@@ -161,14 +115,13 @@ impl Mask for CannyMask {
         let frame = inputs.take_frame(0).ok_or_else(no_frame)?;
 
         let context = &*context;
-        let sizing = Sizing(context);
         let width = self.luma.width;
         let height = self.luma.height;
         let samples = self.luma.samples();
 
         let luma = Scratch::new::<f32>(context, width, height);
         let luma_plane = luma.plane();
-        load_luma(&self.client, &sizing, NAME, &frame, &self.luma, luma_plane)?;
+        load_luma(&self.client, NAME, &frame, &self.luma, luma_plane)?;
 
         let temporary = Scratch::new::<f32>(context, width, height);
         let smoothed = Scratch::new::<f32>(context, width, height);
@@ -177,42 +130,65 @@ impl Mask for CannyMask {
             scratch: temporary.plane(),
             output: smoothed.plane(),
         };
-        self.smooth.apply(&self.client, &sizing, smooth_planes);
-
-        let horizontal = Scratch::new::<f32>(context, width, height);
-        let vertical = Scratch::new::<f32>(context, width, height);
-        let sobel_planes = SobelPlanes {
-            input: smoothed.plane(),
-            horizontal: horizontal.plane(),
-            vertical: vertical.plane(),
-        };
-        sobel(&self.client, &sizing, sobel_planes);
+        self.smooth
+            .apply(&self.client, smooth_planes)
+            .map_err(|error| gpu_error(NAME, error))?;
 
         let candidates = Scratch::new::<u8>(context, width, height);
         let strong = Scratch::new::<u8>(context, width, height);
-        let horizontal_read = horizontal.plane().array();
-        let vertical_read = vertical.plane().array();
-        let candidates_write = candidates.plane().array();
-        let strong_write = strong.plane().array();
-        let cubes = sizing.0.cube_count(samples);
-        let shape = sizing.0.cube_dim();
 
-        // Safety: every plane holds `samples` elements of its declared type and the kernel writes
-        // nothing past them.
-        unsafe {
-            suppress::launch_unchecked(
-                &self.client,
-                cubes,
-                shape,
-                horizontal_read,
-                vertical_read,
-                candidates_write,
-                strong_write,
+        if width.is_multiple_of(4) {
+            let push = SobelSuppressPush {
                 width,
                 height,
-                self.low,
-                self.high,
-            );
+                low: self.low,
+                high: self.high,
+            };
+            let bindings = [
+                smoothed.plane().range(),
+                candidates.plane().range(),
+                strong.plane().range(),
+            ];
+            launch_2d(
+                &self.client,
+                &lines_shaders::SOBEL_SUPPRESS_TILED,
+                &[],
+                &push,
+                &bindings,
+                width,
+                height,
+            )
+            .map_err(|error| gpu_error(NAME, error))?;
+        } else {
+            let horizontal = Scratch::new::<f32>(context, width, height);
+            let vertical = Scratch::new::<f32>(context, width, height);
+            let sobel_planes = SobelPlanes {
+                input: smoothed.plane(),
+                horizontal: horizontal.plane(),
+                vertical: vertical.plane(),
+            };
+            sobel(&self.client, sobel_planes).map_err(|error| gpu_error(NAME, error))?;
+
+            let words = samples.div_ceil(4);
+            let kernel = &lines_shaders::SUPPRESS;
+            let max_workgroups = self.client.properties().max_workgroups;
+            let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+            let push = SuppressPush {
+                samples: samples as u32,
+                width,
+                height,
+                row_stride,
+                low: self.low,
+                high: self.high,
+            };
+            let bindings = [
+                horizontal.plane().range(),
+                vertical.plane().range(),
+                candidates.plane().range(),
+                strong.plane().range(),
+            ];
+            launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
+                .map_err(|error| gpu_error(NAME, error))?;
         }
 
         let labels = Scratch::new::<u32>(context, width, height);
@@ -220,7 +196,7 @@ impl Mask for CannyMask {
             marks: candidates.plane(),
             labels: labels.plane(),
         };
-        label(&self.client, &sizing, label_planes);
+        label(&self.client, label_planes).map_err(|error| gpu_error(NAME, error))?;
 
         let counts = Scratch::new::<u32>(context, width, height);
         let count_planes = CountPlanes {
@@ -228,7 +204,7 @@ impl Mask for CannyMask {
             marks: strong.plane(),
             counts: counts.plane(),
         };
-        count(&self.client, &sizing, count_planes);
+        count(&self.client, count_planes).map_err(|error| gpu_error(NAME, error))?;
 
         let meta = frame.meta().clone();
         let format = self.luma.mask_format();
@@ -238,7 +214,7 @@ impl Mask for CannyMask {
             counts: counts.plane(),
             output: mask_plane(&output),
         };
-        keep(&self.client, &sizing, keep_planes, 1);
+        keep(&self.client, keep_planes, 1).map_err(|error| gpu_error(NAME, error))?;
 
         Ok(output)
     }
@@ -306,7 +282,7 @@ impl MaskDefinition for Canny {
 
         let luma = Luma::from_formats(NAME, formats)?;
         let client = context.client().clone();
-        let smooth = Gaussian::with_radius(&client, 0.8, 1);
+        let smooth = Gaussian::with_radius(&client, 0.8, 1).map_err(|error| gpu_error(NAME, error))?;
 
         Ok(Box::new(CannyMask {
             client,

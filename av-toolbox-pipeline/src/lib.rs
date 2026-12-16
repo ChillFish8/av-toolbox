@@ -18,7 +18,9 @@ mod testing;
 pub mod toml;
 pub mod variables;
 
-pub use self::backend::{OpenBackendError, open_backend};
+pub use av_toolbox_graph::QueueEstimate;
+
+pub use self::backend::{OpenBackendError, open_backend, open_backend_with_queues};
 pub use self::error::PipelineError;
 pub use self::load::{DiskFiles, Files, LoadFailure, Loaded, SourceFile, SourceMap, load};
 pub use self::pipeline::{CompiledPipeline, LiveSource, Pipeline, StageRef};

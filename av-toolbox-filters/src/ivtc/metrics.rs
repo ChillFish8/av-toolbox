@@ -21,15 +21,13 @@ use av_toolbox_cubek::ivtc::{
     segments,
     weave,
 };
-use av_toolbox_gpu::{Client, FrameContext, FrameFormat, FrameLayout};
-use cubecl::prelude::CubeElement;
-use cubecl::server::ServerError;
+use av_toolbox_gpu::{FrameContext, FrameFormat, FrameLayout, GpuClient, GpuError};
 
 use crate::aa::eedi2::subsampling_shifts;
+use crate::dispatch::gpu_error;
 use crate::ivtc::decision::{B, C, FrameMetrics, N, P, PairSums, U, is_scene_change};
 use crate::ivtc::matching::STAGE;
 use crate::scratch::Scratch;
-use crate::sizing::Sizing;
 
 /// How many weaves VFM builds of each frame, one per match.
 const MATCHES: usize = 5;
@@ -37,19 +35,19 @@ const MATCHES: usize = 5;
 /// The first and last columns VFM's field compare leaves out of a luma row.
 const COMPARE_EDGE: u32 = 8;
 
-fn unreadable_scene_sums(error: ServerError) -> StageError {
+fn unreadable_scene_sums(error: GpuError) -> StageError {
     let message = format!("{STAGE} could not read back its scene sums");
 
     StageError::with_source(message, error)
 }
 
-fn unreadable_field_sums(error: ServerError) -> StageError {
+fn unreadable_field_sums(error: GpuError) -> StageError {
     let message = format!("{STAGE} could not read back its field compare sums");
 
     StageError::with_source(message, error)
 }
 
-fn unreadable_mics(error: ServerError) -> StageError {
+fn unreadable_mics(error: GpuError) -> StageError {
     let message = format!("{STAGE} could not read back its mics");
 
     StageError::with_source(message, error)
@@ -92,7 +90,7 @@ pub(crate) struct Gathered {
 
 /// Measures every frame of a stream the way VFM does before it decides.
 pub(crate) struct MetricGatherer {
-    client: Client,
+    client: GpuClient,
     input: FrameFormat,
     settings: MetricSettings,
     shift: u32,
@@ -106,7 +104,7 @@ impl MetricGatherer {
     }
 
     /// A gatherer for frames of `input` at `bits` bits.
-    pub(crate) fn new(client: Client, input: FrameFormat, settings: MetricSettings, bits: u32) -> Self {
+    pub(crate) fn new(client: GpuClient, input: FrameFormat, settings: MetricSettings, bits: u32) -> Self {
         let peak = (1u64 << bits) - 1;
 
         Self {
@@ -136,7 +134,7 @@ impl MetricGatherer {
 
         let pairs = self.pair_sums(context, planes)?;
 
-        let woven = self.woven(context, planes);
+        let woven = self.woven(context, planes)?;
         let mics = self.mics(context, &woven)?;
 
         let metrics = FrameMetrics {
@@ -149,22 +147,26 @@ impl MetricGatherer {
     }
 
     /// The partial sums of `|first - second|` over two luma planes.
-    fn difference(&self, context: &FrameContext, first: &Scratch, second: &Scratch) -> Scratch {
+    fn difference(
+        &self,
+        context: &FrameContext,
+        first: &Scratch,
+        second: &Scratch,
+    ) -> Result<Scratch, StageError> {
         let first_plane = first.plane();
         let width = first_plane.width();
         let height = first_plane.height();
         let sums_len = segments(width) * height;
         let sums = Scratch::new::<u32>(context, sums_len, 1);
-        let sizing = Sizing(context);
 
         let difference_planes = DifferencePlanes {
             first: first_plane,
             second: second.plane(),
             sums: sums.plane(),
         };
-        difference_sums(&self.client, &sizing, difference_planes);
+        difference_sums(&self.client, difference_planes).map_err(|error| gpu_error(STAGE, error))?;
 
-        sums
+        Ok(sums)
     }
 
     /// The scene measure of difference sums `sums`, VapourSynth's PlaneStats difference of the luma.
@@ -184,11 +186,11 @@ impl MetricGatherer {
     ///
     /// When the next frame is the current one, its measure is the current frame's.
     fn scene_change(&self, context: &FrameContext, planes: &WindowPlanes) -> Result<bool, StageError> {
-        let current_sums = self.difference(context, &planes.current[0], &planes.previous[0]);
+        let current_sums = self.difference(context, &planes.current[0], &planes.previous[0])?;
         let next_sums = if planes.next_is_current {
             None
         } else {
-            let sums = self.difference(context, &planes.next[0], &planes.current[0]);
+            let sums = self.difference(context, &planes.next[0], &planes.current[0])?;
             Some(sums)
         };
 
@@ -239,7 +241,6 @@ impl MetricGatherer {
         pair: (usize, usize),
     ) -> Result<FieldSums, StageError> {
         let (first, second) = pair;
-        let sizing = Sizing(context);
 
         let mut launched = Vec::new();
         for plane_index in 0..self.compared_planes() {
@@ -275,7 +276,7 @@ impl MetricGatherer {
                 map: map.plane(),
                 sums: sums.plane(),
             };
-            compare_fields(&self.client, &sizing, compare_planes, pass);
+            compare_fields(&self.client, compare_planes, pass).map_err(|error| gpu_error(STAGE, error))?;
 
             launched.push([differences, map, sums]);
         }
@@ -292,8 +293,7 @@ impl MetricGatherer {
     }
 
     /// Every match's weave, by raw match number, each plane woven from the frames the match names.
-    fn woven(&self, context: &FrameContext, planes: &WindowPlanes) -> Vec<Vec<Scratch>> {
-        let sizing = Sizing(context);
+    fn woven(&self, context: &FrameContext, planes: &WindowPlanes) -> Result<Vec<Vec<Scratch>>, StageError> {
         let frames = [
             planes.previous.as_slice(),
             planes.current.as_slice(),
@@ -317,7 +317,8 @@ impl MetricGatherer {
                     other: other.plane(),
                     output: output.plane(),
                 };
-                weave(&self.client, &sizing, weave_planes, matching_parity);
+                weave(&self.client, weave_planes, matching_parity)
+                    .map_err(|error| gpu_error(STAGE, error))?;
 
                 match_planes.push(output);
             }
@@ -325,7 +326,7 @@ impl MetricGatherer {
             woven.push(match_planes);
         }
 
-        woven
+        Ok(woven)
     }
 
     /// The planes whose comb masks reach the mic, luma alone or every plane with `chroma`.
@@ -339,7 +340,6 @@ impl MetricGatherer {
 
     /// `calcMI`'s count of each weave in `woven`, by raw match number.
     fn mics(&self, context: &FrameContext, woven: &[Vec<Scratch>]) -> Result<[u32; MATCHES], StageError> {
-        let sizing = Sizing(context);
         let luma = woven[C][0].plane();
         let luma_width = luma.width();
         let luma_height = luma.height();
@@ -348,7 +348,7 @@ impl MetricGatherer {
 
         let results = Scratch::new::<u32>(context, MATCHES as u32, 1);
         let counts = Scratch::new::<u32>(context, count_len as u32, 1);
-        clear_mics(&self.client, &sizing, results.plane());
+        clear_mics(&self.client, results.plane()).map_err(|error| gpu_error(STAGE, error))?;
 
         let masks: Vec<Scratch> = woven[C][..self.masked_planes()]
             .iter()
@@ -364,7 +364,8 @@ impl MetricGatherer {
                     input: plane.plane(),
                     mask: mask.plane(),
                 };
-                comb_mask(&self.client, &sizing, comb_planes, self.settings.cthresh);
+                comb_mask(&self.client, comb_planes, self.settings.cthresh)
+                    .map_err(|error| gpu_error(STAGE, error))?;
             }
 
             if let [luma_mask, u_mask, v_mask] = masks.as_slice() {
@@ -374,7 +375,8 @@ impl MetricGatherer {
                     v: v_mask.plane(),
                     luma: luma_mask.plane(),
                 };
-                chroma_into_luma(&self.client, &sizing, chroma_masks, shift_x, shift_y);
+                chroma_into_luma(&self.client, chroma_masks, shift_x, shift_y)
+                    .map_err(|error| gpu_error(STAGE, error))?;
             }
 
             let mic_planes = MicPlanes {
@@ -382,7 +384,7 @@ impl MetricGatherer {
                 counts: counts.plane(),
                 results: results.plane(),
             };
-            mic(&self.client, &sizing, mic_planes, blocks, slot as u32);
+            mic(&self.client, mic_planes, blocks, slot as u32).map_err(|error| gpu_error(STAGE, error))?;
         }
 
         let read = self.read_u32(results.plane());
@@ -393,11 +395,8 @@ impl MetricGatherer {
         Ok(mics)
     }
 
-    fn read_u32(&self, plane: DevicePlane<'_>) -> Result<Vec<u32>, ServerError> {
-        let handle = plane.handle().clone();
-        let bytes = self.client.read_one(handle)?;
-
-        Ok(u32::from_bytes(&bytes).to_vec())
+    fn read_u32(&self, plane: DevicePlane<'_>) -> Result<Vec<u32>, GpuError> {
+        crate::dispatch::read_range(&self.client, plane.range())
     }
 }
 

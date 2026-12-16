@@ -12,7 +12,7 @@ use av_toolbox_core::{
     StreamType,
 };
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_cubek::cnn::{BodyPath, CnnError, LayerRun, Precision};
+use av_toolbox_cubek::cnn::{CnnError, LayerRun, Precision};
 use av_toolbox_cubek::dpir::{
     Dpir as Network,
     DpirMaps,
@@ -30,7 +30,6 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
@@ -39,6 +38,7 @@ use av_toolbox_gpu::{
     FrameFormat,
     FrameLayout,
     FrameMeta,
+    GpuClient,
     Offered,
     OutputFormats,
     Plane,
@@ -57,20 +57,19 @@ use crate::checks::{accepts_integer_or_f32_frames, between_f32};
 use crate::cnn::{
     PrecisionName,
     allocation_cap,
-    body_path,
     broken_model,
     checked_precision,
+    cnn_plan,
     failed_run,
+    failed_warm_up,
     kernel_summary,
-    path_name,
     unreadable_model,
-    warmed_path,
 };
 use crate::deblock::staging::{Staging, centre_of, stage_in, stage_out};
+use crate::dispatch::gpu_error;
 use crate::planes::ChannelName;
 use crate::scratch::{Scratch, device_plane};
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 pub(crate) const STAGE: &str = "deblock/dpir";
 
@@ -371,7 +370,7 @@ pub(super) fn level_summary(layers: &[LayerRun]) -> String {
 }
 
 /// Reads, parses and uploads `variant`'s weights.
-fn load_network(client: &Client, variant: Variant, precision: Precision) -> Result<Network, StageError> {
+fn load_network(client: &GpuClient, variant: Variant, precision: Precision) -> Result<Network, StageError> {
     let store = Store::from_environment();
     let located = locate(&store, variant)?;
     let file = variant.file_name();
@@ -422,10 +421,9 @@ fn run_sizes(runs: &Runs, input: &FrameFormat) -> Vec<(u32, u32)> {
     sizes
 }
 
-/// The sixteen feature maps one run works in, four of each level's size, and the im2col columns.
+/// The sixteen feature maps one run works in, four of each level's size.
 struct MapBuffers {
     levels: [[PlaneBuffer; 4]; 4],
-    columns: Option<PlaneBuffer>,
 }
 
 impl MapBuffers {
@@ -433,53 +431,37 @@ impl MapBuffers {
         let levels = sizes
             .level_bytes
             .map(|bytes| [(); 4].map(|_| context.scratch(bytes)));
-        let columns = match sizes.column_bytes {
-            0 => None,
-            bytes => Some(context.scratch(bytes)),
-        };
 
-        Self { levels, columns }
+        Self { levels }
     }
 
     fn maps(&self) -> DpirMaps<'_> {
         let levels = self
             .levels
             .each_ref()
-            .map(|level| level.each_ref().map(PlaneBuffer::handle));
-        let columns = self.columns.as_ref().map(PlaneBuffer::handle);
+            .map(|level| level.each_ref().map(PlaneBuffer::gpu_buffer));
 
-        DpirMaps { levels, columns }
+        DpirMaps { levels }
     }
 }
 
-/// Warms the network up at every size on `path`, giving every run's layers in turn.
+/// Warms the network up at every size, giving every run's layers in turn.
 fn warm_every_size(
-    client: &Client,
+    client: &GpuClient,
     context: &FrameContext,
     network: &Network,
-    path: BodyPath,
     sizes: &[(u32, u32)],
     cap: usize,
 ) -> Result<Vec<LayerRun>, CnnError> {
-    let sizing = Sizing(context);
     let precision = network.precision();
     let mut layers = Vec::new();
 
     for (width, height) in sizes {
-        let scratch = scratch_sizes(precision, path, *width, *height, cap);
+        let scratch = scratch_sizes(precision, *width, *height, cap);
         let buffers = MapBuffers::new(context, &scratch);
         let maps = buffers.maps();
 
-        let warmed = warm_up(
-            client,
-            &sizing,
-            network,
-            path,
-            *width,
-            *height,
-            scratch.tile,
-            maps,
-        )?;
+        let warmed = warm_up(client, network, *width, *height, scratch.tile, maps)?;
         layers.extend(warmed);
     }
 
@@ -563,22 +545,19 @@ impl FilterDefinition for Dpir {
 
         let client = context.client();
         let variant = runs.variant();
-        let network = load_network(client, variant, precision)?;
+        let plan = cnn_plan(context);
+        let network = load_network(client, variant, precision)?.with_plan(plan);
 
         let frame_context = context.frame_context();
         let sizes = run_sizes(&runs, &input);
-        let chosen = body_path(capabilities, precision);
         let cap = allocation_cap(capabilities);
-        let warmed = warmed_path(STAGE, chosen, |path| {
-            warm_every_size(client, &frame_context, &network, path, &sizes, cap)
-        })?;
-        let (path, layers) = warmed;
+        let layers = warm_every_size(client, &frame_context, &network, &sizes, cap)
+            .map_err(|error| failed_warm_up(STAGE, error))?;
 
-        let path_label = path_name(path);
         let summary = level_summary(&layers);
         tracing::info!(
             stage = STAGE,
-            "warmed up on the {path_label} path, with the ResBlock convolutions on {summary}",
+            "warmed up DPIR, with the ResBlock convolutions on {summary}",
         );
 
         let staging = Staging::of(&input);
@@ -589,7 +568,6 @@ impl FilterDefinition for Dpir {
         let deblocker = Deblocker {
             client: client.clone(),
             network,
-            path,
             runs,
             format: input,
             output,
@@ -603,9 +581,8 @@ impl FilterDefinition for Dpir {
 
 /// Runs `deblock/dpir` on every frame, with the network uploaded and warmed up at build.
 struct Deblocker {
-    client: Client,
+    client: GpuClient,
     network: Network,
-    path: BodyPath,
     runs: Runs,
     format: FrameFormat,
     output: FrameFormat,
@@ -642,14 +619,12 @@ impl Deblocker {
             .map(|(channel, _)| centre_of(self.format.sample, *channel))
             .collect();
 
-        let staged: Vec<Scratch> = sources
-            .iter()
-            .zip(&centres)
-            .map(|((_, plane), centre)| {
-                // Safety: `staging` was made from the clip's sample format, which every source plane holds.
-                unsafe { stage_in(&self.client, context, self.staging, plane, *centre) }
-            })
-            .collect();
+        let mut staged = Vec::with_capacity(sources.len());
+        for ((_, plane), centre) in sources.iter().zip(&centres) {
+            let values = stage_in(&self.client, context, self.staging, plane, *centre)
+                .map_err(|error| gpu_error(STAGE, error))?;
+            staged.push(values);
+        }
         let results: Vec<Scratch> = sources
             .iter()
             .map(|_| Scratch::new::<f32>(context, width, height))
@@ -662,16 +637,13 @@ impl Deblocker {
             outputs: &outputs,
         };
         let precision = self.network.precision();
-        let scratch = scratch_sizes(precision, self.path, width, height, self.cap);
+        let scratch = scratch_sizes(precision, width, height, self.cap);
         let buffers = MapBuffers::new(context, &scratch);
         let maps = buffers.maps();
-        let sizing = Sizing(context);
         let peak = self.staging.peak();
         let ran = deblock(
             &self.client,
-            &sizing,
             &self.network,
-            self.path,
             planes,
             strength,
             peak,
@@ -679,24 +651,15 @@ impl Deblocker {
             maps,
         );
         if let Err(error) = ran {
-            return Err(failed_run(STAGE, self.path, error));
+            return Err(failed_run(STAGE, error));
         }
 
         let mut written = Vec::with_capacity(sources.len());
         for (index, (channel, source)) in sources.iter().enumerate() {
             let target = self.fresh_plane(context, source, meta)?;
 
-            // Safety: `fresh_plane` allocates F32 planes.
-            unsafe {
-                stage_out(
-                    &self.client,
-                    context,
-                    self.staging,
-                    outputs[index],
-                    &target,
-                    *channel,
-                );
-            }
+            stage_out(&self.client, self.staging, outputs[index], &target, *channel)
+                .map_err(|error| gpu_error(STAGE, error))?;
 
             written.push(target);
         }
@@ -717,15 +680,12 @@ impl Deblocker {
         };
 
         let target = self.fresh_plane(context, source, meta)?;
-        let sizing = Sizing(context);
+        let source_plane = device_plane(source);
+        let target_plane = device_plane(&target);
 
-        // Safety: `staging` was made from the clip's sample format, which every source plane holds.
-        let source_plane = unsafe { device_plane(source) };
-
-        // Safety: `fresh_plane` allocates F32 planes.
-        let target_plane = unsafe { device_plane(&target) };
-
-        codes.convert(&self.client, &sizing, source_plane, target_plane, channel);
+        codes
+            .convert(&self.client, source_plane, target_plane, channel)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok(target)
     }

@@ -18,7 +18,6 @@ use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
     Channel,
-    Client,
     ColourRange,
     DeviceSide,
     FormatSet,
@@ -26,6 +25,7 @@ use av_toolbox_gpu::{
     FrameContext,
     FrameFormat,
     FrameLayout,
+    GpuClient,
     Matrix,
     Offered,
     OutputFormats,
@@ -40,8 +40,8 @@ use serde::Deserialize;
 
 use crate::bits::sample_kind;
 use crate::checks::accepts_integer_or_f32_frames;
+use crate::dispatch::gpu_error;
 use crate::scratch::{Scratch, device_plane};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "blend/heatmap";
 const CLIP: usize = 0;
@@ -359,7 +359,8 @@ impl FilterDefinition for Heatmap {
         let painting = painting(&args, &clip)?;
 
         let client = context.client().clone();
-        let heatmap = heatmap::Heatmap::new(&client, painting, clip.height);
+        let heatmap =
+            heatmap::Heatmap::new(&client, painting, clip.height).map_err(|error| gpu_error(STAGE, error))?;
         let painter = HeatmapPainter {
             client,
             clip,
@@ -373,7 +374,7 @@ impl FilterDefinition for Heatmap {
 
 /// Paints every map frame over its clip frame.
 struct HeatmapPainter {
-    client: Client,
+    client: GpuClient,
     clip: FrameFormat,
     heatmap: heatmap::Heatmap,
     smooths: bool,
@@ -399,13 +400,8 @@ fn frame_planes<'a>(frame: &'a Frame, format: &FrameFormat) -> Result<[&'a Plane
 }
 
 /// The planes as device planes, read or written as the samples they hold.
-///
-/// # Safety
-///
-/// Every kernel given the returned planes must use their sample format as its element type.
-unsafe fn device_planes(planes: [&Plane; 3]) -> [DevicePlane<'_>; 3] {
-    // Safety: the caller guarantees the element type, and a plane holds `width * height` of them.
-    planes.map(|plane| unsafe { device_plane(plane) })
+fn device_planes(planes: [&Plane; 3]) -> [DevicePlane<'_>; 3] {
+    planes.map(device_plane)
 }
 
 impl StageInstance for HeatmapPainter {}
@@ -425,16 +421,9 @@ impl Filter for HeatmapPainter {
         let scratch = self.smooths.then(|| Scratch::new::<f32>(context, width, height));
         let smoothed = self.smooths.then(|| Scratch::new::<f32>(context, width, height));
 
-        // Safety: both frames are in the clip's format, which the painting was built for, so their
-        // planes hold the samples `apply` reads and writes.
-        let picture = unsafe { device_planes(sources) };
-
-        // Safety: as above.
-        let output_planes = unsafe { device_planes(targets) };
-
-        // Safety: the map is an F32 grey frame, checked when the stage was built, and `apply`
-        // reads it as f32.
-        let map_device = unsafe { device_plane(map_plane) };
+        let picture = device_planes(sources);
+        let output_planes = device_planes(targets);
+        let map_device = device_plane(map_plane);
 
         let planes = HeatmapPlanes {
             picture,
@@ -443,8 +432,9 @@ impl Filter for HeatmapPainter {
             smoothed: smoothed.as_ref().map(Scratch::plane),
             output: output_planes,
         };
-        let sizing = Sizing(context);
-        self.heatmap.apply(&self.client, &sizing, planes);
+        self.heatmap
+            .apply(&self.client, planes)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         Ok(vec![output])
     }

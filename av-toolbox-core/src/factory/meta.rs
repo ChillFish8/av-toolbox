@@ -1,5 +1,4 @@
 use av_toolbox_gpu::{
-    Backend,
     BuildContext,
     BuildTask,
     Capabilities,
@@ -80,9 +79,9 @@ impl<D: MetaSinkDefinition> PreparedMetaSink for Prepared<D> {
         D::accepts_input(capabilities, &self.args, index, offered, inputs)
     }
 
-    fn build(
+    fn build_on(
         self: Box<Self>,
-        backend: &Backend,
+        context: &BuildContext,
         formats: &ResolvedFormats,
     ) -> Result<Box<dyn MetaSink>, BuildStageError> {
         let identifier = self.identifier;
@@ -92,7 +91,7 @@ impl<D: MetaSinkDefinition> PreparedMetaSink for Prepared<D> {
             formats,
         };
 
-        backend
+        context
             .build(task)
             .map_err(|source| BuildStageError::Build { identifier, source })
     }

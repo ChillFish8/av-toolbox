@@ -1,73 +1,18 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use super::{MotionField, assert_field, assert_whole_pel_field, clamp_i32};
-use crate::Dispatch;
+use super::{MotionField, assert_field, assert_whole_pel_field};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::motion as motion_shaders;
 
-/// The block of a grid, `count` blocks long and `step` apart, that contains `position` clamped into the grid.
-///
-/// `span` is `count * step`. Clamping `position` into it finds the same block as clamping it into the
-/// frame, since only the last block reaches past the frame's edge.
-#[cube]
-fn block_at(position: i32, #[comptime] span: u32, #[comptime] step: u32, #[comptime] count: u32) -> u32 {
-    let clamped = clamp_i32(position, span as i32) as u32;
-
-    u32::min(clamped / step, count - 1)
-}
-
-/// Joins `first` and `second` one block per unit, from the centre of each block of `seed`.
-///
-/// The walk reads `first` at the block, moves by that vector and reads `second` where it lands. The
-/// seed is the sum of both. Only the block lookups clamp, the position keeps its true value.
-#[cube(launch_unchecked)]
-fn chain_kernel(
-    first: &[i32],
-    second: &[i32],
-    seed: &mut [i32],
-    #[comptime] step: u32,
-    #[comptime] across: u32,
-    #[comptime] down: u32,
-) {
-    let blocks = comptime!(across * down);
-    if ABSOLUTE_POS >= blocks as usize {
-        terminate!();
-    }
-
-    let block = ABSOLUTE_POS as u32;
-    let bx = block % across;
-    let by = block / across;
-    let span_x = comptime!(across * step);
-    let span_y = comptime!(down * step);
-
-    let mut pos_x = (bx * step + step / 2) as i32;
-    let mut pos_y = (by * step + step / 2) as i32;
-    let mut acc_x = 0i32;
-    let mut acc_y = 0i32;
-
-    let first_x = block_at(pos_x, span_x, step, across);
-    let first_y = block_at(pos_y, span_y, step, down);
-    let first_base = (first_y * across + first_x) * 2;
-    let first_dx = first[first_base as usize];
-    let first_dy = first[(first_base + 1) as usize];
-
-    acc_x += first_dx;
-    acc_y += first_dy;
-    pos_x += first_dx;
-    pos_y += first_dy;
-
-    let second_x = block_at(pos_x, span_x, step, across);
-    let second_y = block_at(pos_y, span_y, step, down);
-    let second_base = (second_y * across + second_x) * 2;
-    let second_dx = second[second_base as usize];
-    let second_dy = second[(second_base + 1) as usize];
-
-    acc_x += second_dx;
-    acc_y += second_dy;
-
-    let slot = (block * 2) as usize;
-    seed[slot] = acc_x;
-    seed[slot + 1] = acc_y;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ChainPush {
+    step: u32,
+    across: u32,
+    down: u32,
+    blocks: u32,
+    row_stride: u32,
 }
 
 /// Joins `first`, the field from frame `a` to `b`, with `second`, from `b` to `c`, into a seed from `a`
@@ -76,12 +21,11 @@ fn chain_kernel(
 /// Each block follows `first` from its centre, then adds the vector of the block of `second` it lands
 /// in. All three fields share one grid and hold whole pixel vectors, so each has `pel` 1.
 pub fn chain(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     first: &MotionField<'_>,
     second: &MotionField<'_>,
     seed: &MotionField<'_>,
-) {
+) -> Result<(), GpuError> {
     assert_field(first);
     assert_field(second);
     assert_field(seed);
@@ -98,25 +42,21 @@ pub fn chain(
     );
 
     let grid = &seed.grid;
-    let cubes = dispatch.cube_count(grid.blocks());
-    let unit = dispatch.cube_dim();
-    let first_array = first.planes.vectors.array();
-    let second_array = second.planes.vectors.array();
-    let seed_array = seed.planes.vectors.array();
+    let blocks = grid.blocks();
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(blocks, motion_shaders::CHAIN.workgroup[0], max_workgroups);
+    let push = ChainPush {
+        step: grid.step,
+        across: grid.across,
+        down: grid.down,
+        blocks: blocks as u32,
+        row_stride,
+    };
+    let bindings = [
+        first.planes.vectors.range(),
+        second.planes.vectors.range(),
+        seed.planes.vectors.range(),
+    ];
 
-    // Safety: every field holds two i32 per block of `grid`, each unit reads one block of each field,
-    // clamped to the grid, and writes its own block of the seed.
-    unsafe {
-        chain_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            first_array,
-            second_array,
-            seed_array,
-            grid.step,
-            grid.across,
-            grid.down,
-        );
-    }
+    launch_groups(client, &motion_shaders::CHAIN, &[], &push, &bindings, groups)
 }

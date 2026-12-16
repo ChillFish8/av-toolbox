@@ -292,3 +292,32 @@ fn the_default_ring_mask_neither_stays_zero_nor_fires_everywhere() {
     );
     assert!(ring_mask.contains(&0.0), "the ring mask is set everywhere");
 }
+
+#[test]
+fn non_multiple_of_16_fused_and_fallback_paths_match_reference() {
+    let input = frame(37, 29, FrameLayout::Grey, SampleFormat::U8, ChromaLocation::Left);
+    let selected = [true];
+
+    matches_dering_reference(input, json!({}), dering(8), &selected);
+
+    let incedge_expected = DeringParams {
+        incedge: true,
+        ..dering(8)
+    };
+    matches_dering_reference(input, json!({ "incedge": true }), incedge_expected, &selected);
+
+    let fallback_args = json!({
+        "mrad": 2,
+        "msmooth": 0,
+        "minp": 2,
+        "sharp": 2
+    });
+    let fallback_expected = DeringParams {
+        mrad: 2,
+        msmooth: 0,
+        minp: 2,
+        sharp: 2,
+        ..dering(8)
+    };
+    matches_dering_reference(input, fallback_args, fallback_expected, &selected);
+}

@@ -1,11 +1,11 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use crate::blur::{BlurPlanes, Gaussian, Storage};
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::matrix::{Coefficients, MatrixSamples, SampleRange, scaling};
-use crate::{DevicePlane, Dispatch, Edge, assert_plane, assert_plane_sized};
+use crate::shaders::analysis as analysis_shaders;
+use crate::{DevicePlane, Edge, assert_plane, assert_plane_sized};
 
 /// The default share of the scale that paints nothing.
 pub const FLOOR: f32 = 0.25;
@@ -112,29 +112,11 @@ fn as_fractions(colour: [f32; 3]) -> [f32; 3] {
     colour.map(|channel| channel / 255.0)
 }
 
-/// The weights BT.709 gives red, green and blue in the brightness of an RGB picture.
-const GREY_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
-
 /// The palette buffer holds a [Shading](crate::heatmap::Shading) as the kernels read it.
 ///
 /// A multiply shading is its three stops, then its base and gain. An overlay shading is its colour,
 /// then its opacity, with the rest left at zero.
 const PALETTE_VALUES: usize = 11;
-
-/// Where a multiply shading's middle stop starts in the palette.
-const MIDDLE_STOP: u32 = 3;
-
-/// Where a multiply shading's last stop starts in the palette.
-const LAST_STOP: u32 = 6;
-
-/// Where a multiply shading's base sits in the palette.
-const BASE: u32 = 9;
-
-/// Where a multiply shading's gain sits in the palette.
-const GAIN: u32 = 10;
-
-/// Where an overlay shading's opacity sits in the palette, after its colour.
-const OPACITY: u32 = 3;
 
 fn palette_values(shading: Shading) -> Vec<f32> {
     let mut values = match shading {
@@ -174,7 +156,7 @@ pub struct HeatmapPlanes<'a> {
 pub struct Heatmap {
     painting: Painting,
     gaussian: Option<Gaussian>,
-    palette: Handle,
+    palette: GpuBuffer,
     height: u32,
 }
 
@@ -186,17 +168,16 @@ struct Encoding {
     chroma_offset: f32,
     chroma_scale: f32,
     largest: f32,
-    rounds: bool,
 }
 
 impl Encoding {
     fn new(painting: &Painting) -> Self {
         let (luma_offset, luma_scale) = scaling(painting.samples, painting.range, false);
         let (chroma_offset, chroma_scale) = scaling(painting.samples, painting.range, true);
-        let (largest, rounds) = match painting.samples {
-            MatrixSamples::U8 => (255.0, true),
-            MatrixSamples::U16 { bits } => (((1u32 << bits) - 1) as f32, true),
-            MatrixSamples::F32 => (0.0, false),
+        let largest = match painting.samples {
+            MatrixSamples::U8 => 255.0,
+            MatrixSamples::U16 { bits } => ((1u32 << bits) - 1) as f32,
+            MatrixSamples::F32 => 0.0,
         };
 
         Self {
@@ -205,8 +186,65 @@ impl Encoding {
             chroma_offset: chroma_offset as f32,
             chroma_scale: chroma_scale as f32,
             largest,
-            rounds,
         }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PaintRgbPush {
+    samples: u32,
+    words: u32,
+    row_stride: u32,
+    scale: f32,
+    floor: f32,
+    offset: f32,
+    span: f32,
+    largest: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PaintLumaPush {
+    samples: u32,
+    words: u32,
+    row_stride: u32,
+    scale: f32,
+    floor: f32,
+    luma_offset: f32,
+    luma_scale: f32,
+    weight_red: f32,
+    weight_blue: f32,
+    largest: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PaintChromaPush {
+    samples: u32,
+    words: u32,
+    row_stride: u32,
+    width: u32,
+    height: u32,
+    chroma_width: u32,
+    width_shift: u32,
+    height_shift: u32,
+    scale: f32,
+    floor: f32,
+    luma_offset: f32,
+    luma_scale: f32,
+    chroma_offset: f32,
+    chroma_scale: f32,
+    weight_red: f32,
+    weight_blue: f32,
+    largest: f32,
+}
+
+fn dispatch_count(samples: usize, format: MatrixSamples) -> usize {
+    match format {
+        MatrixSamples::U8 => samples.div_ceil(4),
+        MatrixSamples::U16 { .. } => samples.div_ceil(2),
+        MatrixSamples::F32 => samples,
     }
 }
 
@@ -214,36 +252,29 @@ impl Heatmap {
     /// A painting of clips `height` rows tall, with its palette already on the device.
     ///
     /// When the painting smooths, its gaussian is put on the device too.
-    pub fn new(client: &Client, painting: Painting, height: u32) -> Self {
-        let gaussian = painting.smooth.then(|| {
+    pub fn new(client: &GpuClient, painting: Painting, height: u32) -> Result<Self, GpuError> {
+        let gaussian = if painting.smooth {
             let sigma = sigma_for(height);
-            Gaussian::new(client, sigma)
-        });
+            Some(Gaussian::new(client, sigma)?)
+        } else {
+            None
+        };
 
-        let shading = shading(painting.style);
-        let values = palette_values(shading);
-        let bytes = f32::as_bytes(&values);
-        let palette = client.create_from_slice(bytes);
+        let style_shading = shading(painting.style);
+        let values = palette_values(style_shading);
+        let palette = client.upload_read_only(&values)?;
 
-        Self {
+        Ok(Self {
             painting,
             gaussian,
             palette,
             height,
-        }
+        })
     }
 
-    fn overlays(&self) -> bool {
-        let shading = shading(self.painting.style);
-
-        matches!(shading, Shading::Overlay { .. })
-    }
-
-    fn palette(&self) -> BufferArg {
-        let handle = self.palette.clone();
-
-        // Safety: the palette buffer was made from exactly `PALETTE_VALUES` f32 values.
-        unsafe { BufferArg::from_raw_parts(handle, PALETTE_VALUES) }
+    fn overlays(&self) -> u32 {
+        let style_shading = shading(self.painting.style);
+        u32::from(matches!(style_shading, Shading::Overlay { .. }))
     }
 
     /// Paints `planes.map` over `planes.picture` into `planes.output`.
@@ -251,7 +282,7 @@ impl Heatmap {
     /// When the painting smooths, the map is blurred into `planes.smoothed` first and painted from
     /// there. Otherwise the map is painted as it is. Integer outputs are rounded to nearest and
     /// clamped to their depth.
-    pub fn apply(&self, client: &Client, dispatch: &impl Dispatch, planes: HeatmapPlanes<'_>) {
+    pub fn apply(&self, client: &GpuClient, planes: HeatmapPlanes<'_>) -> Result<(), GpuError> {
         let width = planes.map.width();
         let height = planes.map.height();
         assert_eq!(
@@ -269,24 +300,29 @@ impl Heatmap {
 
         self.assert_picture_planes(&planes, width, height);
 
-        let values = self.map_values(client, dispatch, &planes);
+        let values = self.map_values(client, &planes)?;
+        let encoding = Encoding::new(&self.painting);
 
-        match self.painting.samples {
-            MatrixSamples::U8 => self.launch::<u8>(client, dispatch, planes, values),
-            MatrixSamples::U16 { .. } => self.launch::<u16>(client, dispatch, planes, values),
-            MatrixSamples::F32 => self.launch::<f32>(client, dispatch, planes, values),
+        match self.painting.layout {
+            PaintLayout::Rgb => self.launch_rgb(client, planes, values, encoding),
+            PaintLayout::Yuv {
+                width_shift,
+                height_shift,
+            } => {
+                self.launch_luma(client, planes, values, encoding)?;
+                self.launch_chroma(client, planes, values, encoding, (width_shift, height_shift))
+            },
         }
     }
 
     /// The plane the painting reads its map values from, blurring the map into it when smoothing.
     fn map_values<'a>(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         planes: &HeatmapPlanes<'a>,
-    ) -> DevicePlane<'a> {
+    ) -> Result<DevicePlane<'a>, GpuError> {
         let Some(gaussian) = &self.gaussian else {
-            return planes.map;
+            return Ok(planes.map);
         };
 
         let scratch = planes.scratch.expect("a smoothing heatmap needs a scratch plane");
@@ -299,9 +335,9 @@ impl Heatmap {
             scratch,
             output: smoothed,
         };
-        gaussian.apply_with_edge(client, dispatch, blur_planes, Edge::Clamp, Storage::F32);
+        gaussian.apply_with_edge(client, blur_planes, Edge::Clamp, Storage::F32)?;
 
-        smoothed
+        Ok(smoothed)
     }
 
     fn assert_picture_planes(&self, planes: &HeatmapPlanes<'_>, width: u32, height: u32) {
@@ -347,422 +383,134 @@ impl Heatmap {
         }
     }
 
-    fn launch<E: Scalar>(
+    fn launch_rgb(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
-        planes: HeatmapPlanes<'_>,
-        values: DevicePlane<'_>,
-    ) {
-        let encoding = Encoding::new(&self.painting);
-
-        match self.painting.layout {
-            PaintLayout::Rgb => self.launch_rgb::<E>(client, dispatch, planes, values, encoding),
-            PaintLayout::Yuv {
-                width_shift,
-                height_shift,
-            } => {
-                let shifts = (width_shift, height_shift);
-                self.launch_luma::<E>(client, dispatch, planes, values, encoding);
-                self.launch_chroma::<E>(client, dispatch, planes, values, encoding, shifts);
-            },
-        }
-    }
-
-    fn launch_rgb<E: Scalar>(
-        &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         planes: HeatmapPlanes<'_>,
         values: DevicePlane<'_>,
         encoding: Encoding,
-    ) {
-        let [red, green, blue] = planes.picture.map(|plane| plane.array());
-        let [red_out, green_out, blue_out] = planes.output.map(|plane| plane.array());
-        let values_array = values.array();
-        let palette = self.palette();
+    ) -> Result<(), GpuError> {
         let samples = values.samples();
-        let cubes = dispatch.cube_count(samples);
-        let unit = dispatch.cube_dim();
-        let overlays = self.overlays();
+        let words = dispatch_count(samples, self.painting.samples);
+        let kernel = match self.painting.samples {
+            MatrixSamples::U8 => &analysis_shaders::PAINT_RGB_U8,
+            MatrixSamples::U16 { .. } => &analysis_shaders::PAINT_RGB_U16,
+            MatrixSamples::F32 => &analysis_shaders::PAINT_RGB_F32,
+        };
+        let max_workgroups = client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+        let push = PaintRgbPush {
+            samples: samples as u32,
+            words: words as u32,
+            row_stride,
+            scale: self.painting.scale,
+            floor: self.painting.floor,
+            offset: encoding.luma_offset,
+            span: encoding.luma_scale,
+            largest: encoding.largest,
+        };
+        let spec = [self.overlays()];
+        let bindings = [
+            planes.picture[0].range(),
+            planes.picture[1].range(),
+            planes.picture[2].range(),
+            values.range(),
+            self.palette.whole(),
+            planes.output[0].range(),
+            planes.output[1].range(),
+            planes.output[2].range(),
+        ];
 
-        // Safety: every plane holds `width * height` samples, checked by `apply`, and the palette
-        // holds its `PALETTE_VALUES` values.
-        unsafe {
-            paint_rgb::launch_unchecked::<E>(
-                client,
-                cubes,
-                unit,
-                red,
-                green,
-                blue,
-                values_array,
-                palette,
-                red_out,
-                green_out,
-                blue_out,
-                self.painting.scale,
-                self.painting.floor,
-                encoding.luma_offset,
-                encoding.luma_scale,
-                encoding.largest,
-                encoding.rounds,
-                overlays,
-            );
-        }
+        launch_groups(client, kernel, &spec, &push, &bindings, groups)
     }
 
-    fn launch_luma<E: Scalar>(
+    fn launch_luma(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         planes: HeatmapPlanes<'_>,
         values: DevicePlane<'_>,
         encoding: Encoding,
-    ) {
+    ) -> Result<(), GpuError> {
         let (weight_red, weight_blue) = self.painting.coefficients.weights();
-        let luma = planes.picture[0].array();
-        let values_array = values.array();
-        let palette = self.palette();
-        let luma_out = planes.output[0].array();
         let samples = values.samples();
-        let cubes = dispatch.cube_count(samples);
-        let unit = dispatch.cube_dim();
-        let overlays = self.overlays();
+        let words = dispatch_count(samples, self.painting.samples);
+        let kernel = match self.painting.samples {
+            MatrixSamples::U8 => &analysis_shaders::PAINT_LUMA_U8,
+            MatrixSamples::U16 { .. } => &analysis_shaders::PAINT_LUMA_U16,
+            MatrixSamples::F32 => &analysis_shaders::PAINT_LUMA_F32,
+        };
+        let max_workgroups = client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+        let push = PaintLumaPush {
+            samples: samples as u32,
+            words: words as u32,
+            row_stride,
+            scale: self.painting.scale,
+            floor: self.painting.floor,
+            luma_offset: encoding.luma_offset,
+            luma_scale: encoding.luma_scale,
+            weight_red: weight_red as f32,
+            weight_blue: weight_blue as f32,
+            largest: encoding.largest,
+        };
+        let spec = [self.overlays()];
+        let bindings = [
+            planes.picture[0].range(),
+            values.range(),
+            self.palette.whole(),
+            planes.output[0].range(),
+        ];
 
-        // Safety: the luma, map value and luma output planes hold `width * height` samples, checked
-        // by `apply`, and the palette holds its `PALETTE_VALUES` values.
-        unsafe {
-            paint_luma::launch_unchecked::<E>(
-                client,
-                cubes,
-                unit,
-                luma,
-                values_array,
-                palette,
-                luma_out,
-                self.painting.scale,
-                self.painting.floor,
-                encoding.luma_offset,
-                encoding.luma_scale,
-                weight_red as f32,
-                weight_blue as f32,
-                encoding.largest,
-                encoding.rounds,
-                overlays,
-            );
-        }
+        launch_groups(client, kernel, &spec, &push, &bindings, groups)
     }
 
-    fn launch_chroma<E: Scalar>(
+    fn launch_chroma(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         planes: HeatmapPlanes<'_>,
         values: DevicePlane<'_>,
         encoding: Encoding,
         shifts: (u32, u32),
-    ) {
+    ) -> Result<(), GpuError> {
         let (width_shift, height_shift) = shifts;
         let (weight_red, weight_blue) = self.painting.coefficients.weights();
-        let width = values.width();
-        let height = values.height();
-        let chroma_width = planes.output[1].width();
-        let luma = planes.picture[0].array();
-        let values_array = values.array();
-        let palette = self.palette();
-        let blue_out = planes.output[1].array();
-        let red_out = planes.output[2].array();
         let samples = planes.output[1].samples();
-        let cubes = dispatch.cube_count(samples);
-        let unit = dispatch.cube_dim();
-        let overlays = self.overlays();
+        let words = dispatch_count(samples, self.painting.samples);
+        let kernel = match self.painting.samples {
+            MatrixSamples::U8 => &analysis_shaders::PAINT_CHROMA_U8,
+            MatrixSamples::U16 { .. } => &analysis_shaders::PAINT_CHROMA_U16,
+            MatrixSamples::F32 => &analysis_shaders::PAINT_CHROMA_F32,
+        };
+        let max_workgroups = client.properties().max_workgroups;
+        let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+        let push = PaintChromaPush {
+            samples: samples as u32,
+            words: words as u32,
+            row_stride,
+            width: values.width(),
+            height: values.height(),
+            chroma_width: planes.output[1].width(),
+            width_shift,
+            height_shift,
+            scale: self.painting.scale,
+            floor: self.painting.floor,
+            luma_offset: encoding.luma_offset,
+            luma_scale: encoding.luma_scale,
+            chroma_offset: encoding.chroma_offset,
+            chroma_scale: encoding.chroma_scale,
+            weight_red: weight_red as f32,
+            weight_blue: weight_blue as f32,
+            largest: encoding.largest,
+        };
+        let spec = [self.overlays()];
+        let bindings = [
+            planes.picture[0].range(),
+            values.range(),
+            self.palette.whole(),
+            planes.output[1].range(),
+            planes.output[2].range(),
+        ];
 
-        // Safety: the luma and map value planes hold `width * height` samples and both chroma
-        // outputs hold `chroma_width` by the shifted height, checked by `apply`. Every pixel read
-        // is clipped to the frame, and the palette holds its `PALETTE_VALUES` values.
-        unsafe {
-            paint_chroma::launch_unchecked::<E>(
-                client,
-                cubes,
-                unit,
-                luma,
-                values_array,
-                palette,
-                blue_out,
-                red_out,
-                width,
-                height,
-                chroma_width,
-                width_shift,
-                height_shift,
-                self.painting.scale,
-                self.painting.floor,
-                encoding.luma_offset,
-                encoding.luma_scale,
-                encoding.chroma_offset,
-                encoding.chroma_scale,
-                weight_red as f32,
-                weight_blue as f32,
-                encoding.largest,
-                encoding.rounds,
-                overlays,
-            );
-        }
+        launch_groups(client, kernel, &spec, &push, &bindings, groups)
     }
-}
-
-/// How strongly a map `value` paints, between 0 and 1. A NaN paints nothing.
-#[cube]
-fn strength(value: f32, scale: f32, floor: f32) -> f32 {
-    let defined = select(f32::is_nan(value), 0.0, value);
-    let lifted = (defined / scale - floor) / (1.0 - floor);
-
-    f32::clamp(lifted, 0.0, 1.0)
-}
-
-/// A code value as a fraction of its span, clamped to between 0 and 1.
-#[cube]
-fn normalised(code: f32, offset: f32, scale: f32) -> f32 {
-    let fraction = (code - offset) / scale;
-
-    f32::clamp(fraction, 0.0, 1.0)
-}
-
-/// One channel of the colour a pixel of brightness `grey` paints with at `strength`.
-///
-/// `overlays` picks how the palette is read, as an overlay shading or as a multiply shading.
-#[cube]
-fn colour_channel(
-    palette: &[f32],
-    channel: u32,
-    grey: f32,
-    strength: f32,
-    #[comptime] overlays: bool,
-) -> f32 {
-    if overlays {
-        overlaid_channel(palette, channel, grey, strength)
-    } else {
-        multiplied_channel(palette, channel, grey, strength)
-    }
-}
-
-/// One channel of the palette's colour mixed over a pixel of brightness `grey` at `strength`.
-#[cube]
-fn overlaid_channel(palette: &[f32], channel: u32, grey: f32, strength: f32) -> f32 {
-    let cover = palette[OPACITY as usize] * strength;
-
-    grey * (1.0 - cover) + palette[channel as usize] * cover
-}
-
-/// One channel of the palette's ramp at `strength`, times a pixel of brightness `grey`.
-#[cube]
-fn multiplied_channel(palette: &[f32], channel: u32, grey: f32, strength: f32) -> f32 {
-    let brightness = palette[BASE as usize] + palette[GAIN as usize] * grey;
-    let mut from = palette[(MIDDLE_STOP + channel) as usize];
-    let mut to = palette[(LAST_STOP + channel) as usize];
-    let mut fraction = (strength - 0.5) * 2.0;
-
-    if strength <= 0.5 {
-        from = palette[channel as usize];
-        to = palette[(MIDDLE_STOP + channel) as usize];
-        fraction = strength * 2.0;
-    }
-
-    let tint = from + (to - from) * fraction;
-
-    brightness * tint
-}
-
-/// A value between 0 and 1, or centred on 0 for chroma, as a code value of the output.
-#[cube]
-fn encoded(value: f32, offset: f32, scale: f32, largest: f32, #[comptime] rounds: bool) -> f32 {
-    let mut code = offset + scale * value;
-
-    if rounds {
-        let rounded = f32::floor(code + 0.5);
-        code = f32::clamp(rounded, 0.0, largest);
-    }
-
-    code
-}
-
-/// The luma, blue difference and red difference of one painted pixel of a YUV clip.
-#[cube]
-fn painted_yuv(
-    luma_code: f32,
-    value: f32,
-    palette: &[f32],
-    scale: f32,
-    floor: f32,
-    luma_offset: f32,
-    luma_scale: f32,
-    weight_red: f32,
-    weight_blue: f32,
-    #[comptime] overlays: bool,
-) -> (f32, f32, f32) {
-    let grey = normalised(luma_code, luma_offset, luma_scale);
-    let pixel_strength = strength(value, scale, floor);
-    let red = colour_channel(palette, 0, grey, pixel_strength, overlays);
-    let green = colour_channel(palette, 1, grey, pixel_strength, overlays);
-    let blue = colour_channel(palette, 2, grey, pixel_strength, overlays);
-
-    let weight_green = 1.0 - weight_red - weight_blue;
-    let luma = weight_red * red + weight_green * green + weight_blue * blue;
-    let blue_difference = (blue - luma) / (2.0 * (1.0 - weight_blue));
-    let red_difference = (red - luma) / (2.0 * (1.0 - weight_red));
-
-    (luma, blue_difference, red_difference)
-}
-
-#[cube(launch_unchecked)]
-fn paint_rgb<E: Scalar>(
-    red: &[E],
-    green: &[E],
-    blue: &[E],
-    values: &[f32],
-    palette: &[f32],
-    red_out: &mut [E],
-    green_out: &mut [E],
-    blue_out: &mut [E],
-    scale: f32,
-    floor: f32,
-    offset: f32,
-    span: f32,
-    largest: f32,
-    #[comptime] rounds: bool,
-    #[comptime] overlays: bool,
-) {
-    if ABSOLUTE_POS >= red_out.len() {
-        terminate!();
-    }
-
-    let red_value = f32::cast_from(red[ABSOLUTE_POS]);
-    let green_value = f32::cast_from(green[ABSOLUTE_POS]);
-    let blue_value = f32::cast_from(blue[ABSOLUTE_POS]);
-    let red_grey = GREY_WEIGHTS[0] * normalised(red_value, offset, span);
-    let green_grey = GREY_WEIGHTS[1] * normalised(green_value, offset, span);
-    let blue_grey = GREY_WEIGHTS[2] * normalised(blue_value, offset, span);
-    let grey = red_grey + green_grey + blue_grey;
-    let pixel_strength = strength(values[ABSOLUTE_POS], scale, floor);
-
-    let red_colour = colour_channel(palette, 0, grey, pixel_strength, overlays);
-    let green_colour = colour_channel(palette, 1, grey, pixel_strength, overlays);
-    let blue_colour = colour_channel(palette, 2, grey, pixel_strength, overlays);
-    let red_code = encoded(red_colour, offset, span, largest, rounds);
-    let green_code = encoded(green_colour, offset, span, largest, rounds);
-    let blue_code = encoded(blue_colour, offset, span, largest, rounds);
-
-    red_out[ABSOLUTE_POS] = E::cast_from(red_code);
-    green_out[ABSOLUTE_POS] = E::cast_from(green_code);
-    blue_out[ABSOLUTE_POS] = E::cast_from(blue_code);
-}
-
-#[cube(launch_unchecked)]
-fn paint_luma<E: Scalar>(
-    luma: &[E],
-    values: &[f32],
-    palette: &[f32],
-    luma_out: &mut [E],
-    scale: f32,
-    floor: f32,
-    luma_offset: f32,
-    luma_scale: f32,
-    weight_red: f32,
-    weight_blue: f32,
-    largest: f32,
-    #[comptime] rounds: bool,
-    #[comptime] overlays: bool,
-) {
-    if ABSOLUTE_POS >= luma_out.len() {
-        terminate!();
-    }
-
-    let luma_code = f32::cast_from(luma[ABSOLUTE_POS]);
-    let (painted, _, _) = painted_yuv(
-        luma_code,
-        values[ABSOLUTE_POS],
-        palette,
-        scale,
-        floor,
-        luma_offset,
-        luma_scale,
-        weight_red,
-        weight_blue,
-        overlays,
-    );
-    let code = encoded(painted, luma_offset, luma_scale, largest, rounds);
-
-    luma_out[ABSOLUTE_POS] = E::cast_from(code);
-}
-
-/// Writes each chroma sample as the average chroma of the painted pixels it covers inside the frame.
-#[cube(launch_unchecked)]
-fn paint_chroma<E: Scalar>(
-    luma: &[E],
-    values: &[f32],
-    palette: &[f32],
-    blue_out: &mut [E],
-    red_out: &mut [E],
-    width: u32,
-    height: u32,
-    chroma_width: u32,
-    width_shift: u32,
-    height_shift: u32,
-    scale: f32,
-    floor: f32,
-    luma_offset: f32,
-    luma_scale: f32,
-    chroma_offset: f32,
-    chroma_scale: f32,
-    weight_red: f32,
-    weight_blue: f32,
-    largest: f32,
-    #[comptime] rounds: bool,
-    #[comptime] overlays: bool,
-) {
-    if ABSOLUTE_POS >= blue_out.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let chroma_column = position % chroma_width;
-    let chroma_row = position / chroma_width;
-    let first_column = chroma_column << width_shift;
-    let first_row = chroma_row << height_shift;
-    let end_column = u32::min((chroma_column + 1) << width_shift, width);
-    let end_row = u32::min((chroma_row + 1) << height_shift, height);
-
-    let mut blue_total = 0.0;
-    let mut red_total = 0.0;
-    let mut count = 0.0;
-
-    for row in first_row..end_row {
-        for column in first_column..end_column {
-            let index = (row * width + column) as usize;
-            let luma_code = f32::cast_from(luma[index]);
-            let (_, blue_difference, red_difference) = painted_yuv(
-                luma_code,
-                values[index],
-                palette,
-                scale,
-                floor,
-                luma_offset,
-                luma_scale,
-                weight_red,
-                weight_blue,
-                overlays,
-            );
-
-            blue_total += blue_difference;
-            red_total += red_difference;
-            count += 1.0;
-        }
-    }
-
-    let blue_code = encoded(blue_total / count, chroma_offset, chroma_scale, largest, rounds);
-    let red_code = encoded(red_total / count, chroma_offset, chroma_scale, largest, rounds);
-
-    blue_out[ABSOLUTE_POS] = E::cast_from(blue_code);
-    red_out[ABSOLUTE_POS] = E::cast_from(red_code);
 }

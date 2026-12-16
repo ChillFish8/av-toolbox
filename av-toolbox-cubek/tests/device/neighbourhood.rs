@@ -26,11 +26,9 @@ use av_toolbox_cubek::testing::{
     reference_smooth,
     reference_spread,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, assert_close, backend, empty, plane, read_f32, seeded_plane, upload_f32};
+use crate::support::{assert_close, backend, empty, plane, read_f32, seeded_plane, upload_f32};
 
-/// Which neighbourhood operation a device run performs.
 #[derive(Debug, Clone, Copy)]
 pub enum Operation {
     Extreme(Extreme, Shape),
@@ -42,101 +40,78 @@ pub enum Operation {
     Spread(Spread),
 }
 
-struct Neighbours {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-    operation: Operation,
-}
-
-impl BuildTask for Neighbours {
-    type Output = Vec<f32>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let output = empty(client, bytes);
-        let input_plane = plane(&input, self.width, self.height);
-        let output_plane = plane(&output, self.width, self.height);
-
-        match self.operation {
-            Operation::Extreme(which, shape) => {
-                let planes = NeighbourPlanes {
-                    input: input_plane,
-                    output: output_plane,
-                };
-                extreme(client, &sizing, planes, which, shape);
-            },
-            Operation::Smooth(which) => {
-                let planes = NeighbourPlanes {
-                    input: input_plane,
-                    output: output_plane,
-                };
-                smooth(client, &sizing, planes, which);
-            },
-            Operation::Median(radius) => {
-                let planes = NeighbourPlanes {
-                    input: input_plane,
-                    output: output_plane,
-                };
-                median(client, &sizing, planes, radius);
-            },
-            Operation::Prewitt(peak) => {
-                let planes = NeighbourPlanes {
-                    input: input_plane,
-                    output: output_plane,
-                };
-                prewitt(client, &sizing, planes, peak);
-            },
-            Operation::MinBlur(radius) => {
-                let blurred = empty(client, bytes);
-                let median_plane = empty(client, bytes);
-                let planes = MinBlurPlanes {
-                    input: input_plane,
-                    blurred: plane(&blurred, self.width, self.height),
-                    median: plane(&median_plane, self.width, self.height),
-                    output: output_plane,
-                };
-                let blur = BinomialChain::new(client, radius);
-                min_blur(client, &sizing, planes, &blur);
-            },
-            Operation::BinomialChain(radius) => {
-                let planes = NeighbourPlanes {
-                    input: input_plane,
-                    output: output_plane,
-                };
-                let blur = BinomialChain::new(client, radius);
-                blur.apply(client, &sizing, planes);
-            },
-            Operation::Spread(which) => {
-                let planes = NeighbourPlanes {
-                    input: input_plane,
-                    output: output_plane,
-                };
-                spread(client, &sizing, planes, which);
-            },
-        }
-
-        read_f32(client, &output)
-    }
-}
-
 pub fn on_device(input: &[f32], width: u32, height: u32, operation: Operation) -> Vec<f32> {
-    let task = Neighbours {
-        input: input.to_vec(),
-        width,
-        height,
-        operation,
-    };
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
 
-    backend().build(task)
+    let input_buf = upload_f32(client, input);
+    let output = empty(client, bytes);
+    let input_plane = plane(&input_buf, width, height);
+    let output_plane = plane(&output, width, height);
+
+    match operation {
+        Operation::Extreme(which, shape) => {
+            let planes = NeighbourPlanes {
+                input: input_plane,
+                output: output_plane,
+            };
+            extreme(client, planes, which, shape).expect("extreme should dispatch");
+        },
+        Operation::Smooth(which) => {
+            let planes = NeighbourPlanes {
+                input: input_plane,
+                output: output_plane,
+            };
+            smooth(client, planes, which).expect("smooth should dispatch");
+        },
+        Operation::Median(radius) => {
+            let planes = NeighbourPlanes {
+                input: input_plane,
+                output: output_plane,
+            };
+            median(client, planes, radius).expect("median should dispatch");
+        },
+        Operation::Prewitt(peak) => {
+            let planes = NeighbourPlanes {
+                input: input_plane,
+                output: output_plane,
+            };
+            prewitt(client, planes, peak).expect("prewitt should dispatch");
+        },
+        Operation::MinBlur(radius) => {
+            let blurred = empty(client, bytes);
+            let median_plane = empty(client, bytes);
+            let planes = MinBlurPlanes {
+                input: input_plane,
+                blurred: plane(&blurred, width, height),
+                median: plane(&median_plane, width, height),
+                output: output_plane,
+            };
+            let blur = BinomialChain::new(client, radius).expect("binomial chain should build");
+            min_blur(client, planes, &blur).expect("min_blur should dispatch");
+        },
+        Operation::BinomialChain(radius) => {
+            let planes = NeighbourPlanes {
+                input: input_plane,
+                output: output_plane,
+            };
+            let blur = BinomialChain::new(client, radius).expect("binomial chain should build");
+            blur.apply(client, planes)
+                .expect("binomial chain should dispatch");
+        },
+        Operation::Spread(which) => {
+            let planes = NeighbourPlanes {
+                input: input_plane,
+                output: output_plane,
+            };
+            spread(client, planes, which).expect("spread should dispatch");
+        },
+    }
+
+    read_f32(client, &output)
 }
 
-/// A busy integer-valued plane.
 pub fn busy(width: u32, height: u32) -> Vec<f32> {
     (0..width * height)
         .map(|index| {
@@ -226,8 +201,6 @@ fn triangle(value: u32, period: u32) -> u32 {
     }
 }
 
-/// A plane whose ramps and turning points spread MinBlur's radius 2 pick across all three of its
-/// branches.
 fn branchy(width: u32, height: u32) -> Vec<f32> {
     let noise = busy(width, height);
 
@@ -244,7 +217,6 @@ fn branchy(width: u32, height: u32) -> Vec<f32> {
         .collect()
 }
 
-/// How many samples of `input` land on each of MinBlur's radius 2 branches, on the CPU.
 fn radius_2_branch_counts(input: &[f32], width: u32, height: u32) -> (usize, usize, usize) {
     let blurred_once = reference_smooth(input, width, height, Smooth::Binomial);
     let blurred = reference_smooth(&blurred_once, width, height, Smooth::Box);
@@ -318,7 +290,6 @@ fn min_blur_on_a_narrow_plane_matches_the_reference() {
     }
 }
 
-/// A binomial then `radius - 1` box passes on the CPU.
 fn reference_binomial_chain(input: &[f32], width: u32, height: u32, radius: u32) -> Vec<f32> {
     let mut blurred = reference_smooth(input, width, height, Smooth::Binomial);
     for _ in 1..radius {
@@ -345,7 +316,6 @@ fn every_binomial_chain_matches_the_smooth_chain() {
     }
 }
 
-/// How many samples of `expected` differ from `input` by more than `tolerance`, out of the total.
 fn changed_share(input: &[f32], expected: &[f32], tolerance: f32) -> f32 {
     let changed = input
         .iter()
@@ -390,49 +360,32 @@ fn both_spreads_match_the_reference() {
     }
 }
 
-/// What a device chain wrote to its output, and what its input held afterwards.
 struct ChainRun {
     output: Vec<f32>,
     input_after: Vec<f32>,
 }
 
-struct Chained {
-    input: Vec<f32>,
-    width: u32,
-    height: u32,
-    steps: Vec<Step>,
-}
+fn run_chain(input: &[f32], width: u32, height: u32, steps: &[Step]) -> ChainRun {
+    let backend = backend();
+    let client = backend.client();
+    let bytes = size_of_val(input);
 
-impl BuildTask for Chained {
-    type Output = ChainRun;
+    let input_buf = upload_f32(client, input);
+    let scratch = empty(client, bytes);
+    let output = empty(client, bytes);
+    let planes = ChainPlanes {
+        input: plane(&input_buf, width, height),
+        scratch: plane(&scratch, width, height),
+        output: plane(&output, width, height),
+    };
+    chain(client, planes, steps).expect("chain should dispatch");
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let frame_context = build.frame_context();
-        let sizing = Sizing(frame_context);
-        let bytes = self.input.len() * size_of::<f32>();
-
-        let input = upload_f32(client, &self.input);
-        let scratch = empty(client, bytes);
-        let output = empty(client, bytes);
-        let planes = ChainPlanes {
-            input: plane(&input, self.width, self.height),
-            scratch: plane(&scratch, self.width, self.height),
-            output: plane(&output, self.width, self.height),
-        };
-        chain(client, &sizing, planes, &self.steps);
-
-        let output_values = read_f32(client, &output);
-        let input_after = read_f32(client, &input);
-
-        ChainRun {
-            output: output_values,
-            input_after,
-        }
+    ChainRun {
+        output: read_f32(client, &output),
+        input_after: read_f32(client, &input_buf),
     }
 }
 
-/// The largest difference between two planes at one sample.
 fn largest_error(actual: &[f32], expected: &[f32]) -> f32 {
     actual
         .iter()
@@ -460,17 +413,8 @@ fn odd_and_even_chains_land_in_the_output() {
             let input = busy(width, height);
             let label = format!("{} steps {width}x{height}", steps.len());
             let expected = reference_chain(&input, width, height, &steps);
+            let run = run_chain(&input, width, height, &steps);
 
-            let task = Chained {
-                input: input.clone(),
-                width,
-                height,
-                steps: steps.clone(),
-            };
-            let run = backend().build(task);
-
-            // Every value is a whole multiple of 1/64 below 256, so each spread's sum is exact in
-            // f32. The measured error is 0.
             let error = largest_error(&run.output, &expected);
             println!("{label}: largest error {error}");
             assert_eq!(run.output, expected, "{label}: the output differs");
@@ -485,14 +429,7 @@ fn a_single_step_chain_lands_in_the_output_and_leaves_the_input() {
     let (width, height) = (37, 23);
     let input = busy(width, height);
     let expected = reference_chain(&input, width, height, &steps);
-
-    let task = Chained {
-        input: input.clone(),
-        width,
-        height,
-        steps,
-    };
-    let run = backend().build(task);
+    let run = run_chain(&input, width, height, &steps);
 
     assert_eq!(run.output, expected, "the output differs");
     assert_eq!(run.input_after, input, "the input changed");
@@ -535,5 +472,43 @@ fn a_thin_plane_median_matches_the_reference() {
         let input = busy(width, height);
 
         check_median(&input, width, height);
+    }
+}
+
+#[test]
+fn non_tile_multiple_and_degenerate_sizes_match_the_reference() {
+    let sizes = [(17, 17), (33, 19), (1, 1), (1, 19), (19, 1)];
+    let shapes = [
+        Shape::Square,
+        Shape::Plus,
+        Shape::Horizontal,
+        Shape::Vertical,
+        Shape::Corners,
+    ];
+
+    for (width, height) in sizes {
+        let input = seeded_plane(width, height);
+
+        check_median(&input, width, height);
+
+        for radius in 1..=3 {
+            let actual = on_device(&input, width, height, Operation::MinBlur(radius));
+            let expected = reference_min_blur(&input, width, height, radius);
+            assert_close(&actual, &expected, 1e-6);
+        }
+
+        for which in [Extreme::Maximum, Extreme::Minimum] {
+            for shape in shapes {
+                let actual = on_device(&input, width, height, Operation::Extreme(which, shape));
+                let expected = reference_extreme(&input, width, height, which, shape);
+                assert_eq!(actual, expected, "{which:?} {shape:?} {width}x{height}");
+            }
+        }
+
+        for which in [Spread::Inflate, Spread::Deflate] {
+            let actual = on_device(&input, width, height, Operation::Spread(which));
+            let expected = reference_spread(&input, width, height, which);
+            assert_eq!(actual, expected, "{which:?} {width}x{height}");
+        }
     }
 }

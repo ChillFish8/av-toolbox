@@ -1,5 +1,4 @@
 use av_toolbox_cubek::motion::{BlockGrid, FieldBuffers, MotionSettings, SceneFlags};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::support::backend;
 
@@ -12,35 +11,25 @@ struct FieldShape {
     pel: u32,
 }
 
-/// Asks for a field of a 100x60 frame's grid, and for a flag.
-struct BufferRun {
-    grid: BlockGrid,
-    pel: u32,
-    scored: bool,
-}
+fn run_buffers(grid: BlockGrid, pel: u32, scored: bool) -> (FieldShape, u32, u32) {
+    let backend = backend();
+    let client = backend.client();
+    let buffers = FieldBuffers::new(client, &grid).expect("field buffers should allocate");
+    let field = buffers.field(pel, scored);
+    let shape = FieldShape {
+        vectors: (field.planes.vectors.width(), field.planes.vectors.height()),
+        sads: (field.planes.sads.width(), field.planes.sads.height()),
+        confidence: field
+            .planes
+            .confidence
+            .map(|confidence| (confidence.width(), confidence.height())),
+        pel: field.pel,
+    };
 
-impl BuildTask for BufferRun {
-    type Output = (FieldShape, u32, u32);
+    let flags = SceneFlags::new(client, 3).expect("scene flags should allocate");
+    let flag = flags.flag(2);
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let buffers = FieldBuffers::new(client, &self.grid);
-        let field = buffers.field(self.pel, self.scored);
-        let shape = FieldShape {
-            vectors: (field.planes.vectors.width(), field.planes.vectors.height()),
-            sads: (field.planes.sads.width(), field.planes.sads.height()),
-            confidence: field
-                .planes
-                .confidence
-                .map(|confidence| (confidence.width(), confidence.height())),
-            pel: field.pel,
-        };
-
-        let flags = SceneFlags::new(client, 3);
-        let flag = flags.flag(2);
-
-        (shape, flags.plane().width(), flag.index)
-    }
+    (shape, flags.plane().width(), flag.index)
 }
 
 #[test]
@@ -48,8 +37,7 @@ fn field_buffers_give_a_field_on_their_grid() {
     let grid = BlockGrid::new(&MotionSettings::default(), 100, 60);
 
     for (pel, scored) in [(1, false), (2, true)] {
-        let task = BufferRun { grid, pel, scored };
-        let (shape, flag_count, flag_index) = backend().build(task);
+        let (shape, flag_count, flag_index) = run_buffers(grid, pel, scored);
 
         let expected = FieldShape {
             vectors: grid.vector_dims(),

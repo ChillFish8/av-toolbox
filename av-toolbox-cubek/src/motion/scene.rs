@@ -1,15 +1,19 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use super::{MotionField, assert_field};
 use crate::DevicePlane;
+use crate::dispatch::launch_groups;
+use crate::shaders::motion as motion_shaders;
 
-/// The units that count one field's blocks between them.
-const REDUCE_UNITS: u32 = 64;
-
-/// How many halvings reduce `REDUCE_UNITS` partial counts to one.
-const REDUCE_STEPS: u32 = REDUCE_UNITS.trailing_zeros();
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SceneFlagPush {
+    flag_index: u32,
+    blocks: u32,
+    thscd2: u32,
+    threshold: f32,
+}
 
 /// MVTools' scene-change rule. A field with more than `thscd2` of every 255 blocks above `thscd1` is a
 /// scene change.
@@ -52,72 +56,17 @@ pub(crate) fn assert_flag(flag: &SceneFlag<'_>) {
     );
 }
 
-/// Counts the blocks of one field above `threshold` and sets its flag if there are too many.
-///
-/// Every cube takes one field, and its units count a share of the blocks each before halving their
-/// counts down to one in shared memory.
-#[cube(launch_unchecked)]
-fn scene_flag_kernel(
-    sads: &Sequence<Box<[f32]>>,
-    flags: &mut [u32],
-    threshold: f32,
-    #[comptime] count: u32,
-    #[comptime] blocks: u32,
-    #[comptime] thscd2: u32,
-) {
-    let mut partial = Shared::<[u32]>::new_slice(comptime!(REDUCE_UNITS as usize));
-
-    #[unroll]
-    for field in 0..count {
-        if CUBE_POS == field as usize {
-            let mut changed = 0u32;
-            let mut block = UNIT_POS;
-            while block < blocks {
-                if sads.index(field as usize)[block as usize] > threshold {
-                    changed += 1u32;
-                }
-
-                block += REDUCE_UNITS;
-            }
-
-            partial[UNIT_POS as usize] = changed;
-            sync_cube();
-
-            #[unroll]
-            for step in 1..=REDUCE_STEPS {
-                let stride = comptime!(REDUCE_UNITS >> step);
-                if UNIT_POS < stride {
-                    let other = partial[(UNIT_POS + stride) as usize];
-                    partial[UNIT_POS as usize] += other;
-                }
-
-                sync_cube();
-            }
-
-            if UNIT_POS == 0 {
-                let total = partial[0usize];
-                let mut flag = 0u32;
-                if total * 255u32 > thscd2 * blocks {
-                    flag = 1u32;
-                }
-
-                flags[field as usize] = flag;
-            }
-        }
-    }
-}
-
 /// Writes one flag per field into `flags`, 1 where the field is a scene change under `rule`.
 ///
 /// `flags` is a plane of `u32`, `fields.len()` wide and 1 high. A field is a scene change when more than
 /// `rule.thscd2` of every 255 blocks have a SAD above `rule.thscd1`. There must be at least one field,
 /// all on one grid.
 pub fn scene_change_flags(
-    client: &Client,
+    client: &GpuClient,
     fields: &[MotionField<'_>],
     flags: DevicePlane<'_>,
     rule: SceneChange,
-) {
+) -> Result<(), GpuError> {
     let first = fields
         .first()
         .expect("scene_change_flags needs at least one field");
@@ -134,32 +83,33 @@ pub fn scene_change_flags(
     );
     crate::assert_plane(&flags, fields.len() as u32, 1, "flags");
 
-    let mut sads = SequenceArg::<Box<[f32]>>::new();
     for field in fields {
         assert_field(field);
         assert_eq!(field.grid, grid, "the fields' grids differ");
-
-        sads.push(field.planes.sads.array());
     }
 
     let threshold = rule.threshold(grid.blksize);
-    let cubes = CubeCount::Static(fields.len() as u32, 1, 1);
-    let unit = CubeDim::new_1d(REDUCE_UNITS);
-    let flag_array = flags.array();
+    let blocks = grid.blocks() as u32;
+    let flags_range = flags.range();
 
-    // Safety: every SADs plane holds a SAD for each block of `grid`, `flags` holds a flag for each field,
-    // and each cube writes only its own field's flag.
-    unsafe {
-        scene_flag_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            sads,
-            flag_array,
+    for (index, field) in fields.iter().enumerate() {
+        let push = SceneFlagPush {
+            flag_index: index as u32,
+            blocks,
+            thscd2: rule.thscd2,
             threshold,
-            fields.len() as u32,
-            grid.blocks() as u32,
-            rule.thscd2,
-        );
+        };
+        let bindings = [field.planes.sads.range(), flags_range];
+
+        launch_groups(
+            client,
+            &motion_shaders::SCENE_FLAG,
+            &[],
+            &push,
+            &bindings,
+            [1, 1, 1],
+        )?;
     }
+
+    Ok(())
 }

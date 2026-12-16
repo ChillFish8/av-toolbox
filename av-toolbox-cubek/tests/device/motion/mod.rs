@@ -8,11 +8,7 @@ mod search;
 
 use av_toolbox_cubek::motion::{FieldBuffers, PlaneScale, Pyramid, level_dims};
 use av_toolbox_cubek::testing::{ReferenceField, assert_same_plane};
-use av_toolbox_gpu::Subsampling;
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient, Subsampling};
 
 use crate::support::{empty, plane, read_f32, upload_f32};
 
@@ -21,11 +17,11 @@ pub(crate) const CHROMA: PlaneScale = PlaneScale::from_factors(Subsampling::Yuv4
 
 /// One frame's pyramid on the device, level 0 uploaded and the rest left for the pyramid build.
 pub(crate) struct DevicePyramid {
-    levels: Vec<(Handle, u32, u32)>,
+    levels: Vec<(GpuBuffer, u32, u32)>,
 }
 
 impl DevicePyramid {
-    pub(crate) fn upload(client: &Client, luma: &[f32], width: u32, height: u32, levels: u32) -> Self {
+    pub(crate) fn upload(client: &GpuClient, luma: &[f32], width: u32, height: u32, levels: u32) -> Self {
         let mut buffers = vec![(upload_f32(client, luma), width, height)];
         for level in 1..levels {
             let (level_width, level_height) = level_dims(width, height, level);
@@ -40,34 +36,34 @@ impl DevicePyramid {
         let levels = self
             .levels
             .iter()
-            .map(|(handle, width, height)| plane(handle, *width, *height))
+            .map(|(buffer, width, height)| plane(buffer, *width, *height))
             .collect();
 
         Pyramid { levels }
     }
 
-    pub(crate) fn read(&self, client: &Client) -> Vec<Vec<f32>> {
+    pub(crate) fn read(&self, client: &GpuClient) -> Vec<Vec<f32>> {
         self.levels
             .iter()
-            .map(|(handle, _, _)| read_f32(client, handle))
+            .map(|(buffer, _, _)| read_f32(client, buffer))
             .collect()
     }
 }
 
 /// The field in `buffers` as the CPU reference lays it out, its confidence empty unless `scored`.
-pub(crate) fn read_field(client: &Client, buffers: &FieldBuffers, scored: bool) -> ReferenceField {
+pub(crate) fn read_field(client: &GpuClient, buffers: &FieldBuffers, scored: bool) -> ReferenceField {
     let planes = buffers.field(1, scored).planes;
-    let vector_bytes = client
-        .read_one(planes.vectors.handle().clone())
+    let vectors = client
+        .read::<i32>(planes.vectors.range().buffer)
         .expect("the device should hand back the vectors");
     let confidence = match planes.confidence {
-        Some(confidence) => read_f32(client, confidence.handle()),
+        Some(confidence) => read_f32(client, confidence.range().buffer),
         None => Vec::new(),
     };
 
     ReferenceField {
-        vectors: i32::from_bytes(&vector_bytes).to_vec(),
-        sads: read_f32(client, planes.sads.handle()),
+        vectors,
+        sads: read_f32(client, planes.sads.range().buffer),
         confidence,
     }
 }

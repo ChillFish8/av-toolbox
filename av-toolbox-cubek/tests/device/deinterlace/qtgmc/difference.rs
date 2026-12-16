@@ -2,7 +2,7 @@ use av_toolbox_cubek::deinterlace::qtgmc::clamped_difference;
 use av_toolbox_cubek::testing::{assert_plane_within, reference_clamped_difference};
 use av_toolbox_gpu::{BuildContext, BuildTask};
 
-use crate::support::{Sizing, backend, empty, plane, read_f32, upload_f32};
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
 
 /// `first − second` on the device, as `clamped_difference` stores it.
 struct DifferenceRun {
@@ -16,7 +16,6 @@ impl BuildTask for DifferenceRun {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        let sizing = Sizing(build.frame_context());
         let width = self.first.len() as u32;
 
         let first = upload_f32(client, &self.first);
@@ -24,12 +23,12 @@ impl BuildTask for DifferenceRun {
         let output = empty(client, self.first.len() * size_of::<f32>());
         clamped_difference(
             client,
-            &sizing,
             plane(&first, width, 1),
             plane(&second, width, 1),
             plane(&output, width, 1),
             self.bits,
-        );
+        )
+        .expect("clamped_difference should dispatch");
 
         read_f32(client, &output)
     }

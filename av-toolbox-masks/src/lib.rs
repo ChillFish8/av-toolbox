@@ -22,19 +22,18 @@
 //! - `mask/vote` selects the pixels enough of its inputs agree on.
 
 mod detail;
+mod dispatch;
 mod edges;
 mod gauss;
 mod lines;
 mod luma;
 mod mask;
+mod shaders;
 mod sizing;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 use av_toolbox_core::{PipelineRegistry, RegistryError};
-
-/// A hash of this crate's sources and the GPU libraries it pins.
-pub const SOURCE_HASH: &str = env!("AVTB_SOURCE_HASH");
 
 /// Registers every mask this crate provides.
 pub fn register(registry: &mut PipelineRegistry) -> Result<(), RegistryError> {

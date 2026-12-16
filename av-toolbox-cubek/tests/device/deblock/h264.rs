@@ -1,3 +1,4 @@
+use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::deblock::h264::{
     DeblockPlanes,
     LayoutPlane,
@@ -17,30 +18,9 @@ use av_toolbox_cubek::testing::{
     encode_samples,
     reference_h264,
 };
-use av_toolbox_cubek::{DevicePlane, Dispatch};
-use av_toolbox_gpu::{BuildContext, BuildTask};
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::GpuBuffer;
 
-use crate::support::{Sizing, backend, empty, plane, read_u8, upload_u8};
-
-/// The cube sizes the wavefront is checked at, against the frame context's.
-const UNIT_COUNTS: [u32; 4] = [1, 7, 64, 256];
-
-/// Sizes every launch with this many units to a cube, in one row of cubes.
-struct Units(u32);
-
-impl Dispatch for Units {
-    fn cube_count(&self, samples: usize) -> CubeCount {
-        let cubes = samples.div_ceil(self.0 as usize);
-
-        CubeCount::Static(cubes as u32, 1, 1)
-    }
-
-    fn cube_dim(&self) -> CubeDim {
-        CubeDim::new_1d(self.0)
-    }
-}
+use crate::support::{backend, empty, plane, read_u8, upload_u8};
 
 /// The planes of one frame as code values, with each plane's size and padded size.
 struct TestFrame {
@@ -119,17 +99,15 @@ struct Deblock {
     samples: MatrixSamples,
     /// What each plane, in order, is filtered against.
     thresholds: Vec<Thresholds>,
-    /// The units to a cube, or the frame context's cube size when `None`.
-    units: Option<u32>,
     /// The scratch's size in bytes, or the layout's own when `None`.
     scratch_bytes: Option<usize>,
 }
 
-fn device_planes<'a>(handles: &'a [Handle], sizes: &[(u32, u32)]) -> Vec<DevicePlane<'a>> {
-    handles
+fn device_planes<'a>(buffers: &'a [GpuBuffer], sizes: &[(u32, u32)]) -> Vec<DevicePlane<'a>> {
+    buffers
         .iter()
         .zip(sizes)
-        .map(|(handle, (width, height))| plane(handle, *width, *height))
+        .map(|(buffer, (width, height))| plane(buffer, *width, *height))
         .collect()
 }
 
@@ -146,19 +124,18 @@ fn layout_planes(padded: &[(u32, u32)], thresholds: &[Thresholds]) -> Vec<Layout
         .collect()
 }
 
-impl BuildTask for Deblock {
-    type Output = Vec<Vec<u8>>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
+impl Deblock {
+    fn run(self) -> Vec<Vec<u8>> {
+        let backend = backend();
+        let client = backend.client();
         let layout_planes = layout_planes(&self.padded, &self.thresholds);
-        let layout = upload_layout(client, &layout_planes);
+        let layout = upload_layout(client, &layout_planes).expect("layout upload should succeed");
         let layout_bytes = layout.bytes();
         let scratch_bytes = self.scratch_bytes.unwrap_or(layout_bytes);
         let scratch = empty(client, scratch_bytes);
 
-        let inputs: Vec<Handle> = self.planes.iter().map(|bytes| upload_u8(client, bytes)).collect();
-        let outputs: Vec<Handle> = self
+        let inputs: Vec<GpuBuffer> = self.planes.iter().map(|bytes| upload_u8(client, bytes)).collect();
+        let outputs: Vec<GpuBuffer> = self
             .planes
             .iter()
             .map(|bytes| empty(client, bytes.len()))
@@ -170,22 +147,17 @@ impl BuildTask for Deblock {
             outputs: &output_planes,
         };
 
-        match self.units {
-            Some(units) => {
-                let dispatch = Units(units);
-                deblock(client, &dispatch, planes, &scratch, &layout, self.samples);
-            },
-            None => {
-                let sizing = Sizing(build.frame_context());
-                deblock(client, &sizing, planes, &scratch, &layout, self.samples);
-            },
-        }
+        deblock(client, planes, &scratch, &layout, self.samples).expect("deblock should succeed");
 
-        outputs.iter().map(|handle| read_u8(client, handle)).collect()
+        outputs
+            .iter()
+            .zip(&self.planes)
+            .map(|(buffer, expected_bytes)| read_u8(client, buffer, expected_bytes.len()))
+            .collect()
     }
 }
 
-fn task(frame: &TestFrame, frame_thresholds: Thresholds, units: Option<u32>) -> Deblock {
+fn task(frame: &TestFrame, frame_thresholds: Thresholds) -> Deblock {
     let planes = frame
         .values
         .iter()
@@ -198,15 +170,14 @@ fn task(frame: &TestFrame, frame_thresholds: Thresholds, units: Option<u32>) -> 
         padded: frame.padded.clone(),
         samples: frame.samples,
         thresholds: vec![frame_thresholds; frame.values.len()],
-        units,
         scratch_bytes: None,
     }
 }
 
 /// `frame` deblocked on the device, as code values.
-fn deblocked(frame: &TestFrame, frame_thresholds: Thresholds, units: Option<u32>) -> Vec<Vec<f64>> {
-    let run = task(frame, frame_thresholds, units);
-    let written = backend().build(run);
+fn deblocked(frame: &TestFrame, frame_thresholds: Thresholds) -> Vec<Vec<f64>> {
+    let run = task(frame, frame_thresholds);
+    let written = run.run();
 
     written
         .iter()
@@ -228,7 +199,7 @@ fn the_kernel_matches_every_plugin_fixture() {
         };
         let expected = fixture.output_planes();
 
-        let found = deblocked(&frame, case.thresholds(), None);
+        let found = deblocked(&frame, case.thresholds());
 
         for (index, found_plane) in found.iter().enumerate() {
             let (width, _) = frame.sizes[index];
@@ -252,7 +223,7 @@ fn a_1080p_plane_matches_the_reference_exactly() {
         let frame_thresholds = thresholds(51, 0, 0, samples);
         let expected = frame.reference(frame_thresholds);
 
-        let found = deblocked(&frame, frame_thresholds, None);
+        let found = deblocked(&frame, frame_thresholds);
 
         let label = format!("1080p {samples:?}");
         assert_h264_plane(&found[0], &expected[0], 1920, samples, &label);
@@ -265,11 +236,11 @@ fn luma_and_two_420_chroma_planes_in_one_launch_match_each_plane_alone() {
     let frame = TestFrame::blocky(70, 46, Some((1, 1)), MatrixSamples::U8);
     let frame_thresholds = thresholds(51, 0, 0, MatrixSamples::U8);
 
-    let together = deblocked(&frame, frame_thresholds, None);
+    let together = deblocked(&frame, frame_thresholds);
 
     for (index, together_plane) in together.iter().enumerate() {
         let single = frame.only(index);
-        let alone = deblocked(&single, frame_thresholds, None);
+        let alone = deblocked(&single, frame_thresholds);
 
         assert_eq!(*together_plane, alone[0], "plane {index}");
     }
@@ -280,20 +251,15 @@ fn luma_and_two_420_chroma_planes_in_one_launch_match_each_plane_alone() {
 }
 
 #[test]
-fn different_workgroup_sizes_agree() {
+fn a_ten_bit_420_frame_matches_the_reference() {
     let samples = MatrixSamples::U16 { bits: 10 };
     let frame = TestFrame::blocky(136, 72, Some((1, 1)), samples);
     let frame_thresholds = thresholds(40, 0, 0, samples);
     let expected = frame.reference(frame_thresholds);
 
-    let context_sized = deblocked(&frame, frame_thresholds, None);
+    let found = deblocked(&frame, frame_thresholds);
 
-    assert_eq!(context_sized, expected, "the frame context's cube size");
-    for units in UNIT_COUNTS {
-        let found = deblocked(&frame, frame_thresholds, Some(units));
-
-        assert_eq!(found, expected, "{units} units to a cube");
-    }
+    assert_eq!(found, expected, "136x72 10-bit 4:2:0");
 }
 
 #[test]
@@ -302,7 +268,7 @@ fn steps_wider_than_a_cube_match_the_reference_at_256_units() {
     let frame_thresholds = thresholds(51, 0, 0, MatrixSamples::U8);
     let expected = frame.reference(frame_thresholds);
 
-    let found = deblocked(&frame, frame_thresholds, Some(256));
+    let found = deblocked(&frame, frame_thresholds);
 
     assert_h264_plane(
         &found[0],
@@ -322,10 +288,10 @@ fn steps_wider_than_a_cube_match_the_reference_at_256_units() {
 fn a_scratch_too_small_for_the_layout_is_refused() {
     let frame = TestFrame::blocky(16, 16, None, MatrixSamples::U8);
     let frame_thresholds = thresholds(25, 0, 0, MatrixSamples::U8);
-    let mut run = task(&frame, frame_thresholds, None);
+    let mut run = task(&frame, frame_thresholds);
     run.scratch_bytes = Some(4);
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -334,9 +300,9 @@ fn thresholds_made_for_other_samples_are_refused() {
     let samples = MatrixSamples::U16 { bits: 10 };
     let frame = TestFrame::blocky(16, 16, None, samples);
     let eight_bit_thresholds = thresholds(25, 0, 0, MatrixSamples::U8);
-    let run = task(&frame, eight_bit_thresholds, None);
+    let run = task(&frame, eight_bit_thresholds);
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -352,10 +318,10 @@ fn a_later_region_with_thresholds_made_for_other_samples_is_refused() {
         padded: vec![single.padded[0]; 2],
         samples,
     };
-    let mut run = task(&twice, matching, None);
+    let mut run = task(&twice, matching);
     run.thresholds = vec![matching, eight_bit_thresholds];
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -370,17 +336,17 @@ fn two_regions_of_one_plane_take_their_own_thresholds() {
         padded: vec![single.padded[0]; 2],
         samples,
     };
-    let mut run = task(&twice, gentle, None);
+    let mut run = task(&twice, gentle);
     run.thresholds = vec![gentle, strong];
 
-    let written = backend().build(run);
+    let written = run.run();
 
     let together: Vec<Vec<f64>> = written
         .iter()
         .map(|bytes| decode_samples(bytes, samples))
         .collect();
-    let gentle_alone = deblocked(&single, gentle, None);
-    let strong_alone = deblocked(&single, strong, None);
+    let gentle_alone = deblocked(&single, gentle);
+    let strong_alone = deblocked(&single, strong);
     let gentle_expected = single.reference(gentle);
     let strong_expected = single.reference(strong);
 
@@ -401,4 +367,75 @@ fn two_regions_of_one_plane_take_their_own_thresholds() {
         "the strong region against the CPU"
     );
     assert_ne!(together[0], together[1], "both thresholds deblocked alike");
+}
+
+#[test]
+fn multi_supertile_seams_match_the_reference_across_sample_kinds() {
+    for samples in [
+        MatrixSamples::U8,
+        MatrixSamples::U16 { bits: 10 },
+        MatrixSamples::F32,
+    ] {
+        let frame = TestFrame::blocky(136, 136, None, samples);
+        let frame_thresholds = thresholds(51, 0, 0, samples);
+        let expected = frame.reference(frame_thresholds);
+
+        let found = deblocked(&frame, frame_thresholds);
+
+        let label = format!("136x136 {samples:?}");
+        assert_h264_plane(&found[0], &expected[0], 136, samples, &label);
+        assert_ne!(found[0], frame.values[0], "{label} came back unchanged");
+    }
+}
+
+#[test]
+fn tiny_and_narrow_planes_match_the_reference() {
+    for (width, height) in [(8, 8), (16, 16), (16, 200), (200, 16)] {
+        let frame = TestFrame::blocky(width, height, None, MatrixSamples::U8);
+        let frame_thresholds = thresholds(51, 0, 0, MatrixSamples::U8);
+        let expected = frame.reference(frame_thresholds);
+
+        let found = deblocked(&frame, frame_thresholds);
+
+        let label = format!("{width}x{height} U8");
+        assert_h264_plane(&found[0], &expected[0], width, MatrixSamples::U8, &label);
+    }
+}
+
+#[test]
+fn mixed_supertile_420_frame_with_narrow_chroma_matches_the_reference() {
+    let frame = TestFrame::blocky(120, 120, Some((1, 1)), MatrixSamples::U8);
+    let frame_thresholds = thresholds(45, 0, 0, MatrixSamples::U8);
+    let expected = frame.reference(frame_thresholds);
+
+    let found = deblocked(&frame, frame_thresholds);
+
+    assert_eq!(found, expected, "120x120 4:2:0");
+    assert_ne!(found, frame.values);
+}
+
+#[test]
+fn unaligned_and_aligned_crop_widths_match_the_reference_across_sample_kinds() {
+    let cases = [
+        (854, 480, None, MatrixSamples::U8, 40, 2, -2),
+        (854, 480, Some((1, 1)), MatrixSamples::U8, 35, 0, 0),
+        (37, 29, None, MatrixSamples::U8, 51, 4, -4),
+        (37, 29, Some((1, 1)), MatrixSamples::U16 { bits: 10 }, 45, 0, 0),
+        (37, 29, None, MatrixSamples::F32, 60, 0, 0),
+        (854, 480, None, MatrixSamples::U16 { bits: 10 }, 0, 0, 0),
+    ];
+
+    for (width, height, chroma, samples, quant, aoffset, boffset) in cases {
+        let frame = TestFrame::blocky(width, height, chroma, samples);
+        let frame_thresholds = thresholds(quant, aoffset, boffset, samples);
+        let expected = frame.reference(frame_thresholds);
+
+        let found = deblocked(&frame, frame_thresholds);
+
+        for (plane_index, found_plane) in found.iter().enumerate() {
+            let (plane_width, _) = frame.sizes[plane_index];
+            let label = format!("{width}x{height} {samples:?} q={quant} plane {plane_index}");
+            assert_h264_plane(found_plane, &expected[plane_index], plane_width, samples, &label);
+        }
+    }
 }

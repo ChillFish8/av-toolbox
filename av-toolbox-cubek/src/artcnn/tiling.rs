@@ -1,9 +1,9 @@
-use cubecl::prelude::{Client, CubeElement};
+use av_toolbox_gpu::GpuClient;
 
 use super::network::conv0_sample_bytes;
+use crate::DevicePlane;
 use crate::artcnn::{Maps, Network, run_region};
-use crate::cnn::{BodyPath, CnnError, LayerRun, Precision, tiles};
-use crate::{DevicePlane, Dispatch};
+use crate::cnn::{CnnError, LayerRun, Precision, tiles};
 
 /// How many bytes of scratch a tile may use.
 pub const TILE_BUDGET: usize = 1 << 30;
@@ -13,51 +13,31 @@ pub const TILE_BUDGET: usize = 1 << 30;
 pub struct ScratchSizes {
     /// The size of the `first`, `second` and `third` feature maps.
     pub map_bytes: usize,
-    /// The size of `conv0`, which the last layer also writes into on the convolution paths.
+    /// The size of `conv0`, which the padded last layer also writes into.
     pub conv0_bytes: usize,
-    /// The size of the im2col columns, or 0 on the convolution paths.
-    pub column_bytes: usize,
 }
 
-/// The bytes one sample of a haloed tile needs, across the four maps and, on the im2col path, the columns.
-fn bytes_per_sample(features: u32, precision: Precision, path: BodyPath) -> usize {
+fn bytes_per_sample(features: u32, precision: Precision) -> usize {
     let value_bytes = precision.bytes();
     let map_bytes = 3 * features as usize * value_bytes;
-    let conv0_bytes = conv0_sample_bytes(features, precision, path);
-    let column_bytes = match path {
-        BodyPath::Convolution | BodyPath::UnfusedConvolution => 0,
-        BodyPath::Im2col => 9 * features as usize * value_bytes,
-    };
-
-    map_bytes + conv0_bytes + column_bytes
+    let conv0_bytes = conv0_sample_bytes(features, precision);
+    map_bytes + conv0_bytes
 }
 
-/// The bytes one sample of a haloed tile needs in its largest buffer.
-///
-/// That is the columns on the im2col path, and `conv0` otherwise.
-fn largest_buffer_bytes_per_sample(features: u32, precision: Precision, path: BodyPath) -> usize {
-    let map_bytes = features as usize * precision.bytes();
-
-    match path {
-        BodyPath::Convolution | BodyPath::UnfusedConvolution => conv0_sample_bytes(features, precision, path),
-        BodyPath::Im2col => 9 * map_bytes,
-    }
+fn largest_buffer_bytes_per_sample(features: u32, precision: Precision) -> usize {
+    conv0_sample_bytes(features, precision)
 }
 
 /// The largest tile centre side whose haloed square fits `budget` bytes of scratch.
-///
-/// `max_allocation` is the device's largest single buffer, which the haloed square's largest buffer must also
-/// fit. A tile is never smaller than 1, even when the budget is too small for it.
 pub fn tile_side(
     features: u32,
     halo: u32,
     precision: Precision,
-    path: BodyPath,
     budget: usize,
     max_allocation: usize,
 ) -> u32 {
-    let per_sample = bytes_per_sample(features, precision, path);
-    let largest_per_sample = largest_buffer_bytes_per_sample(features, precision, path);
+    let per_sample = bytes_per_sample(features, precision);
+    let largest_per_sample = largest_buffer_bytes_per_sample(features, precision);
     let budget_samples = budget / per_sample;
     let allocation_samples = max_allocation / largest_per_sample;
     let samples = budget_samples.min(allocation_samples);
@@ -68,20 +48,17 @@ pub fn tile_side(
 }
 
 /// Whether a `width` by `height` frame runs as one tile within `budget` bytes of scratch.
-///
-/// `max_allocation` is the device's largest single buffer, which the frame's largest buffer must also fit.
 pub fn fits_whole(
     features: u32,
     precision: Precision,
-    path: BodyPath,
     width: u32,
     height: u32,
     budget: usize,
     max_allocation: usize,
 ) -> bool {
     let samples = width as usize * height as usize;
-    let per_sample = bytes_per_sample(features, precision, path);
-    let largest_per_sample = largest_buffer_bytes_per_sample(features, precision, path);
+    let per_sample = bytes_per_sample(features, precision);
+    let largest_per_sample = largest_buffer_bytes_per_sample(features, precision);
     let scratch_bytes = samples.checked_mul(per_sample);
     let largest_bytes = samples.checked_mul(largest_per_sample);
 
@@ -92,22 +69,21 @@ pub fn fits_whole(
 }
 
 /// The scratch the largest region of a `width` by `height` frame needs, split into tiles of `tile`.
-///
-/// A region is at most `tile + 2 * halo` on a side, and never larger than the frame.
-pub fn scratch_sizes(network: &Network, path: BodyPath, tile: u32, width: u32, height: u32) -> ScratchSizes {
-    let features = network.features();
-    let halo = network.halo();
-    let precision = network.precision();
-
-    haloed_scratch(features, halo, precision, path, tile, width, height)
+pub fn scratch_sizes(network: &Network, tile: u32, width: u32, height: u32) -> ScratchSizes {
+    haloed_scratch(
+        network.features(),
+        network.halo(),
+        network.precision(),
+        tile,
+        width,
+        height,
+    )
 }
 
-/// The same as [scratch_sizes](crate::artcnn::scratch_sizes), from the network's width, halo and precision.
 pub(crate) fn haloed_scratch(
     features: u32,
     halo: u32,
     precision: Precision,
-    path: BodyPath,
     tile: u32,
     width: u32,
     height: u32,
@@ -116,35 +92,23 @@ pub(crate) fn haloed_scratch(
     let region_width = haloed.min(width) as usize;
     let region_height = haloed.min(height) as usize;
     let samples = region_width * region_height;
-    let value_bytes = precision.bytes();
-    let map_bytes = samples * features as usize * value_bytes;
-    let conv0_bytes = samples * conv0_sample_bytes(features, precision, path);
-    let column_bytes = match path {
-        BodyPath::Convolution | BodyPath::UnfusedConvolution => 0,
-        BodyPath::Im2col => map_bytes * 9,
-    };
+    let map_bytes = samples * features as usize * precision.bytes();
+    let conv0_bytes = samples * conv0_sample_bytes(features, precision);
 
     ScratchSizes {
         map_bytes,
         conv0_bytes,
-        column_bytes,
     }
 }
 
 /// Runs the network over the whole of `input`, divided by `peak`, one tile at a time.
-///
-/// The result is written into `output`, which must be twice the input on each side, as code values up to
-/// `peak` that are rounded to whole codes when `rounded` is set. The maps must be sized
-/// by [scratch_sizes](crate::artcnn::scratch_sizes) for the same `tile` and frame.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the pass"
+    reason = "each argument is a distinct input of the tiled pass"
 )]
 pub fn artcnn(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
-    path: BodyPath,
     input: DevicePlane<'_>,
     peak: f32,
     rounded: bool,
@@ -152,23 +116,17 @@ pub fn artcnn(
     maps: Maps<'_>,
     output: DevicePlane<'_>,
 ) -> Result<(), CnnError> {
-    run_tiles(
-        client, dispatch, network, path, input, peak, rounded, tile, maps, output,
-    )?;
-
+    run_tiles(client, network, input, peak, rounded, tile, maps, output)?;
     Ok(())
 }
 
-/// The same as [artcnn](crate::artcnn::artcnn), giving how each body layer of each tile ran, in order.
 #[expect(
     clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the pass"
+    reason = "each argument is a distinct input of the tiled pass"
 )]
 fn run_tiles(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
-    path: BodyPath,
     input: DevicePlane<'_>,
     peak: f32,
     rounded: bool,
@@ -183,29 +141,20 @@ fn run_tiles(
         "the output is not twice the input on each side"
     );
 
-    let sizes = scratch_sizes(network, path, tile, width, height);
+    let sizes = scratch_sizes(network, tile, width, height);
     let map_bytes = sizes.map_bytes as u64;
     let conv0_bytes = sizes.conv0_bytes as u64;
-    let every_map = [maps.first, maps.second, maps.third];
-    for map in every_map {
+    for map in [maps.first, maps.second, maps.third] {
         assert!(
-            map.size_in_used() >= map_bytes,
+            map.bytes() >= map_bytes,
             "a map is smaller than the tile's scratch"
         );
     }
 
     assert!(
-        maps.conv0.size_in_used() >= conv0_bytes,
+        maps.conv0.bytes() >= conv0_bytes,
         "conv0 is smaller than the tile's scratch"
     );
-
-    if let Some(columns) = maps.columns {
-        let column_bytes = sizes.column_bytes as u64;
-        assert!(
-            columns.size_in_used() >= column_bytes,
-            "the columns are smaller than the tile's scratch"
-        );
-    }
 
     let halo = network.halo();
     let list = tiles(width, height, tile, halo);
@@ -217,11 +166,9 @@ fn run_tiles(
             first: maps.first,
             second: maps.second,
             third: maps.third,
-            columns: maps.columns,
         };
-
         let region_runs = run_region(
-            client, dispatch, network, path, input, peak, rounded, region, core, tile_maps, output,
+            client, network, input, peak, rounded, region, core, tile_maps, output,
         )?;
         runs.extend(region_runs);
     }
@@ -229,22 +176,10 @@ fn run_tiles(
     Ok(runs)
 }
 
-/// Runs one frame of zeros at the stage's size and waits for the device, so every kernel a frame uses is
-/// compiled and tuned before the first real frame. Gives how each body layer of each tile ran, in order.
-///
-/// `rounded` must match the frames' own runs, since the last write is compiled for one or the other.
-///
-/// The maps must be sized by [scratch_sizes](crate::artcnn::scratch_sizes) for the same `tile` and frame. The
-/// input and output planes are allocated here.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the pass"
-)]
+/// Runs one frame of zeros at the stage's size and waits for the device, compiling and tuning every kernel.
 pub fn warm_up(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     network: &Network,
-    path: BodyPath,
     width: u32,
     height: u32,
     rounded: bool,
@@ -253,22 +188,17 @@ pub fn warm_up(
 ) -> Result<Vec<LayerRun>, CnnError> {
     let samples = width as usize * height as usize;
     let zeros = vec![0.0f32; samples];
-    let output_bytes = samples * 4 * size_of::<f32>();
+    let output_bytes = (samples * 4 * size_of::<f32>()) as u64;
 
-    let input_bytes = f32::as_bytes(&zeros);
-    let input = client.create_from_slice(input_bytes);
-    let output = client.empty(output_bytes);
+    let input = client.upload(&zeros)?;
+    let output = client.alloc(output_bytes.max(4))?;
 
-    // Safety: the input holds `width * height` f32 values, which the kernels read it as.
-    let input_plane = unsafe { DevicePlane::new(&input, width, height) };
-    // Safety: the output holds four times the input's f32 values, one per sample of the doubled plane.
-    let output_plane = unsafe { DevicePlane::new(&output, width * 2, height * 2) };
+    let input_plane = DevicePlane::whole(&input, width, height);
+    let output_plane = DevicePlane::whole(&output, width * 2, height * 2);
 
     let runs = run_tiles(
         client,
-        dispatch,
         network,
-        path,
         input_plane,
         1.0,
         rounded,
@@ -276,9 +206,7 @@ pub fn warm_up(
         maps,
         output_plane,
     )?;
-
-    let finished = cubecl::future::block_on(client.sync());
-    finished?;
+    client.sync()?;
 
     Ok(runs)
 }

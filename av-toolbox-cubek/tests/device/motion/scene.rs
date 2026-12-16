@@ -9,7 +9,6 @@ use av_toolbox_cubek::motion::{
     scene_change_flags,
 };
 use av_toolbox_cubek::testing::{motion_clips, reference_scene_changed};
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::degrain::{DegrainRun, Frames};
 use crate::support::{backend, plane, read_u32, upload_f32};
@@ -50,8 +49,7 @@ fn the_device_flags_match_the_reference() {
                     temporal_radius: 3,
                     ..settings
                 };
-                let run = DegrainRun::new(frames, motion, settings);
-                let found = backend().build(run);
+                let found = DegrainRun::new(frames, motion, settings).run();
 
                 let rule = settings.scene_change();
                 for (index, field) in found.fields.iter().enumerate() {
@@ -111,44 +109,34 @@ fn sads_with(blocks: u32, high: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Flags fields of hand-written SADs on the device.
-struct FlagRun {
-    grid: BlockGrid,
-    fields: Vec<Vec<f32>>,
-    rule: SceneChange,
-}
+fn run_flags(grid: BlockGrid, field_sads: &[Vec<f32>], rule: SceneChange) -> Vec<bool> {
+    let backend = backend();
+    let client = backend.client();
+    let blocks = grid.blocks() as u32;
 
-impl BuildTask for FlagRun {
-    type Output = Vec<bool>;
+    let vectors = vec![0.0f32; 2 * blocks as usize];
+    let vector_buffer = upload_f32(client, &vectors);
+    let sad_buffers: Vec<_> = field_sads.iter().map(|sads| upload_f32(client, sads)).collect();
+    let fields: Vec<_> = sad_buffers
+        .iter()
+        .map(|sads| MotionField {
+            planes: FieldPlanes {
+                vectors: plane(&vector_buffer, 2 * blocks, 1),
+                sads: plane(sads, blocks, 1),
+                confidence: None,
+            },
+            grid,
+            pel: 1,
+        })
+        .collect();
 
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let blocks = self.grid.blocks() as u32;
+    let flags = SceneFlags::new(client, fields.len() as u32).expect("scene flags should allocate");
+    scene_change_flags(client, &fields, flags.plane(), rule).expect("scene_change_flags should succeed");
 
-        let vectors = vec![0.0f32; 2 * blocks as usize];
-        let vector_handle = upload_f32(client, &vectors);
-        let sad_handles: Vec<_> = self.fields.iter().map(|sads| upload_f32(client, sads)).collect();
-        let fields: Vec<_> = sad_handles
-            .iter()
-            .map(|sads| MotionField {
-                planes: FieldPlanes {
-                    vectors: plane(&vector_handle, 2 * blocks, 1),
-                    sads: plane(sads, blocks, 1),
-                    confidence: None,
-                },
-                grid: self.grid,
-                pel: 1,
-            })
-            .collect();
-
-        let flags = SceneFlags::new(client, fields.len() as u32);
-        scene_change_flags(client, &fields, flags.plane(), self.rule);
-
-        read_u32(client, flags.plane().handle())
-            .iter()
-            .map(|flag| *flag != 0)
-            .collect()
-    }
+    read_u32(client, flags.plane().range().buffer)
+        .iter()
+        .map(|flag| *flag != 0)
+        .collect()
 }
 
 #[test]
@@ -160,12 +148,7 @@ fn the_flags_match_the_reference_on_every_count_at_the_boundaries() {
 
         for thscd2 in [0, 1, 50, 51, 52, 127, 128, 254, 255] {
             let rule = rule_of(thscd2);
-            let run = FlagRun {
-                grid,
-                fields: fields.clone(),
-                rule,
-            };
-            let found = backend().build(run);
+            let found = run_flags(grid, &fields, rule);
 
             for (high, flag) in found.iter().enumerate() {
                 let expected = reference_scene_changed(&fields[high], &grid, rule);
@@ -187,19 +170,10 @@ fn the_flags_match_the_reference_on_every_count_at_the_boundaries() {
 
 #[test]
 fn a_share_just_over_the_boundary_is_a_scene_change() {
-    let single = FlagRun {
-        grid: row_of(1),
-        fields: vec![sads_with(1, 1)],
-        rule: rule_of(254),
-    };
-    assert_eq!(backend().build(single), [true]);
+    assert_eq!(run_flags(row_of(1), &[sads_with(1, 1)], rule_of(254)), [true]);
 
-    let half = [127, 128].map(|thscd2| FlagRun {
-        grid: row_of(4),
-        fields: vec![sads_with(4, 2)],
-        rule: rule_of(thscd2),
-    });
-    let [over, under] = half.map(|run| backend().build(run));
+    let over = run_flags(row_of(4), &[sads_with(4, 2)], rule_of(127));
+    let under = run_flags(row_of(4), &[sads_with(4, 2)], rule_of(128));
     assert_eq!(over, [true], "2 of 4 blocks at thscd2 127");
     assert_eq!(under, [false], "2 of 4 blocks at thscd2 128");
 }

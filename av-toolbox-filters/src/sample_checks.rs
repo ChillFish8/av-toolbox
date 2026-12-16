@@ -54,9 +54,9 @@ pub(crate) fn capabilities_computing(elements: &[ElementType]) -> Capabilities {
     let elements = elements.iter().copied();
 
     Capabilities::builder(accelerator)
-        .plane_size(32, 32)
-        .max_units_per_cube(1024)
-        .max_cube_count(65535, 65535, 65535)
+        .subgroup_size(32)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
         .computable(elements)
         .build()
 }

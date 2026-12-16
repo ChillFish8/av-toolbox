@@ -1,10 +1,11 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use super::tables::BobWeights;
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::resize::{Kernel, Taps, taps};
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::shaders::deinterlace as shader;
+use crate::{DevicePlane, assert_plane};
 
 /// The field of a frame, by the rows it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub fn bob_taps(field_height: u32, parity: Parity) -> Taps {
 }
 
 /// The planes one bob reads and writes.
+#[derive(Debug, Clone, Copy)]
 pub struct BobPlanes<'a> {
     /// The whole frame, both fields.
     pub frame: DevicePlane<'a>,
@@ -54,43 +56,21 @@ pub struct BobPlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
-#[cube(launch_unchecked)]
-fn bob_kernel(
-    frame: &[f32],
-    starts: &[i32],
-    weights: &[f32],
-    output: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BobPush {
+    samples: u32,
     width: u32,
     field_height: u32,
     count: u32,
     parity: u32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let position = ABSOLUTE_POS as u32;
-    let column = position % width;
-    let row = position / width;
-    let start = starts[row as usize];
-    let last = field_height as i32 - 1;
-
-    let mut total = 0.0f32;
-    for step in 0..count {
-        let field_row = i32::clamp(start + step as i32, 0, last);
-        let frame_row = field_row as u32 * 2 + parity;
-        let sample = frame[(frame_row * width + column) as usize];
-        let weight = weights[(row * count + step) as usize];
-        total += sample * weight;
-    }
-
-    output[ABSOLUTE_POS] = total;
+    row_stride: u32,
 }
 
 /// Bobs the field of `parity` in `frame` to a full-height plane.
 ///
 /// `weights` holds the taps of the field's parity. Rows past the field's ends read its first and last rows.
-pub fn bob(client: &Client, dispatch: &impl Dispatch, planes: BobPlanes<'_>, weights: &BobWeights) {
+pub fn bob(client: &GpuClient, planes: BobPlanes<'_>, weights: &BobWeights) -> Result<(), GpuError> {
     let down = weights.taps();
     let parity = weights.parity();
 
@@ -109,28 +89,24 @@ pub fn bob(client: &Client, dispatch: &impl Dispatch, planes: BobPlanes<'_>, wei
         down.outputs()
     );
 
-    let frame = planes.frame.array();
-    let starts = down.starts();
-    let tap_weights = down.weights();
-    let output = planes.output.array();
-    let cubes = dispatch.cube_count(planes.output.samples());
-    let unit = dispatch.cube_dim();
+    let samples = planes.output.samples();
+    let kernel = &shader::BOB;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = BobPush {
+        samples: samples as u32,
+        width,
+        field_height: height / 2,
+        count: down.count(),
+        parity: parity.row_offset(),
+        row_stride,
+    };
+    let bindings = [
+        planes.frame.range(),
+        down.starts(),
+        down.weights(),
+        planes.output.range(),
+    ];
 
-    // Safety: both planes hold `width` by `height` f32 samples, the tables `height` starts and
-    // `height * count` weights, and every tap is clamped to a row of the field before it is read.
-    unsafe {
-        bob_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            frame,
-            starts,
-            tap_weights,
-            output,
-            width,
-            height / 2,
-            down.count(),
-            parity.row_offset(),
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

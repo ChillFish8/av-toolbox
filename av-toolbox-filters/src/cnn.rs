@@ -2,8 +2,8 @@ use std::fmt::Display;
 use std::io;
 
 use av_toolbox_core::StageError;
-use av_toolbox_cubek::cnn::{BodyPath, CnnError, LayerRun, Precision};
-use av_toolbox_gpu::{Capabilities, ElementType};
+use av_toolbox_cubek::cnn::{CnnError, CnnPlan, CnnTuneConfig, LayerRun, Precision};
+use av_toolbox_gpu::{BuildContext, Capabilities, ElementType, cnn_tune_dir};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -46,59 +46,16 @@ pub(crate) fn broken_model(stage: &str, file: &str, error: impl Display) -> Stag
     StageError::msg(message)
 }
 
-pub(crate) fn path_name(path: BodyPath) -> &'static str {
-    match path {
-        BodyPath::Convolution => "fused convolution",
-        BodyPath::UnfusedConvolution => "unfused convolution",
-        BodyPath::Im2col => "im2col",
-    }
-}
-
-fn failed_warm_up(stage: &str, path: BodyPath, error: CnnError) -> StageError {
-    let name = path_name(path);
-    let message = format!("{stage} could not warm up on the {name} path: {error}");
+pub(crate) fn failed_warm_up(stage: &str, error: CnnError) -> StageError {
+    let message = format!("{stage} could not warm up: {error}");
 
     StageError::msg(message)
 }
 
-pub(crate) fn failed_run(stage: &str, path: BodyPath, error: CnnError) -> StageError {
-    let name = path_name(path);
-    let message = format!("{stage} could not run on the {name} path: {error}");
+pub(crate) fn failed_run(stage: &str, error: CnnError) -> StageError {
+    let message = format!("{stage} could not run: {error}");
 
     StageError::msg(message)
-}
-
-/// The error for a warm-up that failed on every path it tried, naming each path and its cause in turn.
-pub(crate) fn failed_every_path(stage: &str, failures: Vec<(BodyPath, CnnError)>) -> StageError {
-    let mut causes: Vec<String> = failures
-        .iter()
-        .map(|(path, error)| {
-            let name = path_name(*path);
-
-            format!("on the {name} path ({error})")
-        })
-        .collect();
-    let last = causes.pop().unwrap_or_default();
-    let earlier = causes.join(", ");
-    let message = match causes.is_empty() {
-        true => format!("{stage} could not warm up {last}"),
-        false => format!("{stage} could not warm up {earlier} or {last}"),
-    };
-
-    StageError::msg(message)
-}
-
-/// The paths a warm-up tries in turn from `chosen`, each falling back to the next.
-pub(crate) fn fallbacks(chosen: BodyPath) -> &'static [BodyPath] {
-    match chosen {
-        BodyPath::Convolution => &[
-            BodyPath::Convolution,
-            BodyPath::UnfusedConvolution,
-            BodyPath::Im2col,
-        ],
-        BodyPath::UnfusedConvolution => &[BodyPath::UnfusedConvolution, BodyPath::Im2col],
-        BodyPath::Im2col => &[BodyPath::Im2col],
-    }
 }
 
 /// The feature maps' precision, refusing f16 on a device without f16 arithmetic.
@@ -117,25 +74,20 @@ pub(crate) fn checked_precision(
     Ok(chosen)
 }
 
-/// The body path for `precision`, taking the convolution path when the device has cooperative matrices
-/// for it.
-pub(crate) fn body_path(capabilities: &Capabilities, precision: Precision) -> BodyPath {
-    let operands = match precision {
-        Precision::F16 => ElementType::F16,
-        Precision::F32 => ElementType::F32,
+/// Builds a [CnnPlan] from the stage's build context and tuning settings.
+pub(crate) fn cnn_plan(context: &BuildContext) -> CnnPlan {
+    let config = CnnTuneConfig {
+        mode: context.tuning(),
+        retune: context.retune(),
+        store: cnn_tune_dir(),
     };
-    let offered = capabilities.has_cooperative_matrix(operands, ElementType::F32);
 
-    if offered {
-        BodyPath::Convolution
-    } else {
-        BodyPath::Im2col
-    }
+    CnnPlan::from_config(context.client(), config)
 }
 
 /// The device's largest single buffer, treating an unset limit of 0 as no cap.
 pub(crate) fn allocation_cap(capabilities: &Capabilities) -> usize {
-    let limit = capabilities.max_allocation;
+    let limit = capabilities.device_memory_bytes;
 
     if limit == 0 {
         return usize::MAX;
@@ -146,13 +98,10 @@ pub(crate) fn allocation_cap(capabilities: &Capabilities) -> usize {
 
 /// The kernels `layers` ran on, each named once with how many layers ran on it.
 pub(crate) fn kernel_summary(layers: &[LayerRun]) -> String {
-    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut counts: Vec<(&'static str, usize)> = Vec::new();
 
     for layer in layers {
-        let name = match layer.candidate {
-            Some(candidate) => candidate.name(),
-            None => "cubek".to_string(),
-        };
+        let name = layer.candidate.name();
 
         match counts.iter_mut().find(|(known, _)| *known == name) {
             Some((_, count)) => *count += 1,
@@ -166,44 +115,4 @@ pub(crate) fn kernel_summary(layers: &[LayerRun]) -> String {
         .collect();
 
     parts.join(", ")
-}
-
-/// Warms up on each of [fallbacks](crate::cnn::fallbacks) from `chosen` in turn with `warm`, giving the
-/// first path that succeeds and what its warm-up gave.
-pub(crate) fn warmed_path<T>(
-    stage: &'static str,
-    chosen: BodyPath,
-    mut warm: impl FnMut(BodyPath) -> Result<T, CnnError>,
-) -> Result<(BodyPath, T), StageError> {
-    let ladder = fallbacks(chosen);
-    let mut failures = Vec::new();
-
-    for (index, path) in ladder.iter().copied().enumerate() {
-        let warmed = warm(path);
-
-        let error = match warmed {
-            Ok(outcome) => return Ok((path, outcome)),
-            Err(error) => error,
-        };
-
-        if let Some(next) = ladder.get(index + 1) {
-            let name = path_name(path);
-            let next_name = path_name(*next);
-            tracing::warn!(
-                stage = stage,
-                reason = %error,
-                "the {name} path could not warm up, so the stage falls back to the {next_name} path",
-            );
-        }
-
-        failures.push((path, error));
-    }
-
-    if failures.len() == 1 {
-        let (path, error) = failures.remove(0);
-
-        return Err(failed_warm_up(stage, path, error));
-    }
-
-    Err(failed_every_path(stage, failures))
 }

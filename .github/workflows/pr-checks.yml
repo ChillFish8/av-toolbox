@@ -79,7 +79,6 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      # cubecl-hip-sys falls back to its newest bindings without a HIP install, so rocm lints without ROCm.
       - name: Check backends
         run: just check-backends
 

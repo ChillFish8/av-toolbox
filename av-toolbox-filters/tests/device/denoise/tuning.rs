@@ -2,15 +2,20 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use av_toolbox_filters::testing::{forget_tuning_passes, tuning_passes};
-use av_toolbox_gpu::{Backend, Retune, SampleFormat, Tuning, install_compilation_cache_at};
+use av_toolbox_gpu::{Backend, CACHE_ENV, Retune, SampleFormat, Tuning};
 use serde_json::json;
 
 use super::{float_of, noisy_clip, yuv420};
 use crate::stream::{Input, Output, Stream};
 use crate::support::{backend, built_filter};
 
-/// A build name shaped like the ones installs are given.
-const BUILD: &str = "0123456789abcdef";
+fn set_cache_dir(path: &Path) {
+    // SAFETY: nextest runs each integration test in its own process, so setting AVTB_CACHE
+    // before opening a backend has no concurrent readers.
+    unsafe {
+        std::env::set_var(CACHE_ENV, path);
+    }
+}
 
 fn run_tuned(stage: &str, args: serde_json::Value, chunks: Vec<Vec<Input>>) -> Vec<Output> {
     let backend = backend().with_tuning(Tuning::Auto);
@@ -68,8 +73,7 @@ fn stored_results(store: &Path) -> Vec<(PathBuf, SystemTime)> {
 #[test]
 fn auto_tuning_stores_a_result_beside_the_kernel_cache() {
     let cache = tempfile::tempdir().expect("a temp dir");
-    // CubeCL's config is process wide, so this relies on nextest running each test in its own process.
-    let build_dir = install_compilation_cache_at(cache.path(), BUILD).expect("no client is open yet");
+    set_cache_dir(cache.path());
 
     let format = yuv420(64, 32, SampleFormat::U8);
     let clip = noisy_clip(&format, 4);
@@ -82,7 +86,7 @@ fn auto_tuning_stores_a_result_beside_the_kernel_cache() {
 
     assert_eq!(outputs.len(), clip.len());
 
-    let store = build_dir.join("av-denoise-tune");
+    let store = cache.path().join("av-denoise-tune");
     assert!(
         holds_a_result(&store),
         "nothing was stored in {}",
@@ -122,9 +126,8 @@ fn a_stream_shorter_than_the_tuning_prefix_is_tuned_at_its_end() {
 #[test]
 fn a_retune_tunes_a_stored_spec_again_once_per_process() {
     let cache = tempfile::tempdir().expect("a temp dir");
-    // CubeCL's config is process wide, so this relies on nextest running each test in its own process.
-    let build_dir = install_compilation_cache_at(cache.path(), BUILD).expect("no client is open yet");
-    let store = build_dir.join("av-denoise-tune");
+    set_cache_dir(cache.path());
+    let store = cache.path().join("av-denoise-tune");
 
     let format = yuv420(64, 32, SampleFormat::U8);
     let clip = noisy_clip(&format, 4);

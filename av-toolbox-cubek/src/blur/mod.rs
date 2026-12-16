@@ -8,14 +8,23 @@ mod tests;
 mod tiled;
 mod wide;
 
-use cubecl::prelude::{BufferArg, Client, CubeCount, CubeElement};
-use cubecl::server::Handle;
+use std::sync::Mutex;
 
-pub(crate) use self::fixed::{OUTPUTS_DOWN, TILE_HEIGHT, TILE_WIDTH, UNITS_ACROSS, UNITS_DOWN, fixed_cubes};
+use av_toolbox_gpu::{BufferRange, GpuBuffer, GpuClient, GpuError};
+
+#[expect(unused_imports, reason = "used by unmigrated cubek slices")]
+pub(crate) use self::fixed::{
+    OUTPUTS_DOWN,
+    TILE_HEIGHT,
+    TILE_WIDTH,
+    UNITS_ACROSS,
+    UNITS_DOWN,
+    fixed_workgroups,
+};
 pub use self::fixed::{Smooth, smooth, vertical_121};
 pub use self::separable::{SEPARABLE_MAX_RADIUS, Separable};
 use crate::plane::are_distinct;
-use crate::{DevicePlane, Dispatch, Edge, assert_plane_sized};
+use crate::{DevicePlane, Edge, assert_plane_sized};
 
 /// The widest radius a blur reaches, in samples either side of its centre.
 pub const MAX_RADIUS: u32 = 4096;
@@ -68,21 +77,21 @@ impl Storage {
     }
 }
 
-/// The most cubes every device allows along one axis.
-pub(crate) const MAX_CUBES_PER_AXIS: u32 = 65535;
+/// The most workgroups every device allows along one axis.
+pub(crate) const MAX_WORKGROUPS_PER_AXIS: u32 = 65535;
 
-/// One cube per tile of `tile_width` by `tile_height`, capped at
-/// [MAX_CUBES_PER_AXIS](crate::blur::MAX_CUBES_PER_AXIS) on each axis.
-pub(crate) fn capped_tile_cubes(width: u32, height: u32, tile_width: u32, tile_height: u32) -> CubeCount {
+/// One workgroup per tile of `tile_width` by `tile_height`, capped at
+/// [MAX_WORKGROUPS_PER_AXIS](crate::blur::MAX_WORKGROUPS_PER_AXIS) on each axis.
+pub(crate) fn capped_tile_workgroups(width: u32, height: u32, tile_width: u32, tile_height: u32) -> [u32; 3] {
     let tiles_across = width.div_ceil(tile_width);
     let tiles_down = height.div_ceil(tile_height);
-    let cubes_across = tiles_across.min(MAX_CUBES_PER_AXIS);
-    let cubes_down = tiles_down.min(MAX_CUBES_PER_AXIS);
+    let groups_across = tiles_across.min(MAX_WORKGROUPS_PER_AXIS);
+    let groups_down = tiles_down.min(MAX_WORKGROUPS_PER_AXIS);
 
-    CubeCount::Static(cubes_across, cubes_down, 1)
+    [groups_across, groups_down, 1]
 }
 
-/// The shared memory budget, per cube, that the blur kernels are built for.
+/// The shared memory budget, per workgroup, that the blur kernels are built for.
 pub(crate) const MAX_SHARED_BYTES: u32 = 32 * 1024;
 
 /// The widest radius the tiled tier takes.
@@ -148,34 +157,35 @@ pub struct BlurPlanes<'a> {
 /// A separable gaussian blur with its weights already on the device.
 #[derive(Debug)]
 pub struct Gaussian {
-    weights: Handle,
+    weights: GpuBuffer,
     sigma: f32,
     radius: u32,
     tier: Tier,
+    block_states: Mutex<Option<GpuBuffer>>,
 }
 
 impl Gaussian {
-    pub fn new(client: &Client, sigma: f32) -> Self {
+    pub fn new(client: &GpuClient, sigma: f32) -> Result<Self, GpuError> {
         let radius = radius_for(sigma);
 
         Self::with_radius(client, sigma, radius)
     }
 
-    pub fn with_radius(client: &Client, sigma: f32, radius: u32) -> Self {
+    pub fn with_radius(client: &GpuClient, sigma: f32, radius: u32) -> Result<Self, GpuError> {
         let mut weights = gaussian_weights(sigma, radius);
         let padded_taps = staged::padded_tap_count(radius);
         weights.resize(padded_taps as usize, 0.0);
 
-        let bytes = f32::as_bytes(&weights);
-        let weights = client.create_from_slice(bytes);
+        let uploaded = client.upload_read_only(&weights)?;
         let tier = tier_for(sigma, radius);
 
-        Self {
-            weights,
+        Ok(Self {
+            weights: uploaded,
             sigma,
             radius,
             tier,
-        }
+            block_states: Mutex::new(None),
+        })
     }
 
     pub const fn radius(&self) -> u32 {
@@ -186,36 +196,22 @@ impl Gaussian {
         self.tier
     }
 
-    fn weights(&self) -> BufferArg {
-        let taps = 2 * self.radius as usize + 1;
-        let handle = self.weights.clone();
-
-        // Safety: the weights buffer was made from at least `taps` f32 values.
-        unsafe { BufferArg::from_raw_parts(handle, taps) }
+    fn weights_range(&self) -> BufferRange<'_> {
+        self.weights.whole()
     }
 
-    /// The weights, followed by the zeros that pad them to the staged tier's tap count.
-    fn padded_weights(&self) -> BufferArg {
-        let taps = staged::padded_tap_count(self.radius) as usize;
-        let handle = self.weights.clone();
-
-        // Safety: the weights buffer was padded to exactly `taps` f32 values.
-        unsafe { BufferArg::from_raw_parts(handle, taps) }
-    }
-
-    pub fn apply(&self, client: &Client, dispatch: &impl Dispatch, planes: BlurPlanes<'_>) {
-        self.apply_as(client, dispatch, planes, Storage::F32);
+    pub fn apply(&self, client: &GpuClient, planes: BlurPlanes<'_>) -> Result<(), GpuError> {
+        self.apply_as(client, planes, Storage::F32)
     }
 
     /// Blurs `planes.input` into `planes.output`, with every plane holding samples of `storage`.
     pub fn apply_as(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         planes: BlurPlanes<'_>,
         storage: Storage,
-    ) {
-        self.apply_with_edge(client, dispatch, planes, Edge::Reflect, storage);
+    ) -> Result<(), GpuError> {
+        self.apply_with_edge(client, planes, Edge::Reflect, storage)
     }
 
     /// Blurs `planes.input` into `planes.output`, reading past the edge as `edge` says.
@@ -223,15 +219,14 @@ impl Gaussian {
     /// Every plane holds samples of `storage`.
     pub fn apply_with_edge(
         &self,
-        client: &Client,
-        dispatch: &impl Dispatch,
+        client: &GpuClient,
         planes: BlurPlanes<'_>,
         edge: Edge,
         storage: Storage,
-    ) {
-        let handles = [planes.input.handle(), planes.output.handle()];
+    ) -> Result<(), GpuError> {
+        let ranges = [planes.input.range(), planes.output.range()];
         assert!(
-            are_distinct(&handles),
+            are_distinct(&ranges),
             "the blur input and output must be distinct buffers"
         );
 
@@ -244,30 +239,33 @@ impl Gaussian {
 
         let tier = self.launch_tier(width, height);
         match tier {
-            Tier::Plain => plain::apply(client, dispatch, self, planes, edge, storage),
+            Tier::Plain => plain::apply(client, self, planes, edge, storage),
+            Tier::Tiled if self.radius > 4 && staged::staged_workgroups(width, height).is_some() => {
+                staged::blur_staged(client, self, planes, edge, storage)
+            },
             Tier::Tiled => {
-                let weights = self.weights();
+                let weights = self.weights_range();
                 let filter_planes = FilterPlanes {
                     input: planes.input,
                     output: planes.output,
                 };
-                tiled::blur_tiled(client, weights, filter_planes, self.radius, edge, storage);
+                tiled::blur_tiled(client, weights, filter_planes, self.radius, edge, storage)
             },
             Tier::Staged => staged::blur_staged(client, self, planes, edge, storage),
-            Tier::Wide => wide::blur_wide(client, planes, self.sigma, edge, storage),
+            Tier::Wide => wide::blur_wide(client, self, planes, edge, storage),
         }
     }
 
     /// The tier a `width` by `height` plane runs on.
     ///
-    /// It is the plain tier when the plane needs more cubes than a device allows.
+    /// It is the plain tier when the plane needs more workgroups than a device allows.
     fn launch_tier(&self, width: u32, height: u32) -> Tier {
         let tier = self.tier();
         let fits = match tier {
             Tier::Plain => true,
-            Tier::Tiled => tiled::tile_cubes(width, height).is_some(),
-            Tier::Staged => staged::staged_cubes(width, height).is_some(),
-            Tier::Wide => wide::wide_cubes(width, height).is_some(),
+            Tier::Tiled => tiled::tile_workgroups(width, height).is_some(),
+            Tier::Staged => staged::staged_workgroups(width, height).is_some(),
+            Tier::Wide => wide::wide_fits(width, height),
         };
         if !fits {
             return Tier::Plain;

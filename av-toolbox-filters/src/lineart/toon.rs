@@ -22,11 +22,11 @@ use av_toolbox_cubek::warp::{BlurKind, WarpParams};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
-    Client,
     DeviceSide,
     FormatSet,
     Frame,
     FrameContext,
+    GpuClient,
     Offered,
     OutputFormats,
     ResolvedFormats,
@@ -40,6 +40,7 @@ use serde::Deserialize;
 use crate::bits::bits_of;
 use crate::checks::{at_least, between_f32, between_i32, between_u32};
 use crate::codes::CodeValues;
+use crate::dispatch::gpu_error;
 use crate::masked::{
     INPUT,
     MASK,
@@ -55,7 +56,6 @@ use crate::planes::ChannelName;
 use crate::planewise::{PlaneFilter, Planewise};
 use crate::scratch::Scratch;
 use crate::selection::{PlaneDefault, selected_planes};
-use crate::sizing::Sizing;
 
 const STAGE: &str = "lineart/toon";
 
@@ -244,7 +244,7 @@ impl FilterDefinition for Toon {
 
 /// Runs `lineart/toon` on every selected plane of a frame.
 struct Toner {
-    client: Client,
+    client: GpuClient,
     planewise: Planewise,
     settings: ToonSettings,
 }
@@ -259,7 +259,6 @@ impl PlaneFilter for Toner {
     ) -> Result<(), StageError> {
         let width = input.width();
         let height = input.height();
-        let sizing = Sizing(context);
 
         let grown = Scratch::new::<f32>(context, width, height);
         let closed = Scratch::new::<f32>(context, width, height);
@@ -272,7 +271,8 @@ impl PlaneFilter for Toner {
             diff: diff.plane(),
             shifted: shifted.plane(),
         };
-        toon_difference(&self.client, &sizing, difference_planes, &self.settings);
+        toon_difference(&self.client, difference_planes, &self.settings)
+            .map_err(|error| gpu_error(STAGE, error))?;
 
         let warped_plane = closed.plane();
         let shifted_plane = shifted.plane();
@@ -282,7 +282,8 @@ impl PlaneFilter for Toner {
             shifted_plane,
             warped_plane,
             &self.settings.warp,
-        );
+        )
+        .map_err(|error| gpu_error(STAGE, error))?;
 
         let finish_planes = ToonFinishPlanes {
             input,
@@ -291,9 +292,7 @@ impl PlaneFilter for Toner {
             warped: warped_plane,
             widest: grown.plane(),
         };
-        toon_finish(&self.client, &sizing, finish_planes, &self.settings);
-
-        Ok(())
+        toon_finish(&self.client, finish_planes, &self.settings).map_err(|error| gpu_error(STAGE, error))
     }
 }
 

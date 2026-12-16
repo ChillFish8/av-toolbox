@@ -1,9 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::core_ops;
 
 /// The weights a YUV matrix gives red and blue in luma.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -51,6 +51,14 @@ impl MatrixSamples {
             Self::U8 => Some(8),
             Self::U16 { bits } => Some(bits),
             Self::F32 => None,
+        }
+    }
+
+    const fn as_spec(self) -> u32 {
+        match self {
+            Self::U8 => 0,
+            Self::U16 { .. } => 1,
+            Self::F32 => 2,
         }
     }
 }
@@ -180,28 +188,16 @@ pub struct Affine {
 /// An affine map on the device, as nine weights by row and then three offsets.
 #[derive(Debug)]
 pub struct AffineValues {
-    values: Handle,
+    values: GpuBuffer,
 }
 
-const AFFINE_VALUES: usize = 12;
-
-impl AffineValues {
-    fn values(&self) -> BufferArg {
-        let handle = self.values.clone();
-
-        // Safety: the buffer was made from exactly `AFFINE_VALUES` f32 values.
-        unsafe { BufferArg::from_raw_parts(handle, AFFINE_VALUES) }
-    }
-}
-
-pub fn upload_affine(client: &Client, affine: &Affine) -> AffineValues {
+pub fn upload_affine(client: &GpuClient, affine: &Affine) -> Result<AffineValues, GpuError> {
     let weights = affine.weights.iter().flatten();
     let all = weights.chain(affine.offsets.iter());
     let values: Vec<f32> = all.map(|value| *value as f32).collect();
-    let bytes = f32::as_bytes(&values);
-    let handle = client.create_from_slice(bytes);
+    let buffer = client.upload_read_only(&values)?;
 
-    AffineValues { values: handle }
+    Ok(AffineValues { values: buffer })
 }
 
 /// The three planes one conversion reads and the three it writes, all the same size, in channel order.
@@ -211,53 +207,12 @@ pub struct MatrixPlanes<'a> {
     pub outputs: [DevicePlane<'a>; 3],
 }
 
-#[cube]
-fn affine_row(affine: &[f32], row: u32, first: f32, second: f32, third: f32) -> f32 {
-    let start = (row * 3) as usize;
-    let weighted = affine[start] * first + affine[start + 1] * second + affine[start + 2] * third;
-
-    weighted + affine[(9 + row) as usize]
-}
-
-#[cube]
-fn finished(value: f32, largest: f32, #[comptime] rounds: bool) -> f32 {
-    let mut result = value;
-
-    if rounds {
-        let rounded = f32::floor(value + 0.5);
-        result = f32::clamp(rounded, 0.0, largest);
-    }
-
-    result
-}
-
-#[cube(launch_unchecked)]
-fn matrix_kernel<I: Scalar, O: Scalar>(
-    first: &[I],
-    second: &[I],
-    third: &[I],
-    affine: &[f32],
-    first_out: &mut [O],
-    second_out: &mut [O],
-    third_out: &mut [O],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct MatrixPush {
+    samples: u32,
+    row_stride: u32,
     largest: f32,
-    #[comptime] rounds: bool,
-) {
-    if ABSOLUTE_POS >= first_out.len() {
-        terminate!();
-    }
-
-    let first_value = f32::cast_from(first[ABSOLUTE_POS]);
-    let second_value = f32::cast_from(second[ABSOLUTE_POS]);
-    let third_value = f32::cast_from(third[ABSOLUTE_POS]);
-
-    let first_mapped = affine_row(affine, 0, first_value, second_value, third_value);
-    let second_mapped = affine_row(affine, 1, first_value, second_value, third_value);
-    let third_mapped = affine_row(affine, 2, first_value, second_value, third_value);
-
-    first_out[ABSOLUTE_POS] = O::cast_from(finished(first_mapped, largest, rounds));
-    second_out[ABSOLUTE_POS] = O::cast_from(finished(second_mapped, largest, rounds));
-    third_out[ABSOLUTE_POS] = O::cast_from(finished(third_mapped, largest, rounds));
 }
 
 /// Converts `planes.inputs`, held as `conversion.input_samples`, into `planes.outputs`, held as
@@ -266,12 +221,11 @@ fn matrix_kernel<I: Scalar, O: Scalar>(
 /// Integer outputs are rounded to nearest and clamped to their depth. Float outputs are written as they
 /// come, so values outside the gamut survive.
 pub fn convert(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     planes: MatrixPlanes<'_>,
     conversion: &MatrixConversion,
     values: &AffineValues,
-) {
+) -> Result<(), GpuError> {
     let width = planes.outputs[0].width();
     let height = planes.outputs[0].height();
     let every_plane = planes.inputs.iter().chain(planes.outputs.iter());
@@ -282,63 +236,43 @@ pub fn convert(
         );
     }
 
-    let output = conversion.output_samples;
-    match conversion.input_samples {
-        MatrixSamples::U8 => launch_into::<u8>(client, dispatch, planes, output, values),
-        MatrixSamples::U16 { bits } => {
-            assert_supported_depth(bits);
-
-            launch_into::<u16>(client, dispatch, planes, output, values)
-        },
-        MatrixSamples::F32 => launch_into::<f32>(client, dispatch, planes, output, values),
+    if let MatrixSamples::U16 { bits } = conversion.input_samples {
+        assert_supported_depth(bits);
     }
-}
 
-/// Launches the kernel reading `I` and writing samples held as `output`.
-fn launch_into<I: Scalar>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    planes: MatrixPlanes<'_>,
-    output: MatrixSamples,
-    values: &AffineValues,
-) {
-    match output {
-        MatrixSamples::U8 => launch::<I, u8>(client, dispatch, planes, values, 255.0, true),
-        MatrixSamples::U16 { bits } => {
-            assert_supported_depth(bits);
-
-            let largest = ((1u32 << bits) - 1) as f32;
-
-            launch::<I, u16>(client, dispatch, planes, values, largest, true)
-        },
-        MatrixSamples::F32 => launch::<I, f32>(client, dispatch, planes, values, 0.0, false),
-    }
-}
-
-fn launch<I: Scalar, O: Scalar>(
-    client: &Client,
-    dispatch: &impl Dispatch,
-    planes: MatrixPlanes<'_>,
-    values: &AffineValues,
-    largest: f32,
-    rounds: bool,
-) {
-    let [first, second, third] = planes.inputs.map(|plane| plane.array());
-    let [first_out, second_out, third_out] = planes.outputs.map(|plane| plane.array());
-    let affine = values.values();
     let samples = planes.outputs[0].samples();
-    let cubes = dispatch.cube_count(samples);
-    let unit = dispatch.cube_dim();
+    let (work_items, largest) = match conversion.output_samples {
+        MatrixSamples::U8 => (samples.div_ceil(4), 255.0),
+        MatrixSamples::U16 { bits } => {
+            assert_supported_depth(bits);
+            (samples.div_ceil(2), ((1u32 << bits) - 1) as f32)
+        },
+        MatrixSamples::F32 => (samples, 0.0),
+    };
 
-    // Safety: every plane is the same size, checked by `convert`. Each input holds `width * height`
-    // samples of `I` and each output as many of `O`, which `DevicePlane::new` requires. The affine
-    // buffer holds its 12 values.
-    unsafe {
-        matrix_kernel::launch_unchecked::<I, O>(
-            client, cubes, unit, first, second, third, affine, first_out, second_out, third_out, largest,
-            rounds,
-        );
-    }
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) =
+        row_stride_1d(work_items, core_ops::MATRIX_CONVERT.workgroup[0], max_workgroups);
+    let push = MatrixPush {
+        samples: samples as u32,
+        row_stride,
+        largest,
+    };
+    let spec = [
+        conversion.input_samples.as_spec(),
+        conversion.output_samples.as_spec(),
+    ];
+    let bindings = [
+        planes.inputs[0].range(),
+        planes.inputs[1].range(),
+        planes.inputs[2].range(),
+        values.values.whole(),
+        planes.outputs[0].range(),
+        planes.outputs[1].range(),
+        planes.outputs[2].range(),
+    ];
+
+    launch_groups(client, &core_ops::MATRIX_CONVERT, &spec, &push, &bindings, groups)
 }
 
 #[cfg(test)]

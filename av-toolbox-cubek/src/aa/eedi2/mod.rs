@@ -2,16 +2,13 @@ mod directions;
 mod fill;
 mod lattice;
 mod masks;
-mod votes;
 
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
-use cubecl::server::Handle;
+use av_toolbox_gpu::{BufferRange, GpuBuffer, GpuClient, GpuError};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::fill::eedi2_fill_round;
-use crate::{DevicePlane, Dispatch};
+use crate::DevicePlane;
+use crate::plane::{assert_holds, assert_plane};
 
 /// The widest row an EEDI2 field pass rebuilds, the widest its gap fill rounds exactly.
 pub const EEDI2_MAX_WIDTH: u32 = 65535;
@@ -49,9 +46,7 @@ impl Default for Eedi2Arguments {
 /// Every threshold is an integer code value held in f32. The reduce factors are powers of two.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Eedi2Settings {
-    /// `2^(8 - bits)`, which turns a floor multiplication into a right shift by `bits - 8`.
     reduce: f32,
-    /// `2^(6 - bits)`, which turns a floor multiplication into a right shift by `bits - 6`.
     reduce_quarter: f32,
     unit: f32,
     peak: f32,
@@ -67,7 +62,6 @@ pub struct Eedi2Settings {
     estr: f32,
     dstr: f32,
     maxd: u32,
-    /// The lattice fallback's reach, `4 >> ssw`.
     dt: u32,
     nt4: f32,
     nt7: f32,
@@ -131,28 +125,16 @@ impl Eedi2Settings {
 
 /// The scratch buffers of one EEDI2 field pass, each holding f32 values.
 ///
-/// Passes reuse the buffers once their contents are no longer read:
-///
-/// - `edges` holds the raw edge mask, then the dilated mask, and from pass 5 on the final edge mask.
-/// - `working` holds the eroded masks, then the raw and expanded directions, then the gap directions, the
-///   expanded gap directions, the twice filled gap directions and the re-filtered lattice directions.
-/// - `directions` holds the filtered directions, from pass 9 the cleaned directions, and from the lattice
-///   on the directions the lattice used.
-/// - `spare` holds the filtered and once filled gap directions, then the lattice's candidate directions,
-///   then the filtered lattice directions.
-/// - `candidates` holds the lattice's candidate values.
-/// - `rebuilt` holds the rebuilt rows.
-///
 /// The six buffers must be distinct, so that no pass reads the buffer it writes.
 /// [eedi2_scratch](crate::aa::eedi2_scratch) gives the size of each.
 #[derive(Debug, Clone, Copy)]
 pub struct Eedi2Scratch<'a> {
-    pub edges: &'a Handle,
-    pub working: &'a Handle,
-    pub directions: &'a Handle,
-    pub spare: &'a Handle,
-    pub candidates: &'a Handle,
-    pub rebuilt: &'a Handle,
+    pub edges: &'a GpuBuffer,
+    pub working: &'a GpuBuffer,
+    pub directions: &'a GpuBuffer,
+    pub spare: &'a GpuBuffer,
+    pub candidates: &'a GpuBuffer,
+    pub rebuilt: &'a GpuBuffer,
 }
 
 /// The byte size of each buffer of an [Eedi2Scratch](crate::aa::Eedi2Scratch).
@@ -186,45 +168,6 @@ pub fn eedi2_scratch(width: u32, height: u32) -> Eedi2ScratchSizes {
     }
 }
 
-/// Asserts that `handle` holds at least `bytes`, naming the scratch buffer `name`.
-fn assert_scratch_size(handle: &Handle, bytes: usize, name: &str) {
-    let held = handle.size_in_used();
-
-    assert!(
-        held >= bytes as u64,
-        "the {name} scratch holds {held} bytes, expected {bytes}"
-    );
-}
-
-/// Asserts that `handle` holds at least `bytes`, naming the plane `name`.
-fn assert_plane_size(handle: &Handle, bytes: usize, name: &str) {
-    let held = handle.size_in_used();
-
-    assert!(
-        held >= bytes as u64,
-        "the {name} plane holds {held} bytes, expected {bytes}"
-    );
-}
-
-/// Field row `row` at `column`, read from plane row `2 * row + offset`.
-#[cube]
-pub(super) fn field_sample(input: &[f32], width: u32, offset: u32, row: u32, column: u32) -> f32 {
-    let plane_row = 2 * row + offset;
-    let index = plane_row * width + column;
-
-    input[index as usize]
-}
-
-/// Whether the field pixel at `position` lies inside the border.
-#[cube]
-fn is_interior(position: u32, width: u32, rows: u32) -> bool {
-    let row = position / width;
-    let column = position % width;
-
-    row >= 1 && row + 1 < rows && column >= 1 && column + 1 < width
-}
-
-/// A scratch buffer that holds a whole field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FieldBuffer {
     Edges,
@@ -232,7 +175,6 @@ enum FieldBuffer {
     Directions,
 }
 
-/// A scratch buffer that holds a gap map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GapBuffer {
     Working,
@@ -242,10 +184,6 @@ enum GapBuffer {
     Rebuilt,
 }
 
-/// One field pass over a plane and a scratch whose sizes have been checked.
-///
-/// The field has `rows` rows of `width` samples, row `r` being plane row `2r + offset`. The gap maps have
-/// one row fewer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FieldPass<'a> {
     input: DevicePlane<'a>,
@@ -256,9 +194,6 @@ pub(crate) struct FieldPass<'a> {
 }
 
 impl<'a> FieldPass<'a> {
-    /// Checks the plane, the offset and every scratch buffer's size.
-    ///
-    /// The width is capped at [EEDI2_MAX_WIDTH](crate::aa::EEDI2_MAX_WIDTH).
     pub(crate) fn new(input: DevicePlane<'a>, scratch: Eedi2Scratch<'a>, offset: u32) -> Self {
         let width = input.width();
         let height = input.height();
@@ -270,16 +205,15 @@ impl<'a> FieldPass<'a> {
              not {width}x{height}"
         );
 
-        let input_bytes = input.samples() * size_of::<f32>();
-        assert_plane_size(input.handle(), input_bytes, "input");
+        assert_plane(&input, width, height, "input");
 
         let sizes = eedi2_scratch(width, height);
-        assert_scratch_size(scratch.edges, sizes.edges, "edges");
-        assert_scratch_size(scratch.working, sizes.working, "working");
-        assert_scratch_size(scratch.directions, sizes.directions, "directions");
-        assert_scratch_size(scratch.spare, sizes.spare, "spare");
-        assert_scratch_size(scratch.candidates, sizes.candidates, "candidates");
-        assert_scratch_size(scratch.rebuilt, sizes.rebuilt, "rebuilt");
+        assert_holds(scratch.edges.whole(), sizes.edges, "edges scratch");
+        assert_holds(scratch.working.whole(), sizes.working, "working scratch");
+        assert_holds(scratch.directions.whole(), sizes.directions, "directions scratch");
+        assert_holds(scratch.spare.whole(), sizes.spare, "spare scratch");
+        assert_holds(scratch.candidates.whole(), sizes.candidates, "candidates scratch");
+        assert_holds(scratch.rebuilt.whole(), sizes.rebuilt, "rebuilt scratch");
 
         Self {
             input,
@@ -290,117 +224,67 @@ impl<'a> FieldPass<'a> {
         }
     }
 
-    fn field_samples(&self) -> usize {
-        self.rows as usize * self.width as usize
-    }
-
-    fn gap_samples(&self) -> usize {
-        (self.rows as usize - 1) * self.width as usize
-    }
-
-    /// The field buffer `buffer` as a kernel argument.
-    fn field_array(&self, buffer: FieldBuffer) -> BufferArg {
-        let handle = match buffer {
+    fn field_range(&self, buffer: FieldBuffer) -> BufferRange<'a> {
+        let gpu_buffer = match buffer {
             FieldBuffer::Edges => self.scratch.edges,
             FieldBuffer::Working => self.scratch.working,
             FieldBuffer::Directions => self.scratch.directions,
         };
-
-        let owned = handle.clone();
-        let samples = self.field_samples();
-
-        // Safety: `new` checked that `edges`, `working` and `directions` each hold a field.
-        unsafe { BufferArg::from_raw_parts(owned, samples) }
+        gpu_buffer.whole()
     }
 
-    /// The gap buffer `buffer` as a kernel argument.
-    fn gap_array(&self, buffer: GapBuffer) -> BufferArg {
-        let handle = match buffer {
+    fn gap_range(&self, buffer: GapBuffer) -> BufferRange<'a> {
+        let gpu_buffer = match buffer {
             GapBuffer::Working => self.scratch.working,
             GapBuffer::Directions => self.scratch.directions,
             GapBuffer::Spare => self.scratch.spare,
             GapBuffer::Candidates => self.scratch.candidates,
             GapBuffer::Rebuilt => self.scratch.rebuilt,
         };
-
-        let owned = handle.clone();
-        let samples = self.gap_samples();
-
-        // Safety: `new` checked that every scratch buffer holds at least a gap map.
-        unsafe { BufferArg::from_raw_parts(owned, samples) }
+        gpu_buffer.whole()
     }
 }
 
-/// Launches EEDI2's pass `number` over `pass`.
 fn run_pass(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
     number: u32,
-) {
+) -> Result<(), GpuError> {
     match number {
-        1 => masks::edge_mask(client, dispatch, pass, settings),
-        2 => masks::erode(client, dispatch, pass, settings),
-        3 => masks::dilate(client, dispatch, pass, settings),
-        4 => masks::erode(client, dispatch, pass, settings),
-        5 => masks::remove_small_gaps(client, dispatch, pass),
-        6 => directions::raw_directions(client, dispatch, pass, settings),
-        7 => directions::filter_directions(client, dispatch, pass, settings),
-        8 => directions::expand_directions(client, dispatch, pass, settings),
-        9 => directions::clean_directions(client, dispatch, pass, settings),
-        10 => directions::gap_directions(client, dispatch, pass, settings),
-        11 => directions::filter_gaps(
-            client,
-            dispatch,
-            pass,
-            settings,
-            GapBuffer::Working,
-            GapBuffer::Spare,
-        ),
-        12 => directions::expand_gaps(
-            client,
-            dispatch,
-            pass,
-            settings,
-            GapBuffer::Spare,
-            GapBuffer::Working,
-        ),
+        6 => directions::raw_directions(client, pass, settings),
+        7 => directions::filter_directions(client, pass, settings),
+        8 => directions::expand_directions(client, pass, settings),
+        9 => directions::clean_directions(client, pass, settings),
+        10 => directions::gap_directions(client, pass, settings),
+        11 => directions::filter_gaps(client, pass, settings, GapBuffer::Working, GapBuffer::Spare),
+        12 => directions::expand_gaps(client, pass, settings, GapBuffer::Spare, GapBuffer::Working),
         13 => fill::fill_gaps(client, pass, settings, GapBuffer::Working, GapBuffer::Spare),
         14 => fill::fill_gaps(client, pass, settings, GapBuffer::Spare, GapBuffer::Working),
-        15 => lattice::lattice_candidates(client, dispatch, pass, settings),
+        15 => lattice::lattice_candidates(client, pass, settings),
         16 => lattice::lattice_resolve(client, pass, settings),
-        17 => directions::filter_gaps(
-            client,
-            dispatch,
-            pass,
-            settings,
-            GapBuffer::Directions,
-            GapBuffer::Spare,
-        ),
-        18 => directions::expand_gaps(
-            client,
-            dispatch,
-            pass,
-            settings,
-            GapBuffer::Spare,
-            GapBuffer::Working,
-        ),
-        _ => panic!("EEDI2's scratch passes are 1 to 18, not {number}"),
+        17 => directions::filter_gaps(client, pass, settings, GapBuffer::Directions, GapBuffer::Spare),
+        18 => directions::expand_gaps(client, pass, settings, GapBuffer::Spare, GapBuffer::Working),
+        _ => panic!("EEDI2's scratch passes are 6 to 18, not {number}"),
     }
 }
 
-/// Runs EEDI2's passes 1 to `last_pass` over `pass`, in order.
 pub(crate) fn run_passes(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
     last_pass: u32,
-) {
-    for number in 1..=last_pass {
-        run_pass(client, dispatch, pass, settings, number);
+) -> Result<(), GpuError> {
+    if last_pass == 1 {
+        masks::edge_mask(client, pass, settings, FieldBuffer::Edges)?;
+    } else {
+        masks::edge_mask(client, pass, settings, FieldBuffer::Working)?;
+        masks::refine_edges(client, pass, settings)?;
+        for number in 6..=last_pass {
+            run_pass(client, pass, settings, number)?;
+        }
     }
+    Ok(())
 }
 
 /// One EEDI2 field pass, keeping the rows of parity `offset` and rebuilding the others into `output`.
@@ -408,57 +292,116 @@ pub(crate) fn run_passes(
 /// The planes hold integer code values and must be distinct buffers of the same size. The row with no kept
 /// row on one side copies its kept neighbour.
 pub fn eedi2_field(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
     scratch: Eedi2Scratch<'_>,
     offset: u32,
     settings: &Eedi2Settings,
-) {
+) -> Result<(), GpuError> {
     let pass = FieldPass::new(input, scratch, offset);
-
-    assert!(
-        output.width() == input.width() && output.height() == input.height(),
-        "the output is {}x{}, expected {}x{}",
-        output.width(),
-        output.height(),
-        input.width(),
-        input.height(),
-    );
-
-    let output_bytes = output.samples() * size_of::<f32>();
-    assert_plane_size(output.handle(), output_bytes, "output");
+    assert_plane(&output, input.width(), input.height(), "output");
 
     let last_pass = if settings.pp == 1 { 18 } else { 16 };
-    run_passes(client, dispatch, &pass, settings, last_pass);
+    run_passes(client, &pass, settings, last_pass)?;
 
-    lattice::assemble(client, dispatch, &pass, output, settings);
+    lattice::assemble(client, &pass, output, settings)
+}
+
+/// Runs both the even (offset 0) and odd (offset 1) EEDI2 field passes over `input` in paired dispatches.
+///
+/// The planes hold integer code values and must be distinct buffers of the same size.
+pub fn eedi2_fields(
+    client: &GpuClient,
+    input: DevicePlane<'_>,
+    even_output: DevicePlane<'_>,
+    odd_output: DevicePlane<'_>,
+    even_scratch: Eedi2Scratch<'_>,
+    odd_scratch: Eedi2Scratch<'_>,
+    settings: &Eedi2Settings,
+) -> Result<(), GpuError> {
+    let even = FieldPass::new(input, even_scratch, 0);
+    let odd = FieldPass::new(input, odd_scratch, 1);
+    assert_plane(&even_output, input.width(), input.height(), "even_output");
+    assert_plane(&odd_output, input.width(), input.height(), "odd_output");
+
+    masks::edge_mask_both(client, &even, &odd, settings, FieldBuffer::Working)?;
+    masks::refine_edges_both(client, &even, &odd, settings)?;
+    directions::raw_directions_both(client, &even, &odd, settings)?;
+    directions::filter_directions_both(client, &even, &odd, settings)?;
+    directions::expand_directions_both(client, &even, &odd, settings)?;
+    directions::clean_directions_both(client, &even, &odd, settings)?;
+    directions::gap_directions_both(client, &even, &odd, settings)?;
+    directions::filter_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Working,
+        GapBuffer::Spare,
+    )?;
+    directions::expand_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Spare,
+        GapBuffer::Working,
+    )?;
+    fill::fill_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Working,
+        GapBuffer::Spare,
+    )?;
+    fill::fill_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Spare,
+        GapBuffer::Working,
+    )?;
+    lattice::lattice_candidates_both(client, &even, &odd, settings)?;
+    lattice::lattice_resolve_both(client, &even, &odd, settings)?;
+
+    if settings.pp == 1 {
+        directions::filter_gaps_both(
+            client,
+            &even,
+            &odd,
+            settings,
+            GapBuffer::Directions,
+            GapBuffer::Spare,
+        )?;
+        directions::expand_gaps_both(
+            client,
+            &even,
+            &odd,
+            settings,
+            GapBuffer::Spare,
+            GapBuffer::Working,
+        )?;
+    }
+
+    lattice::assemble_both(client, &even, &odd, even_output, odd_output, settings)
 }
 
 /// An intermediate of EEDI2's scratch passes that a test can read.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eedi2Stage {
-    /// `E0`, the raw edge mask of pass 1.
     RawEdges,
-    /// `E`, the final edge mask of pass 5.
     Edges,
-    /// `D0`, the raw directions of pass 6.
     RawDirections,
-    /// `D3`, the cleaned directions of pass 9.
     Directions,
-    /// `X0`, the gap directions of pass 10.
     GapDirections,
-    /// `X2`, the expanded gap directions of pass 12.
     ExpandedGaps,
-    /// `X4`, the gap directions after both fills.
     FilledGaps,
-    /// `L`, the directions the lattice used.
     Lattice,
-    /// `R`, the rows the lattice rebuilt.
     Rebuilt,
-    /// `Y2`, the lattice directions filtered and expanded again.
     Refiltered,
 }
 
@@ -468,14 +411,13 @@ pub enum Eedi2Stage {
 /// gap stage one row fewer, each `width` values wide.
 #[cfg(any(test, feature = "test-support"))]
 pub fn eedi2_passes_through<'a>(
-    client: &Client,
-    dispatch: &impl Dispatch,
+    client: &GpuClient,
     input: DevicePlane<'a>,
     scratch: Eedi2Scratch<'a>,
     offset: u32,
     settings: &Eedi2Settings,
     stage: Eedi2Stage,
-) -> &'a Handle {
+) -> Result<&'a GpuBuffer, GpuError> {
     let pass = FieldPass::new(input, scratch, offset);
     let (last_pass, buffer) = match stage {
         Eedi2Stage::RawEdges => (1, scratch.edges),
@@ -490,7 +432,7 @@ pub fn eedi2_passes_through<'a>(
         Eedi2Stage::Refiltered => (18, scratch.working),
     };
 
-    run_passes(client, dispatch, &pass, settings, last_pass);
+    run_passes(client, &pass, settings, last_pass)?;
 
-    buffer
+    Ok(buffer)
 }

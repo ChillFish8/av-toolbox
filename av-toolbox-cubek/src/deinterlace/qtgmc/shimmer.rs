@@ -1,10 +1,12 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
 use super::{assert_bits, clamped_difference, havsfunc_scale};
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::neighbourhood::{ChainPlanes, Edge, Extreme, Shape, Spread, Step, chain_with_edge};
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::plane::are_distinct;
+use crate::shaders::deinterlace as shader;
+use crate::{DevicePlane, assert_plane};
 
 /// The passes that erode positive differences, then grow what survives back.
 pub(crate) const POSITIVE_STEPS: [Step; 5] = [
@@ -25,6 +27,7 @@ pub(crate) const NEGATIVE_STEPS: [Step; 5] = [
 ];
 
 /// The planes one shimmer repair reads, passes through and writes, all one size and all separate.
+#[derive(Debug, Clone, Copy)]
 pub struct ShimmerPlanes<'a> {
     pub input: DevicePlane<'a>,
     pub reference: DevicePlane<'a>,
@@ -36,23 +39,17 @@ pub struct ShimmerPlanes<'a> {
 }
 
 impl ShimmerPlanes<'_> {
-    /// Whether every plane is held by a separate handle.
+    /// Whether every plane is held by a separate buffer range.
     fn are_distinct(&self) -> bool {
-        let handles = [
-            self.input.handle(),
-            self.reference.handle(),
-            self.difference.handle(),
-            self.first.handle(),
-            self.positive_choke.handle(),
-            self.negative_choke.handle(),
-            self.output.handle(),
-        ];
-
-        handles.iter().enumerate().all(|(index, handle)| {
-            handles[index + 1..]
-                .iter()
-                .all(|other| !std::ptr::eq(*handle, *other))
-        })
+        are_distinct(&[
+            self.input.range(),
+            self.reference.range(),
+            self.difference.range(),
+            self.first.range(),
+            self.positive_choke.range(),
+            self.negative_choke.range(),
+            self.output.range(),
+        ])
     }
 }
 
@@ -69,34 +66,14 @@ pub(crate) fn restore_limits(bits: u32) -> (f32, f32) {
     )
 }
 
-#[cube(launch_unchecked)]
-fn restore_kernel(
-    input: &[f32],
-    difference: &[f32],
-    positive: &[f32],
-    negative: &[f32],
-    output: &mut [f32],
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ShimmerRestorePush {
+    samples: u32,
+    row_stride: u32,
     above: f32,
     below: f32,
     peak: f32,
-) {
-    if ABSOLUTE_POS >= output.len() {
-        terminate!();
-    }
-
-    let original = difference[ABSOLUTE_POS];
-
-    let mut restored = original;
-    if original >= above {
-        restored = f32::max(positive[ABSOLUTE_POS], 0.0);
-    }
-
-    let mut result = restored;
-    if restored <= below {
-        result = f32::min(negative[ABSOLUTE_POS], 0.0);
-    }
-
-    output[ABSOLUTE_POS] = f32::clamp(input[ABSOLUTE_POS] + result, 0.0, peak);
 }
 
 /// Keeps only thin horizontal differences between `input` and `reference`, as QTGMC's
@@ -104,7 +81,7 @@ fn restore_kernel(
 ///
 /// Differences more than a couple of rows high are restored to `reference`. `bits` is the sample depth
 /// the planes hold values for, between 8 and 16.
-pub fn shimmer(client: &Client, dispatch: &impl Dispatch, planes: ShimmerPlanes<'_>, bits: u32) {
+pub fn shimmer(client: &GpuClient, planes: ShimmerPlanes<'_>, bits: u32) -> Result<(), GpuError> {
     assert_bits(bits);
 
     let width = planes.input.width();
@@ -120,53 +97,41 @@ pub fn shimmer(client: &Client, dispatch: &impl Dispatch, planes: ShimmerPlanes<
 
     let peak = ((1u32 << bits) - 1) as f32;
     let (above, below) = restore_limits(bits);
-    let cubes = dispatch.cube_count(planes.output.samples());
-    let unit = dispatch.cube_dim();
 
-    clamped_difference(
-        client,
-        dispatch,
-        planes.reference,
-        planes.input,
-        planes.difference,
-        bits,
-    );
+    clamped_difference(client, planes.reference, planes.input, planes.difference, bits)?;
 
     let positive = ChainPlanes {
         input: planes.difference,
         scratch: planes.first,
         output: planes.positive_choke,
     };
-    chain_with_edge(client, dispatch, positive, &POSITIVE_STEPS, Edge::Clamp);
+    chain_with_edge(client, positive, &POSITIVE_STEPS, Edge::Clamp)?;
 
     let negative = ChainPlanes {
         input: planes.difference,
         scratch: planes.first,
         output: planes.negative_choke,
     };
-    chain_with_edge(client, dispatch, negative, &NEGATIVE_STEPS, Edge::Clamp);
+    chain_with_edge(client, negative, &NEGATIVE_STEPS, Edge::Clamp)?;
 
-    let input = planes.input.array();
-    let difference = planes.difference.array();
-    let positive_choke = planes.positive_choke.array();
-    let negative_choke = planes.negative_choke.array();
-    let output = planes.output.array();
+    let samples = planes.output.samples();
+    let kernel = &shader::SHIMMER_RESTORE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = ShimmerRestorePush {
+        samples: samples as u32,
+        row_stride,
+        above,
+        below,
+        peak,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.difference.range(),
+        planes.positive_choke.range(),
+        planes.negative_choke.range(),
+        planes.output.range(),
+    ];
 
-    // Safety: every plane holds `width` by `height` f32 samples, each unit reads and writes only its own
-    // sample, and the choke planes are only read.
-    unsafe {
-        restore_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            input,
-            difference,
-            positive_choke,
-            negative_choke,
-            output,
-            above,
-            below,
-            peak,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

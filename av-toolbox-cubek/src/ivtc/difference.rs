@@ -1,8 +1,9 @@
-// `#[cube]` expands into calls on traits the prelude carries, so it is imported whole rather than
-// by name.
-use cubecl::prelude::*;
+use av_toolbox_gpu::{GpuClient, GpuError};
+use bytemuck::{Pod, Zeroable};
 
-use crate::{DevicePlane, Dispatch, assert_plane};
+use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::shaders::ivtc as shader;
+use crate::{DevicePlane, assert_plane};
 
 /// How many columns one partial sum covers.
 ///
@@ -14,44 +15,30 @@ pub const fn segments(width: u32) -> u32 {
     width.div_ceil(SEGMENT)
 }
 
-#[cube(launch_unchecked)]
-fn difference_sums_kernel(first: &[f32], second: &[f32], sums: &mut [u32], width: u32, segments: u32) {
-    if ABSOLUTE_POS >= sums.len() {
-        terminate!();
-    }
-
-    let unit = ABSOLUTE_POS as u32;
-    let row = unit / segments;
-    let segment = unit % segments;
-    let start = segment * SEGMENT;
-    let end = u32::min(start + SEGMENT, width);
-    let row_start = row * width;
-
-    let mut total = 0u32;
-    for column in start..end {
-        let index = (row_start + column) as usize;
-        let first_value = i32::cast_from(first[index]);
-        let second_value = i32::cast_from(second[index]);
-        let difference = first_value - second_value;
-        total += u32::cast_from(i32::abs(difference));
-    }
-
-    sums[ABSOLUTE_POS] = total;
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DifferenceSumsPush {
+    units: u32,
+    width: u32,
+    segments: u32,
+    row_stride: u32,
 }
 
 /// The planes one difference sum reads and the partial sums it writes.
 ///
 /// `sums` holds `height * segments(width)` `u32` values, row by row.
+#[derive(Debug, Clone, Copy)]
 pub struct DifferencePlanes<'a> {
     pub first: DevicePlane<'a>,
     pub second: DevicePlane<'a>,
     pub sums: DevicePlane<'a>,
 }
 
-/// Sums `|first - second|` over every `SEGMENT` columns of every row.
-pub fn difference_sums(client: &Client, dispatch: &impl Dispatch, planes: DifferencePlanes<'_>) {
+/// Sums `|first - second|` over every [SEGMENT] columns of every row.
+pub fn difference_sums(client: &GpuClient, planes: DifferencePlanes<'_>) -> Result<(), GpuError> {
     let width = planes.first.width();
     let height = planes.first.height();
+    assert_plane(&planes.first, width, height, "first");
     assert_plane(&planes.second, width, height, "second");
 
     let segment_count = segments(width);
@@ -62,24 +49,16 @@ pub fn difference_sums(client: &Client, dispatch: &impl Dispatch, planes: Differ
         planes.sums.samples(),
     );
 
-    let cubes = dispatch.cube_count(units);
-    let unit = dispatch.cube_dim();
-    let first = planes.first.array();
-    let second = planes.second.array();
-    let sums = planes.sums.array();
+    let kernel = &shader::DIFFERENCE_SUMS;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(units, kernel.workgroup[0], max_workgroups);
+    let push = DifferenceSumsPush {
+        units: units as u32,
+        width,
+        segments: segment_count,
+        row_stride,
+    };
+    let bindings = [planes.first.range(), planes.second.range(), planes.sums.range()];
 
-    // Safety: both planes hold `width * height` f32 values, and each unit reads only its own row's segment
-    // and writes only its own sum.
-    unsafe {
-        difference_sums_kernel::launch_unchecked(
-            client,
-            cubes,
-            unit,
-            first,
-            second,
-            sums,
-            width,
-            segment_count,
-        );
-    }
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

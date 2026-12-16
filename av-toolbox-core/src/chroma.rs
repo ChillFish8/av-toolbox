@@ -1,8 +1,9 @@
+use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::resize::{Kernel, ResizePlanes, Samples, Weights, apply, taps, upload};
-use av_toolbox_cubek::{DevicePlane, Dispatch};
 use av_toolbox_gpu::{
     BuildContext,
     FrameContext,
+    GpuClient,
     Mask as DeviceMask,
     MaskChroma,
     MaskFormat,
@@ -10,27 +11,13 @@ use av_toolbox_gpu::{
     SampleFormat,
     StreamFormat,
 };
-use cubecl::prelude::{Client, CubeCount, CubeDim};
 
 use crate::{BuiltMask, Inputs, Mask, Sided, StageError, StageInstance};
-
-/// Sizes launches from the frame context a stage is handed.
-struct Sizing<'a>(&'a FrameContext);
-
-impl Dispatch for Sizing<'_> {
-    fn cube_count(&self, samples: usize) -> CubeCount {
-        self.0.cube_count(samples)
-    }
-
-    fn cube_dim(&self) -> CubeDim {
-        self.0.cube_dim()
-    }
-}
 
 /// A device mask whose output also carries a chroma plane, downscaled from its full plane.
 pub(crate) struct ChromaMask {
     inner: Box<dyn Mask>,
-    client: Client,
+    client: GpuClient,
     width: u32,
     height: u32,
     chroma: MaskChroma,
@@ -43,17 +30,22 @@ impl ChromaMask {
     ///
     /// Each axis is scaled by its subsampling factor and offset to where the chroma location places
     /// a chroma sample.
-    pub(crate) fn new(inner: Box<dyn Mask>, client: Client, format: &MaskFormat, chroma: MaskChroma) -> Self {
+    pub(crate) fn new(
+        inner: Box<dyn Mask>,
+        client: GpuClient,
+        format: &MaskFormat,
+        chroma: MaskChroma,
+    ) -> Result<Self, StageError> {
         let (factor_x, factor_y) = chroma.factors();
         let (offset_x, offset_y) = chroma.location.offsets(factor_x, factor_y);
         let (chroma_width, chroma_height) = chroma.subsampling.chroma_dimensions(format.width, format.height);
 
         let across_taps = taps(chroma_width, factor_x as f32, offset_x, &Kernel::Bilinear);
         let down_taps = taps(chroma_height, factor_y as f32, offset_y, &Kernel::Bilinear);
-        let across = upload(&client, &across_taps);
-        let down = upload(&client, &down_taps);
+        let across = upload(&client, &across_taps).map_err(|error| StageError::msg(error.to_string()))?;
+        let down = upload(&client, &down_taps).map_err(|error| StageError::msg(error.to_string()))?;
 
-        Self {
+        Ok(Self {
             inner,
             client,
             width: format.width,
@@ -61,7 +53,7 @@ impl ChromaMask {
             chroma,
             across,
             down,
-        }
+        })
     }
 }
 
@@ -89,38 +81,20 @@ impl Mask for ChromaMask {
         let chroma_plane = mask
             .chroma_plane()
             .expect("the mask was just given a chroma plane");
-        let (chroma_width, chroma_height) = chroma_plane.dimensions();
+        let (chroma_width, _chroma_height) = chroma_plane.dimensions();
         let scratch_bytes = chroma_width as usize * self.height as usize * size_of::<f32>();
         let scratch = context.scratch(scratch_bytes);
 
-        let full_handle = mask.plane().buffer().handle();
-        let chroma_handle = chroma_plane.buffer().handle();
-        let scratch_handle = scratch.handle();
-
-        // Safety: the full plane was checked above to hold exactly `width * height` U8 samples.
-        let input = unsafe { DevicePlane::new(full_handle, self.width, self.height) };
-
-        // Safety: the scratch was sized for exactly `chroma_width * height` f32 samples.
-        let scratch_plane = unsafe { DevicePlane::new(scratch_handle, chroma_width, self.height) };
-
-        // Safety: the chroma plane was added to a U8 mask, so it holds exactly
-        // `chroma_width * chroma_height` U8 samples.
-        let output = unsafe { DevicePlane::new(chroma_handle, chroma_width, chroma_height) };
-
+        let input = DevicePlane::from_plane(mask.plane());
+        let scratch_plane = DevicePlane::new(scratch.as_range(), chroma_width, self.height);
+        let output = DevicePlane::from_plane(chroma_plane);
         let planes = ResizePlanes {
             input,
             scratch: scratch_plane,
             output,
         };
-        let sizing = Sizing(context);
-        apply(
-            &self.client,
-            &sizing,
-            planes,
-            &self.across,
-            &self.down,
-            Samples::U8,
-        );
+        apply(&self.client, planes, &self.across, &self.down, Samples::U8)
+            .map_err(|error| StageError::msg(error.to_string()))?;
 
         Ok(mask)
     }
@@ -153,7 +127,7 @@ pub(crate) fn add_chroma_plane(
     }
 
     let client = context.client().clone();
-    let wrapper = ChromaMask::new(inner, client, &format, chroma);
+    let wrapper = ChromaMask::new(inner, client, &format, chroma)?;
     let wrapped: Box<dyn Mask> = Box::new(wrapper);
 
     Ok(Sided::Device(wrapped))

@@ -10,7 +10,6 @@ use av_toolbox_core::{
     StageKind,
     StreamType,
 };
-use av_toolbox_cubek::Dispatch;
 use av_toolbox_cubek::depth::Element;
 use av_toolbox_gpu::{
     Backend,
@@ -19,11 +18,8 @@ use av_toolbox_gpu::{
     Channel,
     ChromaLocation,
     ColourInfo,
-    CubeCount,
-    CubeDim,
     Depth,
     Frame,
-    FrameContext,
     FrameFormat,
     FrameLayout,
     FrameMeta,
@@ -63,17 +59,16 @@ pub(crate) fn backend() -> Backend {
     Backend::open_default(test_device()).expect("a backend should open")
 }
 
-/// Sizes launches the way a stage would, from a frame context.
-pub(crate) struct Sizing(pub(crate) FrameContext);
+pub(crate) fn read_plane_bytes(build: &BuildContext, plane: &av_toolbox_gpu::Plane) -> Vec<u8> {
+    let pending = build
+        .client()
+        .read_async_batch(&[plane.buffer().as_read_range()])
+        .expect("the device should start reading back the plane");
+    let mut slices = pending
+        .finish_bytes()
+        .expect("the device should hand back the plane");
 
-impl Dispatch for Sizing {
-    fn cube_count(&self, samples: usize) -> CubeCount {
-        self.0.cube_count(samples)
-    }
-
-    fn cube_dim(&self) -> CubeDim {
-        self.0.cube_dim()
-    }
+    slices.remove(0)
 }
 
 pub(crate) fn frame(
@@ -177,12 +172,7 @@ impl BuildTask for FilterOnce {
                 let plane = processed
                     .plane(*channel)
                     .expect("the output carries this channel");
-                let handle = plane.buffer().handle().clone();
-                let bytes = build
-                    .client()
-                    .read_one(handle)
-                    .expect("the device should hand back the plane");
-                bytes.to_vec()
+                read_plane_bytes(build, plane)
             })
             .collect()
     }
@@ -573,12 +563,7 @@ impl BuildTask for MultiFilterOnce {
                 let plane = processed
                     .plane(*channel)
                     .expect("the output carries this channel");
-                let handle = plane.buffer().handle().clone();
-                let bytes = build
-                    .client()
-                    .read_one(handle)
-                    .expect("the device should hand back the plane");
-                bytes.to_vec()
+                read_plane_bytes(build, plane)
             })
             .collect()
     }
@@ -774,12 +759,7 @@ impl BuildTask for MaskedOnce {
             .iter()
             .map(|channel| {
                 let plane = output.plane(*channel).expect("the output carries this channel");
-                let handle = plane.buffer().handle().clone();
-                let bytes = build
-                    .client()
-                    .read_one(handle)
-                    .expect("the device should hand back the plane");
-                bytes.to_vec()
+                read_plane_bytes(build, plane)
             })
             .collect()
     }

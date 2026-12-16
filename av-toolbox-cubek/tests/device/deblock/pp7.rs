@@ -13,7 +13,6 @@ use av_toolbox_cubek::testing::{
     reference_pp7,
     reference_pp7_plane,
 };
-use av_toolbox_gpu::{BuildContext, BuildTask};
 
 use crate::support::{backend, plane, read_u8, upload_u8};
 
@@ -41,12 +40,12 @@ struct Deblock {
     in_place: bool,
 }
 
-impl BuildTask for Deblock {
-    type Output = Vec<u8>;
-
-    fn run(self, build: &BuildContext) -> Self::Output {
-        let client = build.client();
-        let table = upload_thresholds(client, self.qp, self.table_samples);
+impl Deblock {
+    fn run(self) -> Vec<u8> {
+        let backend = backend();
+        let client = backend.client();
+        let table =
+            upload_thresholds(client, self.qp, self.table_samples).expect("threshold upload should succeed");
         let input = upload_u8(client, &self.input);
         let starting_bytes = self.input.len() + self.guard_bytes;
         let starting = vec![GUARD; starting_bytes];
@@ -59,9 +58,10 @@ impl BuildTask for Deblock {
             output: plane(written, output_width, output_height),
         };
 
-        pp7_plane(client, planes, self.aligned_size, &table, self.mode, self.samples);
+        pp7_plane(client, planes, self.aligned_size, &table, self.mode, self.samples)
+            .expect("pp7_plane should succeed");
 
-        read_u8(client, written)
+        read_u8(client, written, starting_bytes)
     }
 }
 
@@ -87,7 +87,7 @@ fn task(plane: Pp7Plane<'_>, samples: MatrixSamples, qp: f64, mode: Pp7Mode) -> 
 /// `plane`'s output from the device, as code values.
 fn on_device(plane: Pp7Plane<'_>, samples: MatrixSamples, qp: f64, mode: Pp7Mode) -> Vec<f64> {
     let run = task(plane, samples, qp, mode);
-    let written = backend().build(run);
+    let written = run.run();
 
     decode_samples(&written, samples)
 }
@@ -242,7 +242,7 @@ fn writes_stay_inside_the_plane() {
     let mut run = task(plane, samples, 2.0, Pp7Mode::Hard);
     run.guard_bytes = 64;
 
-    let written = backend().build(run);
+    let written = run.run();
 
     let (inside, past) = written.split_at(70 * 46);
     let found = decode_samples(inside, samples);
@@ -260,7 +260,7 @@ fn a_threshold_table_for_other_samples_is_refused() {
     let mut run = task(plane, samples, 2.0, Pp7Mode::Hard);
     run.table_samples = MatrixSamples::U8;
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn an_output_plane_of_another_size_is_refused() {
     let mut run = task(plane, samples, 2.0, Pp7Mode::Hard);
     run.output_size = (15, 16);
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn an_alignment_smaller_than_the_plane_is_refused() {
     let mut run = task(plane, samples, 2.0, Pp7Mode::Hard);
     run.aligned_size = (16, 8);
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn an_output_on_the_input_buffer_is_refused() {
     let mut run = task(plane, samples, 2.0, Pp7Mode::Hard);
     run.in_place = true;
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn a_plane_past_an_i32_index_is_refused() {
     run.output_size = (65536, 32768);
     run.aligned_size = (65536, 32768);
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn an_alignment_past_half_an_i32_is_refused() {
     let mut run = task(plane, samples, 2.0, Pp7Mode::Hard);
     run.aligned_size = (u32::MAX, 16);
 
-    backend().build(run);
+    run.run();
 }
 
 #[test]
@@ -334,5 +334,5 @@ fn a_qp_below_1_is_refused() {
     let plane = whole_plane(&values, 16, 16);
     let run = task(plane, samples, 0.5, Pp7Mode::Hard);
 
-    backend().build(run);
+    run.run();
 }
