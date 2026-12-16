@@ -9,9 +9,9 @@ use crate::shaders::blur as blur_shaders;
 
 const LANES: u32 = 16;
 const GROUPS: u32 = 16;
-const RUN: u32 = 16;
+const RUN: u32 = 8;
 const SEGMENT: u32 = GROUPS * RUN;
-const SPAN: u32 = 224;
+const SPAN: u32 = 112;
 const CHUNK: u32 = SEGMENT + SPAN - 1;
 const STRIDE: u32 = LANES + 1;
 

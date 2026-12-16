@@ -26,11 +26,11 @@ pub const BLUR_STAGED_R2_1: KernelEntry = KernelEntry {
     bindings: &[0, 1],
     writable_bindings: 0x00000002,
     push_bytes: 8,
-    workgroup: [256, 1, 1],
+    workgroup: [32, 8, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x01e1d7d348ce05dc,
+    source_hash: 0x993f8fcaf6f4be6d,
 };
 
 pub const BLUR_STAGED_R2_2: KernelEntry = KernelEntry {
@@ -51,11 +51,11 @@ pub const BLUR_STAGED_R2_2: KernelEntry = KernelEntry {
     bindings: &[0, 1],
     writable_bindings: 0x00000002,
     push_bytes: 8,
-    workgroup: [256, 1, 1],
+    workgroup: [32, 8, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x5d8818571f925966,
+    source_hash: 0xff75a87971bbfa3a,
 };
 
 pub const BLUR_STAGED_R6_1: KernelEntry = KernelEntry {
@@ -76,11 +76,11 @@ pub const BLUR_STAGED_R6_1: KernelEntry = KernelEntry {
     bindings: &[0, 1],
     writable_bindings: 0x00000002,
     push_bytes: 8,
-    workgroup: [256, 1, 1],
+    workgroup: [32, 8, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xdb7377fa17b0e7fc,
+    source_hash: 0x1139b856efde0a97,
 };
 
 pub const COPY_U32: KernelEntry = KernelEntry {
@@ -105,7 +105,7 @@ pub const COPY_U32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x90631c769d8ef1e2,
+    source_hash: 0x1b8fa930a0431f15,
 };
 
 pub const EDGE_MASK: KernelEntry = KernelEntry {
@@ -130,7 +130,7 @@ pub const EDGE_MASK: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x9dc3c8b56f019f94,
+    source_hash: 0x6810e6c2dd16fa1b,
 };
 
 pub const WARP_PLANE: KernelEntry = KernelEntry {
@@ -155,7 +155,7 @@ pub const WARP_PLANE: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xb31972876ec62d2d,
+    source_hash: 0x340dbbd2b76c203e,
 };
 
 pub const ALL: &[&KernelEntry] = &[

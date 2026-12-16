@@ -4,45 +4,30 @@ use spirv_std::spirv;
 
 use crate::average;
 
-const TILE_WIDTH: u32 = 64;
-const UNITS: u32 = 256;
-const SHARED_VALUES: u32 = 32 * 1024 / 4;
-const RUN_ACROSS: u32 = 16;
-const MAX_TAPS: usize = 28;
+const TILE_WIDTH: u32 = 32;
+const UNITS_DOWN: u32 = 8;
+const UNITS: u32 = TILE_WIDTH * UNITS_DOWN;
+const SINGLE_ACROSS_STRIDE: u32 = TILE_WIDTH | 1;
 
-const fn reach_of(wide: bool) -> u32 {
-    if wide { 6 } else { 2 }
-}
+const R6_1_TILE_HEIGHT: u32 = 16;
+const R6_1_HALO: u32 = 6;
+const R6_1_STAGED_LEN: usize =
+    ((R6_1_TILE_HEIGHT + 2 * R6_1_HALO) * ((TILE_WIDTH + 2 * R6_1_HALO) | 1)) as usize;
+const R6_1_ACROSS_LEN: usize = ((R6_1_TILE_HEIGHT + 2 * R6_1_HALO) * SINGLE_ACROSS_STRIDE) as usize;
 
-const fn border_of(wide: bool, passes: u32) -> u32 {
-    reach_of(wide) * passes
-}
+const R2_1_TILE_HEIGHT: u32 = 32;
+const R2_1_HALO: u32 = 2;
+const R2_1_STAGED_LEN: usize =
+    ((R2_1_TILE_HEIGHT + 2 * R2_1_HALO) * ((TILE_WIDTH + 2 * R2_1_HALO) | 1)) as usize;
+const R2_1_ACROSS_LEN: usize = ((R2_1_TILE_HEIGHT + 2 * R2_1_HALO) * SINGLE_ACROSS_STRIDE) as usize;
 
-const fn stride_of(wide: bool, passes: u32) -> u32 {
-    (TILE_WIDTH + 2 * border_of(wide, passes)) | 1
-}
-
-const fn tile_height_of(wide: bool, passes: u32) -> u32 {
-    let staged_rows = SHARED_VALUES / 2 / stride_of(wide, passes);
-    let tile_rows = staged_rows - 2 * border_of(wide, passes);
-    tile_rows / 4 * 4
-}
-
-const fn run_down_of(wide: bool, passes: u32) -> u32 {
-    tile_height_of(wide, passes) * TILE_WIDTH / UNITS
-}
-
-const fn staged_height_of(wide: bool, passes: u32) -> u32 {
-    tile_height_of(wide, passes) + 2 * border_of(wide, passes)
-}
-
-const fn staged_samples_of(wide: bool, passes: u32) -> usize {
-    (stride_of(wide, passes) * staged_height_of(wide, passes)) as usize
-}
-
-const R6_1_SAMPLES: usize = staged_samples_of(true, 1);
-const R2_1_SAMPLES: usize = staged_samples_of(false, 1);
-const R2_2_SAMPLES: usize = staged_samples_of(false, 2);
+const R2_2_TILE_HEIGHT: u32 = 16;
+const R2_2_BORDER: u32 = 4;
+const R2_2_SPREAD: u32 = 2;
+const R2_2_STAGED_WIDTH: u32 = TILE_WIDTH + 2 * R2_2_BORDER;
+const R2_2_STAGED_HEIGHT: u32 = R2_2_TILE_HEIGHT + 2 * R2_2_BORDER;
+const R2_2_STRIDE: u32 = R2_2_STAGED_WIDTH | 1;
+const R2_2_LEN: usize = (R2_2_STAGED_HEIGHT * R2_2_STRIDE) as usize;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -51,276 +36,160 @@ pub struct BlurStagedPush {
     pub height: u32,
 }
 
-#[derive(Copy, Clone)]
-struct Window {
-    columns: i32,
-    rows: i32,
-    left: i32,
-    top: i32,
-    first_column: i32,
-    first_row: i32,
+#[inline(always)]
+fn blur_r2_values(before_two: i32, before_one: i32, middle: i32, after_one: i32, after_two: i32) -> u32 {
+    let inner = average(before_one, after_one);
+    let outer = average(before_two, after_two);
+    let first = average(outer, middle);
+    let second = average(first, middle);
+    let blurred = average(second, inner);
+
+    blurred as u32
 }
 
 #[inline(always)]
-fn span(first: i32, tile: i32, spread: i32, length: i32) -> (i32, i32) {
-    let start = (first - spread).max(0);
-    let end = (first + tile + spread).min(length);
-    (start, end)
-}
-
-#[inline(always)]
-fn blur_taps<const WIDE: bool>(
-    taps: &[i32; MAX_TAPS],
+fn blur_r6_lds<const N: usize, const STEP: usize>(
+    lds: &[u32; N],
+    centre: usize,
     position: i32,
     length: i32,
     start_wins: bool,
-    centre: u32,
 ) -> u32 {
-    let middle_tap = unsafe { *taps.index_unchecked(centre as usize) };
+    let middle_tap = unsafe { *lds.index_unchecked(centre) } as i32;
+    let before_one = unsafe { *lds.index_unchecked(centre - STEP) } as i32;
+    let after_one = unsafe { *lds.index_unchecked(centre + STEP) } as i32;
+    let before_two = unsafe { *lds.index_unchecked(centre - 2 * STEP) } as i32;
+    let after_two = unsafe { *lds.index_unchecked(centre + 2 * STEP) } as i32;
+    let before_three = unsafe { *lds.index_unchecked(centre - 3 * STEP) } as i32;
+    let after_three = unsafe { *lds.index_unchecked(centre + 3 * STEP) } as i32;
+    let before_four = unsafe { *lds.index_unchecked(centre - 4 * STEP) } as i32;
+    let after_four = unsafe { *lds.index_unchecked(centre + 4 * STEP) } as i32;
+    let before_five = unsafe { *lds.index_unchecked(centre - 5 * STEP) } as i32;
+    let after_five = unsafe { *lds.index_unchecked(centre + 5 * STEP) } as i32;
+    let before_six = unsafe { *lds.index_unchecked(centre - 6 * STEP) } as i32;
+    let after_six = unsafe { *lds.index_unchecked(centre + 6 * STEP) } as i32;
 
-    if WIDE {
-        let near_start = position < 6;
-        let near_end = position >= length - 6;
+    let near_start = position < 6;
+    let near_end = position >= length - 6;
 
-        let mut direction = 0i32;
-        if near_start && (start_wins || !near_end) {
-            direction = 1;
-        } else if near_end {
-            direction = -1;
-        }
-
-        let before_one = unsafe { *taps.index_unchecked((centre - 1) as usize) };
-        let after_one = unsafe { *taps.index_unchecked((centre + 1) as usize) };
-        let before_two = unsafe { *taps.index_unchecked((centre - 2) as usize) };
-        let after_two = unsafe { *taps.index_unchecked((centre + 2) as usize) };
-        let before_three = unsafe { *taps.index_unchecked((centre - 3) as usize) };
-        let after_three = unsafe { *taps.index_unchecked((centre + 3) as usize) };
-        let before_four = unsafe { *taps.index_unchecked((centre - 4) as usize) };
-        let after_four = unsafe { *taps.index_unchecked((centre + 4) as usize) };
-        let before_five = unsafe { *taps.index_unchecked((centre - 5) as usize) };
-        let after_five = unsafe { *taps.index_unchecked((centre + 5) as usize) };
-        let before_six = unsafe { *taps.index_unchecked((centre - 6) as usize) };
-        let after_six = unsafe { *taps.index_unchecked((centre + 6) as usize) };
-
-        let (near, middle, far) = if direction == 0 {
-            let pair_one = average(before_one, after_one);
-            let pair_two = average(before_two, after_two);
-            let pair_three = average(before_three, after_three);
-            let pair_four = average(before_four, after_four);
-            let pair_five = average(before_five, after_five);
-            let pair_six = average(before_six, after_six);
-
-            let near = average(pair_one, pair_two);
-            let middle = average(pair_three, pair_four);
-            let far = average(pair_five, pair_six);
-            (near, middle, far)
-        } else {
-            let forward = direction > 0;
-            let tap_one = if forward { after_one } else { before_one };
-            let tap_two = if forward { after_two } else { before_two };
-            let tap_three = if forward { after_three } else { before_three };
-            let tap_four = if forward { after_four } else { before_four };
-            let tap_five = if forward { after_five } else { before_five };
-            let tap_six = if forward { after_six } else { before_six };
-
-            let near = average(tap_one, tap_two);
-            let middle = average(tap_three, tap_four);
-            let far = average(tap_five, tap_six);
-            (near, middle, far)
-        };
-
-        let with_centre = average(middle_tap, near);
-        let outer = average(middle, far);
-        let everything = average(with_centre, outer);
-        let blurred = average(with_centre, everything);
-
-        blurred as u32
-    } else {
-        let before_one = unsafe { *taps.index_unchecked((centre - 1) as usize) };
-        let after_one = unsafe { *taps.index_unchecked((centre + 1) as usize) };
-        let before_two = unsafe { *taps.index_unchecked((centre - 2) as usize) };
-        let after_two = unsafe { *taps.index_unchecked((centre + 2) as usize) };
-
-        let inner = average(before_one, after_one);
-        let outer = average(before_two, after_two);
-        let first = average(outer, middle_tap);
-        let second = average(first, middle_tap);
-        let blurred = average(second, inner);
-
-        blurred as u32
+    let mut direction = 0i32;
+    if near_start && (start_wins || !near_end) {
+        direction = 1;
+    } else if near_end {
+        direction = -1;
     }
+
+    let pick = |before: i32, after: i32| {
+        if direction == 0 {
+            average(before, after)
+        } else if direction > 0 {
+            after
+        } else {
+            before
+        }
+    };
+
+    let tap_one = pick(before_one, after_one);
+    let tap_two = pick(before_two, after_two);
+    let tap_three = pick(before_three, after_three);
+    let tap_four = pick(before_four, after_four);
+    let tap_five = pick(before_five, after_five);
+    let tap_six = pick(before_six, after_six);
+    let near = average(tap_one, tap_two);
+    let middle = average(tap_three, tap_four);
+    let far = average(tap_five, tap_six);
+
+    let with_centre = average(middle_tap, near);
+    let outer = average(middle, far);
+    let everything = average(with_centre, outer);
+    let blurred = average(with_centre, everything);
+
+    blurred as u32
 }
 
 #[inline(always)]
-fn load_staged<const WIDE: bool, const PASSES: u32, const N: usize>(
+fn blur_r2_lds<const N: usize, const STEP: usize>(lds: &[u32; N], centre: usize) -> u32 {
+    let before_two = unsafe { *lds.index_unchecked(centre - 2 * STEP) } as i32;
+    let before_one = unsafe { *lds.index_unchecked(centre - STEP) } as i32;
+    let middle = unsafe { *lds.index_unchecked(centre) } as i32;
+    let after_one = unsafe { *lds.index_unchecked(centre + STEP) } as i32;
+    let after_two = unsafe { *lds.index_unchecked(centre + 2 * STEP) } as i32;
+
+    blur_r2_values(before_two, before_one, middle, after_one, after_two)
+}
+
+#[inline(always)]
+fn blur_r2_clamped_lds<const N: usize, const STEP: usize>(
+    lds: &[u32; N],
+    origin: usize,
+    centre: i32,
+    min_valid: i32,
+    max_valid: i32,
+) -> u32 {
+    let index_m2 = (centre - 2).clamp(min_valid, max_valid) as usize;
+    let index_m1 = (centre - 1).clamp(min_valid, max_valid) as usize;
+    let index_0 = centre as usize;
+    let index_p1 = (centre + 1).clamp(min_valid, max_valid) as usize;
+    let index_p2 = (centre + 2).clamp(min_valid, max_valid) as usize;
+
+    let before_two = unsafe { *lds.index_unchecked(origin + index_m2 * STEP) } as i32;
+    let before_one = unsafe { *lds.index_unchecked(origin + index_m1 * STEP) } as i32;
+    let middle = unsafe { *lds.index_unchecked(origin + index_0 * STEP) } as i32;
+    let after_one = unsafe { *lds.index_unchecked(origin + index_p1 * STEP) } as i32;
+    let after_two = unsafe { *lds.index_unchecked(origin + index_p2 * STEP) } as i32;
+
+    blur_r2_values(before_two, before_one, middle, after_one, after_two)
+}
+
+#[inline(always)]
+fn load_clamped_tile<const N: usize>(
     input: &[u32],
     staged: &mut [u32; N],
-    window: Window,
-    unit_pos: u32,
+    staged_dims: [u32; 3],
+    origin: [i32; 2],
+    size: [i32; 2],
+    flat_id: u32,
 ) {
-    let stride = stride_of(WIDE, PASSES);
-    let staged_width = TILE_WIDTH + 2 * border_of(WIDE, PASSES);
-    let samples = staged_width * staged_height_of(WIDE, PASSES);
-    let steps = samples.div_ceil(UNITS);
+    let [staged_width, staged_height, staged_stride] = staged_dims;
+    let [left, top] = origin;
+    let [width, height] = size;
+    let samples = staged_width * staged_height;
+    let last_row = height - 1;
+    let last_column = width - 1;
 
-    let last_row = window.rows - 1;
-    let last_column = window.columns - 1;
-
-    for step in 0..steps {
-        let item = unit_pos + step * UNITS;
-        if item < samples {
-            let local_row = item / staged_width;
-            let local_column = item % staged_width;
-            let row = (window.top + local_row as i32).clamp(0, last_row);
-            let column = (window.left + local_column as i32).clamp(0, last_column);
-            let value = unsafe { *input.index_unchecked((row * window.columns + column) as usize) };
-            let slot = (local_row * stride + local_column) as usize;
-            unsafe {
-                *staged.index_unchecked_mut(slot) = value;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn blur_staged_rows<const WIDE: bool, const PASSES: u32, const N: usize>(
-    staged: &[u32; N],
-    across: &mut [u32; N],
-    window: Window,
-    row_spread: i32,
-    column_spread: i32,
-    unit_pos: u32,
-) {
-    let reach = reach_of(WIDE);
-    let stride = stride_of(WIDE, PASSES) as i32;
-    let tile_width = TILE_WIDTH as i32;
-    let tile_height = tile_height_of(WIDE, PASSES) as i32;
-    let run_length = RUN_ACROSS as i32;
-    let rows_most = tile_height + 2 * row_spread;
-    let runs = (tile_width + 2 * column_spread + run_length - 1) / run_length;
-    let items = rows_most * runs;
-    let (row_start, row_end) = span(window.first_row, tile_height, row_spread, window.rows);
-    let (column_start, column_end) = span(window.first_column, tile_width, column_spread, window.columns);
-    let reach_spread = column_spread + reach as i32;
-    let (read_start, read_end) = span(window.first_column, tile_width, reach_spread, window.columns);
-    let read_last = read_end - 1;
-    let tap_count = RUN_ACROSS + 2 * reach;
-
-    let mut item = unit_pos as i32;
-    while item < items {
-        let row = window.first_row - row_spread + item % rows_most;
-        let first = window.first_column - column_spread + (item / rows_most) * run_length;
-
-        if row >= row_start && row < row_end {
-            let origin = (row - window.top) * stride - window.left;
-            let mut taps = [0i32; MAX_TAPS];
-
-            for tap in 0..tap_count {
-                let position = first - reach as i32 + tap as i32;
-                let clamped = position.clamp(read_start, read_last);
-                let value = unsafe { *staged.index_unchecked((origin + clamped) as usize) };
-                unsafe {
-                    *taps.index_unchecked_mut(tap as usize) = value as i32;
-                }
-            }
-
-            for step in 0..RUN_ACROSS {
-                let column = first + step as i32;
-
-                if column >= column_start && column < column_end {
-                    let blurred = blur_taps::<WIDE>(&taps, column, window.columns, false, step + reach);
-                    unsafe {
-                        *across.index_unchecked_mut((origin + column) as usize) = blurred;
-                    }
-                }
-            }
-        }
-
-        item += UNITS as i32;
-    }
-}
-
-#[inline(always)]
-fn blur_staged_columns<const WIDE: bool, const PASSES: u32, const N: usize, const LAST: bool>(
-    across: &[u32; N],
-    staged: &mut [u32; N],
-    output: &mut [u32],
-    window: Window,
-    spread: i32,
-    unit_pos: u32,
-) {
-    let reach = reach_of(WIDE);
-    let stride = stride_of(WIDE, PASSES) as i32;
-    let tile_width = TILE_WIDTH as i32;
-    let tile_height = tile_height_of(WIDE, PASSES) as i32;
-    let run = run_down_of(WIDE, PASSES);
-    let run_length = run as i32;
-    let columns_most = tile_width + 2 * spread;
-    let runs = (tile_height + 2 * spread + run_length - 1) / run_length;
-    let items = columns_most * runs;
-    let (row_start, row_end) = span(window.first_row, tile_height, spread, window.rows);
-    let (column_start, column_end) = span(window.first_column, tile_width, spread, window.columns);
-    let reach_spread = spread + reach as i32;
-    let (read_start, read_end) = span(window.first_row, tile_height, reach_spread, window.rows);
-    let read_last = read_end - 1;
-    let tap_count = run + 2 * reach;
-
-    let mut item = unit_pos as i32;
-    while item < items {
-        let column = window.first_column - spread + item % columns_most;
-        let first = window.first_row - spread + (item / columns_most) * run_length;
-
-        if column >= column_start && column < column_end {
-            let origin = column - window.left - window.top * stride;
-            let mut taps = [0i32; MAX_TAPS];
-
-            for tap in 0..tap_count {
-                let position = first - reach as i32 + tap as i32;
-                let clamped = position.clamp(read_start, read_last);
-                let value = unsafe { *across.index_unchecked((origin + clamped * stride) as usize) };
-                unsafe {
-                    *taps.index_unchecked_mut(tap as usize) = value as i32;
-                }
-            }
-
-            for step in 0..run {
-                let row = first + step as i32;
-
-                if row >= row_start && row < row_end {
-                    let blurred = blur_taps::<WIDE>(&taps, row, window.rows, true, step + reach);
-
-                    if LAST {
-                        unsafe {
-                            *output.index_unchecked_mut((row * window.columns + column) as usize) = blurred;
-                        }
-                    } else {
-                        unsafe {
-                            *staged.index_unchecked_mut((origin + row * stride) as usize) = blurred;
-                        }
-                    }
-                }
-            }
-        }
-
-        item += UNITS as i32;
+    let mut item = flat_id;
+    while item < samples {
+        let local_row = item / staged_width;
+        let local_column = item % staged_width;
+        let row = (top + local_row as i32).clamp(0, last_row);
+        let column = (left + local_column as i32).clamp(0, last_column);
+        let value = unsafe { *input.index_unchecked((row * width + column) as usize) };
+        let slot = (local_row * staged_stride + local_column) as usize;
+        unsafe { *staged.index_unchecked_mut(slot) = value };
+        item += UNITS;
     }
 }
 
 #[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "internal shader helper")]
-fn run_blur_staged<const WIDE: bool, const PASSES: u32, const N: usize>(
+fn run_single_pass<const WIDE: bool, const STAGED_LEN: usize, const ACROSS_LEN: usize>(
     wg_id: UVec3,
     num_workgroups: UVec3,
-    unit_pos: u32,
+    lid: UVec3,
     push: &BlurStagedPush,
     input: &[u32],
     output: &mut [u32],
-    staged: &mut [u32; N],
-    across: &mut [u32; N],
+    staged: &mut [u32; STAGED_LEN],
+    across: &mut [u32; ACROSS_LEN],
 ) {
-    let reach = reach_of(WIDE) as i32;
-    let border = border_of(WIDE, PASSES) as i32;
-    let tile_height = tile_height_of(WIDE, PASSES);
+    let tile_height = if WIDE { R6_1_TILE_HEIGHT } else { R2_1_TILE_HEIGHT };
+    let halo = if WIDE { R6_1_HALO } else { R2_1_HALO };
+    let staged_width = TILE_WIDTH + 2 * halo;
+    let staged_height = tile_height + 2 * halo;
+    let staged_stride = staged_width | 1;
+    let flat_id = lid.y * TILE_WIDTH + lid.x;
+    let width = push.width as i32;
+    let height = push.height as i32;
 
     let mut tile_down = wg_id.y;
     while tile_down * tile_height < push.height {
@@ -329,47 +198,53 @@ fn run_blur_staged<const WIDE: bool, const PASSES: u32, const N: usize>(
 
         while tile_across * TILE_WIDTH < push.width {
             let first_column = (tile_across * TILE_WIDTH) as i32;
-            let window = Window {
-                columns: push.width as i32,
-                rows: push.height as i32,
-                left: first_column - border,
-                top: first_row - border,
-                first_column,
-                first_row,
-            };
-
-            load_staged::<WIDE, PASSES, N>(input, staged, window, unit_pos);
+            let origin = [first_column - halo as i32, first_row - halo as i32];
+            load_clamped_tile(
+                input,
+                staged,
+                [staged_width, staged_height, staged_stride],
+                origin,
+                [width, height],
+                flat_id,
+            );
             workgroup_memory_barrier_with_group_sync();
 
-            for pass in 0..(PASSES - 1) {
-                let row_spread = border - reach * pass as i32;
-                let column_spread = row_spread - reach;
-
-                blur_staged_rows::<WIDE, PASSES, N>(
-                    staged,
-                    across,
-                    window,
-                    row_spread,
-                    column_spread,
-                    unit_pos,
-                );
-                workgroup_memory_barrier_with_group_sync();
-
-                blur_staged_columns::<WIDE, PASSES, N, false>(
-                    across,
-                    staged,
-                    output,
-                    window,
-                    column_spread,
-                    unit_pos,
-                );
-                workgroup_memory_barrier_with_group_sync();
+            let column = first_column + lid.x as i32;
+            if column < width {
+                let mut local_row = lid.y;
+                while local_row < staged_height {
+                    let centre = (local_row * staged_stride + lid.x + halo) as usize;
+                    let blurred = if WIDE {
+                        blur_r6_lds::<STAGED_LEN, 1>(staged, centre, column, width, false)
+                    } else {
+                        blur_r2_lds::<STAGED_LEN, 1>(staged, centre)
+                    };
+                    let slot = (local_row * SINGLE_ACROSS_STRIDE + lid.x) as usize;
+                    unsafe { *across.index_unchecked_mut(slot) = blurred };
+                    local_row += UNITS_DOWN;
+                }
             }
-
-            blur_staged_rows::<WIDE, PASSES, N>(staged, across, window, reach, 0, unit_pos);
             workgroup_memory_barrier_with_group_sync();
 
-            blur_staged_columns::<WIDE, PASSES, N, true>(across, staged, output, window, 0, unit_pos);
+            if column < width {
+                for step in 0..(tile_height / UNITS_DOWN) {
+                    let local_y = lid.y + step * UNITS_DOWN;
+                    let row = first_row + local_y as i32;
+                    if row < height {
+                        let centre = ((local_y + halo) * SINGLE_ACROSS_STRIDE + lid.x) as usize;
+                        let blurred = if WIDE {
+                            blur_r6_lds::<ACROSS_LEN, { SINGLE_ACROSS_STRIDE as usize }>(
+                                across, centre, row, height, true,
+                            )
+                        } else {
+                            blur_r2_lds::<ACROSS_LEN, { SINGLE_ACROSS_STRIDE as usize }>(across, centre)
+                        };
+                        unsafe {
+                            *output.index_unchecked_mut((row * width + column) as usize) = blurred;
+                        }
+                    }
+                }
+            }
             workgroup_memory_barrier_with_group_sync();
 
             tile_across += num_workgroups.x;
@@ -379,11 +254,8 @@ fn run_blur_staged<const WIDE: bool, const PASSES: u32, const N: usize>(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "SPIR-V entry point binds workgroup state and buffers"
-)]
-#[spirv(compute(threads(256, 1, 1)))]
+#[expect(clippy::too_many_arguments, reason = "SPIR-V entry point")]
+#[spirv(compute(threads(32, 8, 1)))]
 pub fn blur_staged_r6_1(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(num_workgroups)] num_workgroups: UVec3,
@@ -391,13 +263,13 @@ pub fn blur_staged_r6_1(
     #[spirv(push_constant)] push: &BlurStagedPush,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [u32],
-    #[spirv(workgroup)] staged: &mut [u32; R6_1_SAMPLES],
-    #[spirv(workgroup)] across: &mut [u32; R6_1_SAMPLES],
+    #[spirv(workgroup)] staged: &mut [u32; R6_1_STAGED_LEN],
+    #[spirv(workgroup)] across: &mut [u32; R6_1_ACROSS_LEN],
 ) {
-    run_blur_staged::<true, 1, R6_1_SAMPLES>(
+    run_single_pass::<true, R6_1_STAGED_LEN, R6_1_ACROSS_LEN>(
         wg_id,
         num_workgroups,
-        lid.x,
+        lid,
         push,
         input,
         output,
@@ -406,11 +278,8 @@ pub fn blur_staged_r6_1(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "SPIR-V entry point binds workgroup state and buffers"
-)]
-#[spirv(compute(threads(256, 1, 1)))]
+#[expect(clippy::too_many_arguments, reason = "SPIR-V entry point")]
+#[spirv(compute(threads(32, 8, 1)))]
 pub fn blur_staged_r2_1(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(num_workgroups)] num_workgroups: UVec3,
@@ -418,13 +287,13 @@ pub fn blur_staged_r2_1(
     #[spirv(push_constant)] push: &BlurStagedPush,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [u32],
-    #[spirv(workgroup)] staged: &mut [u32; R2_1_SAMPLES],
-    #[spirv(workgroup)] across: &mut [u32; R2_1_SAMPLES],
+    #[spirv(workgroup)] staged: &mut [u32; R2_1_STAGED_LEN],
+    #[spirv(workgroup)] across: &mut [u32; R2_1_ACROSS_LEN],
 ) {
-    run_blur_staged::<false, 1, R2_1_SAMPLES>(
+    run_single_pass::<false, R2_1_STAGED_LEN, R2_1_ACROSS_LEN>(
         wg_id,
         num_workgroups,
-        lid.x,
+        lid,
         push,
         input,
         output,
@@ -433,11 +302,8 @@ pub fn blur_staged_r2_1(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "SPIR-V entry point binds workgroup state and buffers"
-)]
-#[spirv(compute(threads(256, 1, 1)))]
+#[expect(clippy::too_many_arguments, reason = "SPIR-V entry point")]
+#[spirv(compute(threads(32, 8, 1)))]
 pub fn blur_staged_r2_2(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(num_workgroups)] num_workgroups: UVec3,
@@ -445,17 +311,108 @@ pub fn blur_staged_r2_2(
     #[spirv(push_constant)] push: &BlurStagedPush,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [u32],
-    #[spirv(workgroup)] staged: &mut [u32; R2_2_SAMPLES],
-    #[spirv(workgroup)] across: &mut [u32; R2_2_SAMPLES],
+    #[spirv(workgroup)] staged: &mut [u32; R2_2_LEN],
+    #[spirv(workgroup)] across: &mut [u32; R2_2_LEN],
 ) {
-    run_blur_staged::<false, 2, R2_2_SAMPLES>(
-        wg_id,
-        num_workgroups,
-        lid.x,
-        push,
-        input,
-        output,
-        staged,
-        across,
-    );
+    let flat_id = lid.y * TILE_WIDTH + lid.x;
+    let width = push.width as i32;
+    let height = push.height as i32;
+    let pass1_width = TILE_WIDTH + 2 * R2_2_SPREAD;
+    let pass1_height = R2_2_TILE_HEIGHT + 2 * R2_2_SPREAD;
+    let pass1_row_items = R2_2_STAGED_HEIGHT * pass1_width;
+    let pass1_col_items = pass1_height * pass1_width;
+
+    let mut tile_down = wg_id.y;
+    while tile_down * R2_2_TILE_HEIGHT < push.height {
+        let first_row = (tile_down * R2_2_TILE_HEIGHT) as i32;
+        let mut tile_across = wg_id.x;
+
+        while tile_across * TILE_WIDTH < push.width {
+            let first_column = (tile_across * TILE_WIDTH) as i32;
+            let left = first_column - R2_2_BORDER as i32;
+            let top = first_row - R2_2_BORDER as i32;
+
+            load_clamped_tile(
+                input,
+                staged,
+                [R2_2_STAGED_WIDTH, R2_2_STAGED_HEIGHT, R2_2_STRIDE],
+                [left, top],
+                [width, height],
+                flat_id,
+            );
+            workgroup_memory_barrier_with_group_sync();
+
+            let mut item = flat_id;
+            while item < pass1_row_items {
+                let local_row = item / pass1_width;
+                let local_column = R2_2_SPREAD + item % pass1_width;
+                let slot = (local_row * R2_2_STRIDE + local_column) as usize;
+                let blurred = blur_r2_lds::<R2_2_LEN, 1>(staged, slot);
+                unsafe { *across.index_unchecked_mut(slot) = blurred };
+                item += UNITS;
+            }
+            workgroup_memory_barrier_with_group_sync();
+
+            let mut item = flat_id;
+            while item < pass1_col_items {
+                let local_row = R2_2_SPREAD + item / pass1_width;
+                let local_column = R2_2_SPREAD + item % pass1_width;
+                let slot = (local_row * R2_2_STRIDE + local_column) as usize;
+                let blurred = blur_r2_lds::<R2_2_LEN, { R2_2_STRIDE as usize }>(across, slot);
+                unsafe { *staged.index_unchecked_mut(slot) = blurred };
+                item += UNITS;
+            }
+            workgroup_memory_barrier_with_group_sync();
+
+            let min_col_local = (-left).max(R2_2_SPREAD as i32);
+            let max_col_local = (width - 1 - left).min((R2_2_SPREAD + pass1_width - 1) as i32);
+            let min_row_local = (-top).max(R2_2_SPREAD as i32);
+            let max_row_local = (height - 1 - top).min((R2_2_SPREAD + pass1_height - 1) as i32);
+
+            let column = first_column + lid.x as i32;
+            let local_column = lid.x + R2_2_BORDER;
+            if column < width {
+                let mut local_row = R2_2_SPREAD + lid.y;
+                while local_row < R2_2_SPREAD + pass1_height {
+                    let local_row_i = local_row as i32;
+                    if local_row_i >= min_row_local && local_row_i <= max_row_local {
+                        let origin = (local_row * R2_2_STRIDE) as usize;
+                        let blurred = blur_r2_clamped_lds::<R2_2_LEN, 1>(
+                            staged,
+                            origin,
+                            local_column as i32,
+                            min_col_local,
+                            max_col_local,
+                        );
+                        unsafe { *across.index_unchecked_mut(origin + local_column as usize) = blurred };
+                    }
+                    local_row += UNITS_DOWN;
+                }
+            }
+            workgroup_memory_barrier_with_group_sync();
+
+            if column < width {
+                for step in 0..(R2_2_TILE_HEIGHT / UNITS_DOWN) {
+                    let local_y = lid.y + step * UNITS_DOWN;
+                    let row = first_row + local_y as i32;
+                    if row < height {
+                        let local_row = (local_y + R2_2_BORDER) as i32;
+                        let blurred = blur_r2_clamped_lds::<R2_2_LEN, { R2_2_STRIDE as usize }>(
+                            across,
+                            local_column as usize,
+                            local_row,
+                            min_row_local,
+                            max_row_local,
+                        );
+                        unsafe { *output.index_unchecked_mut((row * width + column) as usize) = blurred };
+                    }
+                }
+            }
+            workgroup_memory_barrier_with_group_sync();
+
+            tile_across += num_workgroups.x;
+        }
+
+        tile_down += num_workgroups.y;
+    }
 }

@@ -205,7 +205,7 @@ pub const BLUR_STAGED_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x318cc95899dac3f0,
+    source_hash: 0x49958209a0316673,
 };
 
 pub const BLUR_STAGED_F32: KernelEntry = KernelEntry {
@@ -230,7 +230,7 @@ pub const BLUR_STAGED_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xbe7051a42d6d2405,
+    source_hash: 0x56ec235fa0317e8d,
 };
 
 pub const BLUR_TILED_F16: KernelEntry = KernelEntry {
@@ -255,7 +255,7 @@ pub const BLUR_TILED_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xf2c4c5589a79e376,
+    source_hash: 0x9ecaadf070ca91c0,
 };
 
 pub const BLUR_TILED_F32: KernelEntry = KernelEntry {
@@ -280,7 +280,57 @@ pub const BLUR_TILED_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x396dbc8bbb27b7f4,
+    source_hash: 0x68428a7ffba86025,
+};
+
+pub const BLUR_TILED_SMALL_F16: KernelEntry = KernelEntry {
+    name: "blur_tiled_small_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "tiled::blur_tiled_small_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_tiled_small_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "tiled_blur_tiled_small_f16",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_tiled_small_f16.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[0],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 12,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: true,
+    source_hash: 0xd3da366e39362de7,
+};
+
+pub const BLUR_TILED_SMALL_F32: KernelEntry = KernelEntry {
+    name: "blur_tiled_small_f32",
+    #[cfg(feature = "vulkan")]
+    entry: "tiled::blur_tiled_small_f32",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_tiled_small_f32.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "tiled_blur_tiled_small_f32",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_tiled_small_f32.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[0],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 12,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xa2b150fb7363f156,
 };
 
 pub const BLUR_WIDE_F16: KernelEntry = KernelEntry {
@@ -445,6 +495,8 @@ pub const ALL: &[&KernelEntry] = &[
     &BLUR_STAGED_F32,
     &BLUR_TILED_F16,
     &BLUR_TILED_F32,
+    &BLUR_TILED_SMALL_F16,
+    &BLUR_TILED_SMALL_F32,
     &BLUR_WIDE_F16,
     &BLUR_WIDE_F32,
     &SMOOTH_F16,

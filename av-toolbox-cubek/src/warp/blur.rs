@@ -9,7 +9,7 @@ use crate::shaders::warp as shader;
 use crate::{DevicePlane, assert_plane_sized};
 
 /// The width of the output tile a workgroup writes.
-const TILE_WIDTH: u32 = 64;
+const TILE_WIDTH: u32 = 32;
 /// The u32 values a workgroup's two staged buffers hold together.
 const SHARED_VALUES: u32 = MAX_SHARED_BYTES / size_of::<u32>() as u32;
 
@@ -23,18 +23,30 @@ const fn border_of(wide: bool, passes: u32) -> u32 {
 }
 
 /// The slots between two staged rows, odd so threads reading down a column hit distinct banks.
-const fn stride_of(wide: bool, passes: u32) -> u32 {
+const fn staged_stride_of(wide: bool, passes: u32) -> u32 {
     let staged_width = TILE_WIDTH + 2 * border_of(wide, passes);
 
     staged_width | 1
 }
 
-/// The height of the output tile a workgroup writes, as tall as the two staged buffers allow.
-const fn tile_height_of(wide: bool, passes: u32) -> u32 {
-    let staged_rows = SHARED_VALUES / 2 / stride_of(wide, passes);
-    let tile_rows = staged_rows - 2 * border_of(wide, passes);
+/// The slots between two horizontally-blurred rows.
+const fn across_stride_of(wide: bool, passes: u32) -> u32 {
+    if passes == 1 {
+        TILE_WIDTH | 1
+    } else {
+        staged_stride_of(wide, passes)
+    }
+}
 
-    tile_rows / 4 * 4
+/// The height of the output tile a workgroup writes.
+const fn tile_height_of(wide: bool, passes: u32) -> u32 {
+    if wide {
+        16
+    } else if passes == 1 {
+        32
+    } else {
+        16
+    }
 }
 
 const fn staged_height_of(wide: bool, passes: u32) -> u32 {
@@ -54,8 +66,10 @@ const fn fits(wide: bool) -> bool {
     let mut fitting = true;
 
     while passes <= passes_per_launch(wide) {
-        let staged = stride_of(wide, passes) * staged_height_of(wide, passes);
-        fitting = fitting && tile_height_of(wide, passes) > 0 && 2 * staged <= SHARED_VALUES;
+        let height = staged_height_of(wide, passes);
+        let staged = staged_stride_of(wide, passes) * height;
+        let across = across_stride_of(wide, passes) * height;
+        fitting = fitting && tile_height_of(wide, passes) > 0 && staged + across <= SHARED_VALUES;
         passes += 1;
     }
 

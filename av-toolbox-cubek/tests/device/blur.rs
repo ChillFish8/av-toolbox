@@ -555,3 +555,27 @@ fn a_separable_on_a_plane_too_long_for_the_tiles_matches_in_f16() {
 
     check_separable(&weights, width, height, Edge::Clamp, Storage::F16, 2e-3);
 }
+
+#[test]
+fn odd_sizes_match_across_small_tiled_large_tiled_and_staged_radii() {
+    let sizes = [(33, 17), (1, 19), (19, 1)];
+    let radii = [1, 2, 3, 4, 5, 16, 17, 32];
+
+    for (width, height) in sizes {
+        let input = seeded_plane(width, height);
+
+        for radius in radii {
+            let sigma = radius as f32 / 4.0;
+            let weights = gaussian_weights(sigma, radius);
+
+            for edge in [Edge::Reflect, Edge::Clamp] {
+                let expected = reference_blur_with_edge(&input, width, height, &weights, edge);
+
+                for (storage, tolerance) in [(Storage::F32, 1e-5), (Storage::F16, 2e-3)] {
+                    let blurred = run_blur(&input, width, height, sigma, radius, edge, storage);
+                    assert_close(&blurred, &expected, tolerance);
+                }
+            }
+        }
+    }
+}

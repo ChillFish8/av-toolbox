@@ -12,28 +12,21 @@ const OUTPUTS_ACROSS: u32 = 2;
 const OUTPUTS_DOWN: u32 = 2;
 const TILE_WIDTH: u32 = UNITS_ACROSS * OUTPUTS_ACROSS;
 const TILE_HEIGHT: u32 = UNITS_DOWN * OUTPUTS_DOWN;
+const ACROSS_STRIDE: u32 = TILE_WIDTH | 1;
 
-const fn loaded_width(radius: u32) -> u32 {
-    let bordered = TILE_WIDTH + 2 * radius;
+const SMALL_TILE_HEIGHT: u32 = UNITS_DOWN;
+const SMALL_TILED_MAX_RADIUS: u32 = 4;
 
-    bordered.div_ceil(UNITS_ACROSS) * UNITS_ACROSS
-}
-
-const fn loaded_height(radius: u32) -> u32 {
-    let bordered = TILE_HEIGHT + 2 * radius;
-
-    bordered.div_ceil(UNITS_DOWN) * UNITS_DOWN
-}
-
-const fn shared_bytes(radius: u32) -> u32 {
-    let loaded_width = loaded_width(radius);
-    let loaded_height = loaded_height(radius);
-    let samples = loaded_width * loaded_height + TILE_WIDTH * loaded_height + (2 * radius + 1);
+const fn shared_bytes(tile_height: u32, radius: u32) -> u32 {
+    let loaded_stride = (TILE_WIDTH + 2 * radius) | 1;
+    let loaded_height = tile_height + 2 * radius;
+    let samples = loaded_stride * loaded_height + ACROSS_STRIDE * loaded_height + (2 * radius + 1);
 
     samples * size_of::<f32>() as u32
 }
 
-const _: () = assert!(shared_bytes(TILED_MAX_RADIUS) <= MAX_SHARED_BYTES);
+const _: () = assert!(shared_bytes(TILE_HEIGHT, TILED_MAX_RADIUS) <= MAX_SHARED_BYTES);
+const _: () = assert!(shared_bytes(SMALL_TILE_HEIGHT, SMALL_TILED_MAX_RADIUS) <= MAX_SHARED_BYTES);
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -70,8 +63,15 @@ pub(super) fn blur_tiled(
 ) -> Result<(), GpuError> {
     let width = planes.output.width();
     let height = planes.output.height();
-    let groups =
+    let regular_groups =
         tile_workgroups(width, height).expect("the plane should fit the tiled blur's workgroup count");
+    let small_tiles_down = height.div_ceil(SMALL_TILE_HEIGHT);
+    let use_small = radius <= SMALL_TILED_MAX_RADIUS && small_tiles_down <= MAX_WORKGROUPS_PER_AXIS;
+    let groups = if use_small {
+        [regular_groups[0], small_tiles_down, 1]
+    } else {
+        regular_groups
+    };
     let push = TiledPush {
         width,
         height,
@@ -79,9 +79,11 @@ pub(super) fn blur_tiled(
     };
     let spec = [edge.as_spec()];
     let bindings = [planes.input.range(), weights, planes.output.range()];
-    let kernel = match storage {
-        Storage::F32 => &blur_shaders::BLUR_TILED_F32,
-        Storage::F16 => &blur_shaders::BLUR_TILED_F16,
+    let kernel = match (use_small, storage) {
+        (true, Storage::F32) => &blur_shaders::BLUR_TILED_SMALL_F32,
+        (true, Storage::F16) => &blur_shaders::BLUR_TILED_SMALL_F16,
+        (false, Storage::F32) => &blur_shaders::BLUR_TILED_F32,
+        (false, Storage::F16) => &blur_shaders::BLUR_TILED_F16,
     };
 
     launch_groups(client, kernel, &spec, &push, &bindings, groups)

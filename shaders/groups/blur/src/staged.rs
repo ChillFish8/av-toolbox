@@ -7,9 +7,9 @@ use crate::{Sample, fold};
 
 const LANES: u32 = 16;
 const GROUPS: u32 = 16;
-const RUN: u32 = 16;
+const RUN: u32 = 8;
 const SEGMENT: u32 = GROUPS * RUN;
-const SPAN: u32 = 224;
+const SPAN: u32 = 112;
 const CHUNK: u32 = SEGMENT + SPAN - 1;
 const STRIDE: u32 = LANES + 1;
 const STAGED_LEN: usize = (CHUNK * STRIDE) as usize;
@@ -26,6 +26,15 @@ pub struct StagedPush {
 fn padded_tap_count(radius: u32) -> u32 {
     let tap_count = 2 * radius + 1;
     tap_count.div_ceil(RUN) * RUN
+}
+
+#[inline(always)]
+fn fast_fold(index: i32, limit: u32, clamp: u32) -> u32 {
+    if index >= 0 && (index as u32) < limit {
+        index as u32
+    } else {
+        fold(index, limit, clamp)
+    }
 }
 
 #[inline(always)]
@@ -65,7 +74,7 @@ fn load_lines<T: Sample>(
             } else {
                 last_line
             };
-            let position = fold(first_position + local_position as i32, line_length, clamp);
+            let position = fast_fold(first_position + local_position as i32, line_length, clamp);
             let index = sample_index(line, position, width, along_rows);
             let sample = unsafe { *input.index_unchecked(index as usize) }.to_f32();
             unsafe {
@@ -105,42 +114,6 @@ fn store_lines<T: Sample>(
 }
 
 #[inline(always)]
-fn add_taps(
-    lid: UVec3,
-    staged: &[f32; STAGED_LEN],
-    weights: &[f32],
-    totals: &mut [f32; RUN as usize],
-    first_tap: u32,
-    tap_count: u32,
-) {
-    let lane = lid.x;
-    let first_output = lid.y * RUN;
-    let mut window = [0.0f32; RUN as usize];
-
-    for slot in 0..(RUN - 1) {
-        let staged_index = ((first_output + slot) * STRIDE + lane) as usize;
-        window[slot as usize] = unsafe { *staged.index_unchecked(staged_index) };
-    }
-
-    let laps = tap_count / RUN;
-    for lap in 0..laps {
-        let lap_start = lap * RUN;
-
-        for turn in 0..RUN {
-            let newest = first_output + lap_start + turn + RUN - 1;
-            let newest_slot = ((turn + RUN - 1) % RUN) as usize;
-            window[newest_slot] = unsafe { *staged.index_unchecked((newest * STRIDE + lane) as usize) };
-            let weight = unsafe { *weights.index_unchecked((first_tap + lap_start + turn) as usize) };
-
-            for output in 0..RUN {
-                let slot = ((output + turn) % RUN) as usize;
-                totals[output as usize] += window[slot] * weight;
-            }
-        }
-    }
-}
-
-#[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "internal shader helper")]
 fn run_staged<T: Sample>(
     wg_id: UVec3,
@@ -153,10 +126,20 @@ fn run_staged<T: Sample>(
     along_rows: u32,
     clamp: u32,
 ) {
-    let mut totals = [0.0f32; RUN as usize];
+    let mut t0 = 0.0f32;
+    let mut t1 = 0.0f32;
+    let mut t2 = 0.0f32;
+    let mut t3 = 0.0f32;
+    let mut t4 = 0.0f32;
+    let mut t5 = 0.0f32;
+    let mut t6 = 0.0f32;
+    let mut t7 = 0.0f32;
+
     let tap_count = padded_tap_count(push.radius);
     let chunk_count = tap_count.div_ceil(SPAN);
     let window_start = (wg_id.x * SEGMENT) as i32 - push.radius as i32;
+    let lane = lid.x;
+    let first_output = lid.y * RUN;
 
     for chunk in 0..chunk_count {
         let first_tap = chunk * SPAN;
@@ -165,7 +148,9 @@ fn run_staged<T: Sample>(
         let first_position = window_start + first_tap as i32;
         let count = SEGMENT + chunk_taps - 1;
 
-        workgroup_memory_barrier_with_group_sync();
+        if chunk > 0 {
+            workgroup_memory_barrier_with_group_sync();
+        }
 
         load_lines(
             wg_id,
@@ -182,17 +167,41 @@ fn run_staged<T: Sample>(
 
         workgroup_memory_barrier_with_group_sync();
 
-        add_taps(lid, staged, weights, &mut totals, first_tap, chunk_taps);
+        for tap in 0..chunk_taps {
+            let weight = unsafe { *weights.index_unchecked((first_tap + tap) as usize) };
+            let base = (first_output + tap) * STRIDE + lane;
+            let s0 = unsafe { *staged.index_unchecked(base as usize) };
+            let s1 = unsafe { *staged.index_unchecked((base + STRIDE) as usize) };
+            let s2 = unsafe { *staged.index_unchecked((base + 2 * STRIDE) as usize) };
+            let s3 = unsafe { *staged.index_unchecked((base + 3 * STRIDE) as usize) };
+            let s4 = unsafe { *staged.index_unchecked((base + 4 * STRIDE) as usize) };
+            let s5 = unsafe { *staged.index_unchecked((base + 5 * STRIDE) as usize) };
+            let s6 = unsafe { *staged.index_unchecked((base + 6 * STRIDE) as usize) };
+            let s7 = unsafe { *staged.index_unchecked((base + 7 * STRIDE) as usize) };
+
+            t0 += s0 * weight;
+            t1 += s1 * weight;
+            t2 += s2 * weight;
+            t3 += s3 * weight;
+            t4 += s4 * weight;
+            t5 += s5 * weight;
+            t6 += s6 * weight;
+            t7 += s7 * weight;
+        }
     }
 
     workgroup_memory_barrier_with_group_sync();
 
-    let first_output = lid.y * RUN;
-    for slot in 0..RUN {
-        let local_position = first_output + slot;
-        unsafe {
-            *staged.index_unchecked_mut((local_position * STRIDE + lid.x) as usize) = totals[slot as usize];
-        }
+    let out_base = first_output * STRIDE + lane;
+    unsafe {
+        *staged.index_unchecked_mut(out_base as usize) = t0;
+        *staged.index_unchecked_mut((out_base + STRIDE) as usize) = t1;
+        *staged.index_unchecked_mut((out_base + 2 * STRIDE) as usize) = t2;
+        *staged.index_unchecked_mut((out_base + 3 * STRIDE) as usize) = t3;
+        *staged.index_unchecked_mut((out_base + 4 * STRIDE) as usize) = t4;
+        *staged.index_unchecked_mut((out_base + 5 * STRIDE) as usize) = t5;
+        *staged.index_unchecked_mut((out_base + 6 * STRIDE) as usize) = t6;
+        *staged.index_unchecked_mut((out_base + 7 * STRIDE) as usize) = t7;
     }
 
     workgroup_memory_barrier_with_group_sync();

@@ -372,3 +372,9 @@ fn every_pass_count_warps_from_the_blurred_mask() {
         }
     }
 }
+
+#[test]
+fn tiny_and_odd_planes_match_the_reference_for_r6_and_r2() {
+    let sizes = [(1, 1), (3, 5), (12, 12), (33, 17)];
+    passes_match_the_reference(&sizes, &[1, 2, 3]);
+}
