@@ -30,7 +30,32 @@ pub const H264_CROP: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xaed37cff67b98afb,
+    source_hash: 0x3b81680502c69ba7,
+};
+
+pub const H264_CROP_2D: KernelEntry = KernelEntry {
+    name: "h264_crop_2d",
+    #[cfg(feature = "vulkan")]
+    entry: "h264::h264_crop_2d",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/deblock/h264_crop_2d.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "h264_h264_crop_2d",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/deblock/h264_crop_2d.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[0],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 16,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x8e6056cdd411a841,
 };
 
 pub const H264_PAD: KernelEntry = KernelEntry {
@@ -80,7 +105,32 @@ pub const H264_SUPERTILE_WAVEFRONT: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x211f445c19a66f7b,
+    source_hash: 0x083d60ea2649576f,
+};
+
+pub const H264_SUPERTILE_WAVEFRONT_W32: KernelEntry = KernelEntry {
+    name: "h264_supertile_wavefront_w32",
+    #[cfg(feature = "vulkan")]
+    entry: "h264::h264_supertile_wavefront_w32",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/deblock/h264_supertile_wavefront_w32.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "h264_h264_supertile_wavefront_w32",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/deblock/h264_supertile_wavefront_w32.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[0],
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x00000009,
+    push_bytes: 20,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: Some(32),
+    needs_f16: false,
+    source_hash: 0x5d07dad6c4e8e18d,
 };
 
 pub const PP7_FLOAT: KernelEntry = KernelEntry {
@@ -160,8 +210,10 @@ pub const QED_INTERIORS: KernelEntry = KernelEntry {
 
 pub const ALL: &[&KernelEntry] = &[
     &H264_CROP,
+    &H264_CROP_2D,
     &H264_PAD,
     &H264_SUPERTILE_WAVEFRONT,
+    &H264_SUPERTILE_WAVEFRONT_W32,
     &PP7_FLOAT,
     &PP7_INTEGER,
     &QED_INTERIORS,

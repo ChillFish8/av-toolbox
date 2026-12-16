@@ -131,6 +131,22 @@ const REGION_VALUES: usize = 7;
 const SUPER_W_BLOCKS: i32 = 16;
 const SUPER_H_BLOCKS: i32 = 8;
 const MAX_PERSISTENT_WORKGROUPS: u32 = 32;
+const MAX_PERSISTENT_WORKGROUPS_W32: u32 = 64;
+
+#[cfg(feature = "vulkan")]
+fn supports_subgroup_size_32(client: &GpuClient) -> bool {
+    let properties = client.properties();
+    if let Some(sizes) = properties.pinnable_subgroup_sizes {
+        return sizes.min <= 32 && sizes.max >= 32;
+    }
+
+    properties.subgroup_size == 32
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn supports_subgroup_size_32(_client: &GpuClient) -> bool {
+    false
+}
 
 fn super_tile_grid(width: u32, height: u32) -> (i32, i32) {
     let across = (width / 4) as i32;
@@ -142,7 +158,7 @@ fn super_tile_grid(width: u32, height: u32) -> (i32, i32) {
     (tiles_x, tiles_y)
 }
 
-fn build_super_tile_schedule(regions: &[PlaneRegion]) -> (Vec<u32>, u32) {
+fn build_super_tile_schedule(regions: &[PlaneRegion]) -> (Vec<u32>, u32, u32) {
     let mut grids = Vec::with_capacity(regions.len());
     let mut schedule = Vec::with_capacity(regions.len());
     let mut ready_base = 1u32;
@@ -158,9 +174,11 @@ fn build_super_tile_schedule(regions: &[PlaneRegion]) -> (Vec<u32>, u32) {
     }
 
     let total_tiles = ready_base - 1;
+    let mut max_parallel_tiles = 1u32;
     schedule.reserve(total_tiles as usize);
 
     for step in 0..max_super_steps {
+        let step_start = schedule.len();
         for (plane_idx, &(tiles_x, tiles_y)) in grids.iter().enumerate() {
             let first_tile_row = ((step - tiles_x + 2) / 2).max(0);
             let last_tile_row = (step / 2).min(tiles_y - 1);
@@ -170,9 +188,12 @@ fn build_super_tile_schedule(regions: &[PlaneRegion]) -> (Vec<u32>, u32) {
                 schedule.push(packed);
             }
         }
+
+        let step_tiles = (schedule.len() - step_start) as u32;
+        max_parallel_tiles = max_parallel_tiles.max(step_tiles);
     }
 
-    (schedule, total_tiles)
+    (schedule, total_tiles, max_parallel_tiles)
 }
 
 /// Where one padded plane sits in the scratch, in samples, and its padded size.
@@ -243,6 +264,7 @@ pub struct DeblockLayout {
     state: GpuBuffer,
     total_tiles: u32,
     workgroups: u32,
+    use_wave32: bool,
     frame_counter: AtomicU32,
 }
 
@@ -285,8 +307,14 @@ pub fn upload_layout(client: &GpuClient, planes: &[LayoutPlane]) -> Result<Deblo
         .flat_map(|(region, plane_thresholds)| region_values(*region, *plane_thresholds))
         .collect();
     let values = client.upload_read_only(&flattened)?;
-    let (schedule_words, total_tiles) = build_super_tile_schedule(&regions);
-    let workgroups = total_tiles.min(MAX_PERSISTENT_WORKGROUPS);
+    let (schedule_words, total_tiles, max_parallel_tiles) = build_super_tile_schedule(&regions);
+    let use_wave32 = supports_subgroup_size_32(client);
+    let max_workgroups = if use_wave32 {
+        MAX_PERSISTENT_WORKGROUPS_W32
+    } else {
+        MAX_PERSISTENT_WORKGROUPS
+    };
+    let workgroups = max_parallel_tiles.min(max_workgroups).min(total_tiles);
     let schedule = client.upload_read_only(&schedule_words)?;
     let zero_state = vec![0u32; 1 + total_tiles as usize];
     let state = client.upload(&zero_state)?;
@@ -299,6 +327,7 @@ pub fn upload_layout(client: &GpuClient, planes: &[LayoutPlane]) -> Result<Deblo
         state,
         total_tiles,
         workgroups,
+        use_wave32,
         frame_counter: AtomicU32::new(0),
     })
 }
@@ -338,6 +367,15 @@ struct H264CropPush {
     offset: u32,
     padded_width: u32,
     output_width: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct H264Crop2dPush {
+    offset: u32,
+    padded_width: u32,
+    output_width: u32,
+    output_height: u32,
 }
 
 const fn sample_kind_spec(samples: MatrixSamples) -> u32 {
@@ -481,14 +519,21 @@ fn launch_wavefront(
         layout.state.whole(),
     ];
 
-    launch_groups(
-        client,
-        &shaders::H264_SUPERTILE_WAVEFRONT,
-        &spec,
-        &push,
-        &bindings,
-        groups,
-    )
+    let kernel = if layout.use_wave32 {
+        #[cfg(feature = "vulkan")]
+        {
+            &shaders::H264_SUPERTILE_WAVEFRONT_W32
+        }
+
+        #[cfg(not(feature = "vulkan"))]
+        {
+            &shaders::H264_SUPERTILE_WAVEFRONT
+        }
+    } else {
+        &shaders::H264_SUPERTILE_WAVEFRONT
+    };
+
+    launch_groups(client, kernel, &spec, &push, &bindings, groups)
 }
 
 fn launch_crop(
@@ -498,20 +543,49 @@ fn launch_crop(
     output: DevicePlane<'_>,
     sample_kind: u32,
 ) -> Result<(), GpuError> {
+    let output_width = output.width();
+    let output_height = output.height();
+    let max_workgroups = client.properties().max_workgroups;
+    let aligned_2d = (sample_kind == 0 && output_width.is_multiple_of(4))
+        || (sample_kind == 1 && output_width.is_multiple_of(2))
+        || sample_kind == 2;
+
+    if aligned_2d {
+        let words_per_row = match sample_kind {
+            0 => output_width / 4,
+            1 => output_width / 2,
+            _ => output_width,
+        };
+        let groups_x = words_per_row.div_ceil(shaders::H264_CROP_2D.workgroup[0]);
+        let groups_y = output_height.div_ceil(shaders::H264_CROP_2D.workgroup[1]);
+        if groups_x <= max_workgroups[0] && groups_y <= max_workgroups[1] {
+            let push = H264Crop2dPush {
+                offset: region.offset,
+                padded_width: region.width,
+                output_width,
+                output_height,
+            };
+            let spec = [sample_kind];
+            let bindings = [scratch.whole(), output.range()];
+            let groups = [groups_x, groups_y, 1];
+
+            return launch_groups(client, &shaders::H264_CROP_2D, &spec, &push, &bindings, groups);
+        }
+    }
+
     let output_samples = output.samples();
     let words = match sample_kind {
         0 => output_samples.div_ceil(4),
         1 => output_samples.div_ceil(2),
         _ => output_samples,
     };
-    let max_workgroups = client.properties().max_workgroups;
     let (groups, row_stride) = row_stride_1d(words, shaders::H264_CROP.workgroup[0], max_workgroups);
     let push = H264CropPush {
         output_samples: output_samples as u32,
         row_stride,
         offset: region.offset,
         padded_width: region.width,
-        output_width: output.width(),
+        output_width,
     };
     let spec = [sample_kind];
     let bindings = [scratch.whole(), output.range()];

@@ -30,7 +30,7 @@ pub const BILATERAL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x45b1014f01d57e41,
+    source_hash: 0x75d3a3f4f7a5dcaf,
 };
 
 pub const BLUR_BOTH_AXES_F16: KernelEntry = KernelEntry {
@@ -55,7 +55,7 @@ pub const BLUR_BOTH_AXES_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x8692ec70b0886573,
+    source_hash: 0xa46af294788cce4d,
 };
 
 pub const BLUR_BOTH_AXES_F32: KernelEntry = KernelEntry {
@@ -80,7 +80,7 @@ pub const BLUR_BOTH_AXES_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x9ce7b3b5fbecad59,
+    source_hash: 0x17da27171e2717c6,
 };
 
 pub const BLUR_COLUMNS_F16: KernelEntry = KernelEntry {
@@ -105,7 +105,7 @@ pub const BLUR_COLUMNS_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x65f04838e3b85743,
+    source_hash: 0xa4bd894072378120,
 };
 
 pub const BLUR_COLUMNS_F32: KernelEntry = KernelEntry {
@@ -130,7 +130,7 @@ pub const BLUR_COLUMNS_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xedcba3fa7a3e303a,
+    source_hash: 0xed051cd3636c4fe9,
 };
 
 pub const BLUR_ROWS_F16: KernelEntry = KernelEntry {
@@ -155,7 +155,7 @@ pub const BLUR_ROWS_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x949d48072e76951d,
+    source_hash: 0x4b268453333204ad,
 };
 
 pub const BLUR_ROWS_F32: KernelEntry = KernelEntry {
@@ -180,7 +180,7 @@ pub const BLUR_ROWS_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xbefb89ef4ee70a43,
+    source_hash: 0xfa0cdbf5eeb69169,
 };
 
 pub const BLUR_STAGED_F16: KernelEntry = KernelEntry {
@@ -205,7 +205,7 @@ pub const BLUR_STAGED_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xd52ca9613beba1ec,
+    source_hash: 0xd8457feb5345fb30,
 };
 
 pub const BLUR_STAGED_F32: KernelEntry = KernelEntry {
@@ -230,7 +230,7 @@ pub const BLUR_STAGED_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xabac3d950075072c,
+    source_hash: 0x8ad84b9bdd379326,
 };
 
 pub const BLUR_TILED_F16: KernelEntry = KernelEntry {
@@ -255,7 +255,7 @@ pub const BLUR_TILED_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xd190f56eccbc605a,
+    source_hash: 0xda2818921bf9638c,
 };
 
 pub const BLUR_TILED_F32: KernelEntry = KernelEntry {
@@ -280,7 +280,7 @@ pub const BLUR_TILED_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x31bf913a8dcf1cfa,
+    source_hash: 0x5963b73e7f00e68f,
 };
 
 pub const BLUR_TILED_SMALL_F16: KernelEntry = KernelEntry {
@@ -305,7 +305,7 @@ pub const BLUR_TILED_SMALL_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x699f83d12708e35d,
+    source_hash: 0xf199183834a75631,
 };
 
 pub const BLUR_TILED_SMALL_F32: KernelEntry = KernelEntry {
@@ -330,7 +330,7 @@ pub const BLUR_TILED_SMALL_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xeb969149e16c805c,
+    source_hash: 0x60223027cae0c0cf,
 };
 
 pub const BLUR_WIDE_APPLY_F16: KernelEntry = KernelEntry {
@@ -355,7 +355,7 @@ pub const BLUR_WIDE_APPLY_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x3c81b2a48ffa42b3,
+    source_hash: 0xd078fc267331be62,
 };
 
 pub const BLUR_WIDE_APPLY_F32: KernelEntry = KernelEntry {
@@ -380,7 +380,7 @@ pub const BLUR_WIDE_APPLY_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xf76163ec15adf690,
+    source_hash: 0xa07b7232b55f6514,
 };
 
 pub const BLUR_WIDE_SCAN_F16: KernelEntry = KernelEntry {
@@ -405,7 +405,7 @@ pub const BLUR_WIDE_SCAN_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x79d1482a2730c397,
+    source_hash: 0x725e370f8a505a8a,
 };
 
 pub const BLUR_WIDE_SCAN_F32: KernelEntry = KernelEntry {
@@ -430,7 +430,7 @@ pub const BLUR_WIDE_SCAN_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xc0bdd257e186a2bb,
+    source_hash: 0xe9778f165583572f,
 };
 
 pub const BLUR_WIDE_SUMMARY_F16: KernelEntry = KernelEntry {
@@ -455,7 +455,7 @@ pub const BLUR_WIDE_SUMMARY_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xc908fe1d00a7dfc5,
+    source_hash: 0x5b878c78344a1393,
 };
 
 pub const BLUR_WIDE_SUMMARY_F32: KernelEntry = KernelEntry {
@@ -480,7 +480,7 @@ pub const BLUR_WIDE_SUMMARY_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x3ec93ab7f5a996e4,
+    source_hash: 0x5e147c80e526de06,
 };
 
 pub const BLUR_WIDE_TRANSPOSE_F16: KernelEntry = KernelEntry {
@@ -555,7 +555,7 @@ pub const SMOOTH_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x40513a7599161db5,
+    source_hash: 0xd45744957679a7eb,
 };
 
 pub const SMOOTH_F32: KernelEntry = KernelEntry {
@@ -580,7 +580,7 @@ pub const SMOOTH_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xaadab6da366d5da4,
+    source_hash: 0x5a7376b51b9a1852,
 };
 
 pub const VERTICAL_121_F16: KernelEntry = KernelEntry {
@@ -605,7 +605,7 @@ pub const VERTICAL_121_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x7ccbfdddc82b3903,
+    source_hash: 0xe5343e2e1b1d1be6,
 };
 
 pub const VERTICAL_121_F32: KernelEntry = KernelEntry {
@@ -630,7 +630,7 @@ pub const VERTICAL_121_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x78a7071d54729375,
+    source_hash: 0x4b6711331398f52d,
 };
 
 pub const ALL: &[&KernelEntry] = &[

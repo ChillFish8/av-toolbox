@@ -413,3 +413,29 @@ fn mixed_supertile_420_frame_with_narrow_chroma_matches_the_reference() {
     assert_eq!(found, expected, "120x120 4:2:0");
     assert_ne!(found, frame.values);
 }
+
+#[test]
+fn unaligned_and_aligned_crop_widths_match_the_reference_across_sample_kinds() {
+    let cases = [
+        (854, 480, None, MatrixSamples::U8, 40, 2, -2),
+        (854, 480, Some((1, 1)), MatrixSamples::U8, 35, 0, 0),
+        (37, 29, None, MatrixSamples::U8, 51, 4, -4),
+        (37, 29, Some((1, 1)), MatrixSamples::U16 { bits: 10 }, 45, 0, 0),
+        (37, 29, None, MatrixSamples::F32, 60, 0, 0),
+        (854, 480, None, MatrixSamples::U16 { bits: 10 }, 0, 0, 0),
+    ];
+
+    for (width, height, chroma, samples, quant, aoffset, boffset) in cases {
+        let frame = TestFrame::blocky(width, height, chroma, samples);
+        let frame_thresholds = thresholds(quant, aoffset, boffset, samples);
+        let expected = frame.reference(frame_thresholds);
+
+        let found = deblocked(&frame, frame_thresholds);
+
+        for (plane_index, found_plane) in found.iter().enumerate() {
+            let (plane_width, _) = frame.sizes[plane_index];
+            let label = format!("{width}x{height} {samples:?} q={quant} plane {plane_index}");
+            assert_h264_plane(found_plane, &expected[plane_index], plane_width, samples, &label);
+        }
+    }
+}

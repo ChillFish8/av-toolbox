@@ -603,3 +603,21 @@ fn wide_blur_matches_across_sigmas_edges_storages_and_odd_sizes() {
         }
     }
 }
+
+#[test]
+fn wide_blur_reflect_matches_across_block_boundaries_and_period_wrap() {
+    let cases = [
+        (137, 129, 25.0f32),
+        (137, 65, 50.0),
+        (63, 41, 200.0),
+        (137, 137, 350.0),
+        (1920, 1080, 50.0),
+    ];
+
+    for (width, height, sigma) in cases {
+        let input = seeded_plane(width, height);
+        let radius = radius_for(sigma);
+
+        check_as(input, width, height, sigma, radius, Storage::F32, 1e-3);
+    }
+}

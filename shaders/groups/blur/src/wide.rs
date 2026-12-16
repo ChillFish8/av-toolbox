@@ -1,4 +1,3 @@
-use av_toolbox_shader_common::border::mirror_index;
 use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::{UVec3, Vec4};
 use spirv_std::spirv;
@@ -265,73 +264,268 @@ fn run_summary<T: Sample>(
     }
 }
 
-#[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
-fn reflect_warmup_pair<T: Sample>(
-    input: &[T],
-    col: u32,
-    width: u32,
-    height: u32,
-    warm_up: u32,
+#[derive(Copy, Clone)]
+struct ScanPowers {
     first_pole: Complex,
     second_pole: Complex,
-    from_top: bool,
-) -> (Complex, Complex) {
-    let period = 2 * (height - 1);
-    let full_periods = warm_up / period;
-    let remainder = warm_up - full_periods * period;
+    first_pow_b: Complex,
+    second_pow_b: Complex,
+    first_pow_tail: Complex,
+    second_pow_tail: Complex,
+}
 
-    if full_periods == 0 {
-        let mut first = Complex::zero();
-        let mut second = Complex::zero();
+#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
+fn advance_range<T: Sample>(
+    first: &mut Complex,
+    second: &mut Complex,
+    input: &[T],
+    block_states: &[Vec4],
+    push: &WideBlockPush,
+    col: u32,
+    start_row: u32,
+    end_row: u32,
+    ascending: bool,
+    powers: &ScanPowers,
+) {
+    let start_block = start_row / BLOCK_ROWS;
+    let end_block = end_row / BLOCK_ROWS;
+
+    if start_block == end_block {
+        let count = end_row - start_row + 1;
         let mut step = 0u32;
-        while step < warm_up {
-            let pos = if from_top {
-                step as i32 - warm_up as i32
+        while step < count {
+            let row = if ascending {
+                start_row + step
             } else {
-                (height + warm_up - 1 - step) as i32
+                end_row - step
             };
-            let row = mirror_index(pos, height);
-            let index = (row * width + col) as usize;
+            let index = (row * push.width + col) as usize;
             let sample = unsafe { *input.index_unchecked(index) }.to_f32();
-            advance(&mut first, first_pole, sample);
-            advance(&mut second, second_pole, sample);
+            advance(first, powers.first_pole, sample);
+            advance(second, powers.second_pole, sample);
             step += 1;
         }
 
-        return (first, second);
+        return;
     }
 
-    let rem_start = period - remainder;
+    let state_base = if ascending { 0u32 } else { push.num_blocks };
+    let first_block = if ascending { start_block } else { end_block };
+    let last_block = if ascending { end_block } else { start_block };
+
+    // First (possibly partial) block in traversal order.
+    let first_block_lo = first_block * BLOCK_ROWS;
+    let first_is_tail = first_block + 1 == push.num_blocks;
+    let first_block_hi = if first_is_tail {
+        push.height - 1
+    } else {
+        first_block_lo + BLOCK_ROWS - 1
+    };
+    let first_full = if ascending {
+        start_row == first_block_lo
+    } else {
+        end_row == first_block_hi
+    };
+
+    if first_full {
+        let slot = ((state_base + first_block) * push.width + col) as usize;
+        let packed = unsafe { *block_states.index_unchecked(slot) };
+        let (local_1, local_2) = unpack_pair(packed);
+        let (pow_1, pow_2) = if first_is_tail {
+            (powers.first_pow_tail, powers.second_pow_tail)
+        } else {
+            (powers.first_pow_b, powers.second_pow_b)
+        };
+        *first = pow_1.mul(*first).add(local_1);
+        *second = pow_2.mul(*second).add(local_2);
+    } else {
+        let count = if ascending {
+            first_block_hi - start_row + 1
+        } else {
+            end_row - first_block_lo + 1
+        };
+        let mut step = 0u32;
+        while step < count {
+            let row = if ascending {
+                start_row + step
+            } else {
+                end_row - step
+            };
+            let index = (row * push.width + col) as usize;
+            let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+            advance(first, powers.first_pole, sample);
+            advance(second, powers.second_pole, sample);
+            step += 1;
+        }
+    }
+
+    // Full interior blocks in O(1) each.
+    let interior_count = end_block - start_block - 1;
+    let mut interior = 0u32;
+    while interior < interior_count {
+        let block = if ascending {
+            start_block + 1 + interior
+        } else {
+            end_block - 1 - interior
+        };
+        let slot = ((state_base + block) * push.width + col) as usize;
+        let packed = unsafe { *block_states.index_unchecked(slot) };
+        let (local_1, local_2) = unpack_pair(packed);
+        *first = powers.first_pow_b.mul(*first).add(local_1);
+        *second = powers.second_pow_b.mul(*second).add(local_2);
+        interior += 1;
+    }
+
+    // Last (possibly partial) block in traversal order.
+    let last_block_lo = last_block * BLOCK_ROWS;
+    let last_is_tail = last_block + 1 == push.num_blocks;
+    let last_block_hi = if last_is_tail {
+        push.height - 1
+    } else {
+        last_block_lo + BLOCK_ROWS - 1
+    };
+    let last_full = if ascending {
+        end_row == last_block_hi
+    } else {
+        start_row == last_block_lo
+    };
+
+    if last_full {
+        let slot = ((state_base + last_block) * push.width + col) as usize;
+        let packed = unsafe { *block_states.index_unchecked(slot) };
+        let (local_1, local_2) = unpack_pair(packed);
+        let (pow_1, pow_2) = if last_is_tail {
+            (powers.first_pow_tail, powers.second_pow_tail)
+        } else {
+            (powers.first_pow_b, powers.second_pow_b)
+        };
+        *first = pow_1.mul(*first).add(local_1);
+        *second = pow_2.mul(*second).add(local_2);
+    } else {
+        let count = if ascending {
+            end_row - last_block_lo + 1
+        } else {
+            last_block_hi - start_row + 1
+        };
+        let mut step = 0u32;
+        while step < count {
+            let row = if ascending {
+                last_block_lo + step
+            } else {
+                last_block_hi - step
+            };
+            let index = (row * push.width + col) as usize;
+            let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+            advance(first, powers.first_pole, sample);
+            advance(second, powers.second_pole, sample);
+            step += 1;
+        }
+    }
+}
+
+fn reflect_tail<T: Sample>(
+    input: &[T],
+    block_states: &[Vec4],
+    push: &WideBlockPush,
+    col: u32,
+    count: u32,
+    from_top: bool,
+    powers: &ScanPowers,
+) -> (Complex, Complex) {
+    let mut first = Complex::zero();
+    let mut second = Complex::zero();
+    let inner = push.height - 2;
+
+    let (seg_count, lo0, hi0, asc0, lo1, hi1, asc1) = if from_top {
+        if count <= inner {
+            (1u32, 1u32, count, false, 0u32, 0u32, false)
+        } else {
+            let asc_start = push.height - (count - inner);
+            let segs = if inner > 0 { 2u32 } else { 1u32 };
+            (segs, asc_start, push.height - 1, true, 1u32, inner, false)
+        }
+    } else if count <= inner {
+        let asc_start = push.height - 1 - count;
+        (1u32, asc_start, inner, true, 0u32, 0u32, true)
+    } else {
+        let desc_end = count - inner - 1;
+        let segs = if inner > 0 { 2u32 } else { 1u32 };
+        (segs, 0u32, desc_end, false, 1u32, inner, true)
+    };
+
+    let mut seg = 0u32;
+    while seg < seg_count {
+        let (lo, hi, asc) = if seg == 0 {
+            (lo0, hi0, asc0)
+        } else {
+            (lo1, hi1, asc1)
+        };
+        advance_range(
+            &mut first,
+            &mut second,
+            input,
+            block_states,
+            push,
+            col,
+            lo,
+            hi,
+            asc,
+            powers,
+        );
+        seg += 1;
+    }
+
+    (first, second)
+}
+
+fn reflect_warmup_pair<T: Sample>(
+    input: &[T],
+    block_states: &[Vec4],
+    push: &WideBlockPush,
+    col: u32,
+    from_top: bool,
+    powers: &ScanPowers,
+) -> (Complex, Complex) {
+    let period = 2 * (push.height - 1);
+    let full_periods = push.warm_up / period;
+    let remainder = push.warm_up - full_periods * period;
+
     let mut period_1 = Complex::zero();
     let mut period_2 = Complex::zero();
     let mut rem_1 = Complex::zero();
     let mut rem_2 = Complex::zero();
 
-    let mut step = 0u32;
-    while step < period {
-        let pos = if from_top {
-            step as i32 - period as i32
+    let sub_count = if full_periods == 0 || remainder == 0 {
+        1u32
+    } else {
+        2u32
+    };
+    let mut sub = 0u32;
+    while sub < sub_count {
+        let tail_len = if sub == 0 {
+            if full_periods == 0 { push.warm_up } else { period }
         } else {
-            (height + period - 1 - step) as i32
+            remainder
         };
-        let row = mirror_index(pos, height);
-        let index = (row * width + col) as usize;
-        let sample = unsafe { *input.index_unchecked(index) }.to_f32();
-        advance(&mut period_1, first_pole, sample);
-        advance(&mut period_2, second_pole, sample);
-
-        if step >= rem_start {
-            advance(&mut rem_1, first_pole, sample);
-            advance(&mut rem_2, second_pole, sample);
+        let (s1, s2) = reflect_tail(input, block_states, push, col, tail_len, from_top, powers);
+        if sub == 0 {
+            period_1 = s1;
+            period_2 = s2;
+        } else {
+            rem_1 = s1;
+            rem_2 = s2;
         }
 
-        step += 1;
+        sub += 1;
+    }
+
+    if full_periods == 0 {
+        return (period_1, period_2);
     }
 
     let one = Complex::one();
-    let p1_period = first_pole.pow_u32(period);
-    let p2_period = second_pole.pow_u32(period);
+    let p1_period = powers.first_pole.pow_u32(period);
+    let p2_period = powers.second_pole.pow_u32(period);
     let p1_full = p1_period.pow_u32(full_periods);
     let p2_full = p2_period.pow_u32(full_periods);
 
@@ -358,29 +552,31 @@ fn run_scan<T: Sample>(
         return;
     }
 
-    let first_pole = Complex {
-        real: push.first_pole_re,
-        imaginary: push.first_pole_im,
-    };
-    let second_pole = Complex {
-        real: push.second_pole_re,
-        imaginary: push.second_pole_im,
-    };
-    let first_pow_b = Complex {
-        real: push.first_pow_b_re,
-        imaginary: push.first_pow_b_im,
-    };
-    let second_pow_b = Complex {
-        real: push.second_pow_b_re,
-        imaginary: push.second_pow_b_im,
-    };
-    let first_pow_tail = Complex {
-        real: push.first_pow_tail_re,
-        imaginary: push.first_pow_tail_im,
-    };
-    let second_pow_tail = Complex {
-        real: push.second_pow_tail_re,
-        imaginary: push.second_pow_tail_im,
+    let powers = ScanPowers {
+        first_pole: Complex {
+            real: push.first_pole_re,
+            imaginary: push.first_pole_im,
+        },
+        second_pole: Complex {
+            real: push.second_pole_re,
+            imaginary: push.second_pole_im,
+        },
+        first_pow_b: Complex {
+            real: push.first_pow_b_re,
+            imaginary: push.first_pow_b_im,
+        },
+        second_pow_b: Complex {
+            real: push.second_pow_b_re,
+            imaginary: push.second_pow_b_im,
+        },
+        first_pow_tail: Complex {
+            real: push.first_pow_tail_re,
+            imaginary: push.first_pow_tail_im,
+        },
+        second_pow_tail: Complex {
+            real: push.second_pow_tail_re,
+            imaginary: push.second_pow_tail_im,
+        },
     };
     let clamp_gain_1 = Complex {
         real: push.clamp_gain_1_re,
@@ -391,21 +587,36 @@ fn run_scan<T: Sample>(
         imaginary: push.clamp_gain_2_im,
     };
 
-    let (mut ahead_1, mut ahead_2) = if clamp != 0 || push.height <= 1 {
+    // Compute both warmups before mutating `block_states` so reflected traversals see unmodified block summaries.
+    let mut ahead_1 = Complex::zero();
+    let mut ahead_2 = Complex::zero();
+    let mut behind_1 = Complex::zero();
+    let mut behind_2 = Complex::zero();
+
+    if clamp != 0 || push.height <= 1 {
         let first_sample = unsafe { *input.index_unchecked(col as usize) }.to_f32();
-        (clamp_gain_1.scale(first_sample), clamp_gain_2.scale(first_sample))
+        ahead_1 = clamp_gain_1.scale(first_sample);
+        ahead_2 = clamp_gain_2.scale(first_sample);
+
+        let last_index = ((push.height - 1) * push.width + col) as usize;
+        let last_sample = unsafe { *input.index_unchecked(last_index) }.to_f32();
+        behind_1 = clamp_gain_1.scale(last_sample);
+        behind_2 = clamp_gain_2.scale(last_sample);
     } else {
-        reflect_warmup_pair(
-            input,
-            col,
-            push.width,
-            push.height,
-            push.warm_up,
-            first_pole,
-            second_pole,
-            true,
-        )
-    };
+        let mut end = 0u32;
+        while end < 2 {
+            let (s1, s2) = reflect_warmup_pair(input, block_states, push, col, end == 0, &powers);
+            if end == 0 {
+                ahead_1 = s1;
+                ahead_2 = s2;
+            } else {
+                behind_1 = s1;
+                behind_2 = s2;
+            }
+
+            end += 1;
+        }
+    }
 
     let mut block = 0u32;
     while block < push.num_blocks {
@@ -417,29 +628,12 @@ fn run_scan<T: Sample>(
 
         if block + 1 < push.num_blocks {
             let (local_1, local_2) = unpack_pair(local);
-            ahead_1 = first_pow_b.mul(ahead_1).add(local_1);
-            ahead_2 = second_pow_b.mul(ahead_2).add(local_2);
+            ahead_1 = powers.first_pow_b.mul(ahead_1).add(local_1);
+            ahead_2 = powers.second_pow_b.mul(ahead_2).add(local_2);
         }
 
         block += 1;
     }
-
-    let (mut behind_1, mut behind_2) = if clamp != 0 || push.height <= 1 {
-        let last_index = ((push.height - 1) * push.width + col) as usize;
-        let last_sample = unsafe { *input.index_unchecked(last_index) }.to_f32();
-        (clamp_gain_1.scale(last_sample), clamp_gain_2.scale(last_sample))
-    } else {
-        reflect_warmup_pair(
-            input,
-            col,
-            push.width,
-            push.height,
-            push.warm_up,
-            first_pole,
-            second_pole,
-            false,
-        )
-    };
 
     let mut rev = 0u32;
     while rev < push.num_blocks {
@@ -453,9 +647,9 @@ fn run_scan<T: Sample>(
         if current > 0 {
             let (local_1, local_2) = unpack_pair(local);
             let (pow_1, pow_2) = if rev == 0 {
-                (first_pow_tail, second_pow_tail)
+                (powers.first_pow_tail, powers.second_pow_tail)
             } else {
-                (first_pow_b, second_pow_b)
+                (powers.first_pow_b, powers.second_pow_b)
             };
             behind_1 = pow_1.mul(behind_1).add(local_1);
             behind_2 = pow_2.mul(behind_2).add(local_2);

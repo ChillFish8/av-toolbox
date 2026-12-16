@@ -6,6 +6,7 @@ use spirv_std::arch::{
     atomic_i_add,
     atomic_load,
     atomic_store,
+    subgroup_memory_barrier,
     workgroup_memory_barrier_with_group_sync,
 };
 use spirv_std::glam::UVec3;
@@ -52,6 +53,15 @@ pub struct H264CropPush {
     pub offset: u32,
     pub padded_width: u32,
     pub output_width: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct H264Crop2dPush {
+    pub offset: u32,
+    pub padded_width: u32,
+    pub output_width: u32,
+    pub output_height: u32,
 }
 
 struct IntegerLimits {
@@ -295,25 +305,24 @@ pub fn h264_pad(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "SPIR-V entry points receive each binding and workgroup variable as a parameter"
-)]
-#[spirv(compute(threads(256, 1, 1)))]
-pub fn h264_supertile_wavefront(
-    #[spirv(local_invocation_id)] local_id: UVec3,
-    #[spirv(push_constant)] push: &H264SuperTilePush,
-    #[spirv(spec_constant(id = 0, default = 0))] is_float: u32,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] samples: &mut [u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] layout: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] schedule: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] state: &mut [u32],
-    #[spirv(workgroup)] shared_tile: &mut [u32; LDS_LEN],
-    #[spirv(workgroup)] shared_ticket: &mut u32,
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
+fn run_supertile_wavefront<const IS_WAVE32: bool>(
+    local_id: UVec3,
+    push: &H264SuperTilePush,
+    is_float: u32,
+    samples: &mut [u32],
+    layout: &[u32],
+    schedule: &[u32],
+    state: &mut [u32],
+    shared_tile: &mut [u32; LDS_LEN],
+    shared_ticket: &mut u32,
 ) {
     let thread_id = local_id.x;
     let line = thread_id as i32;
     let local_steps = SUPER_W_BLOCKS + SUPER_H_BLOCKS - 1;
+    let row_sub = (thread_id >> 6) as i32;
+    let col_sub = (thread_id & 63) as i32;
 
     loop {
         if thread_id == 0 {
@@ -411,8 +420,6 @@ pub fn h264_supertile_wavefront(
         }
 
         // Body 32x64 parallelogram (2048 px = 8 pipelined non-atomic loads per thread).
-        let row_sub = (thread_id >> 6) as i32;
-        let col_sub = (thread_id & 63) as i32;
         let mut group_y = 0i32;
         while group_y < 32 {
             let offset_y = group_y + row_sub;
@@ -445,54 +452,117 @@ pub fn h264_supertile_wavefront(
         };
         let float_limits = FloatLimits { alpha, beta, c0, c1 };
 
-        let mut local_step = 0i32;
-        while local_step < local_steps {
-            let first_row = (local_step - (SUPER_W_BLOCKS - 1)).max(0);
-            let last_row = local_step.min(SUPER_H_BLOCKS - 1);
-            let lines = (last_row - first_row + 1) * 4;
+        if IS_WAVE32 {
+            // Only subgroup 0 participates in the 23-step wavefront (<= 32 active lines),
+            // eliminating all 46 workgroup barriers inside the diagonal loop.
+            if thread_id < 32 {
+                let mut local_step = 0i32;
+                while local_step < local_steps {
+                    let first_row = (local_step - (SUPER_W_BLOCKS - 1)).max(0);
+                    let last_row = local_step.min(SUPER_H_BLOCKS - 1);
+                    let lines = (last_row - first_row + 1) * 4;
 
-            if line < lines {
-                let local_row = first_row + (line >> 2);
-                let local_col = local_step - local_row;
-                let block_row = tile_row * SUPER_H_BLOCKS + local_row;
-                let block_col = tile_col * SUPER_W_BLOCKS - local_row + local_col;
+                    if line < lines {
+                        let local_row = first_row + (line >> 2);
+                        let local_col = local_step - local_row;
+                        let block_row = tile_row * SUPER_H_BLOCKS + local_row;
+                        let block_col = tile_col * SUPER_W_BLOCKS - local_row + local_col;
 
-                if block_row > 0 && block_row < down && block_col >= 0 && block_col < across {
-                    let lane = line & 3;
-                    let lx = (local_col * 4 - local_row * 4 + X_SHIFT + lane) as u32;
-                    let ly = (local_row * 4 + HALO_BEFORE) as u32;
-                    let first_after = ly * LDS_STRIDE as u32 + lx;
-                    if is_float != 0 {
-                        filter_float_lds(shared_tile, first_after, LDS_STRIDE as u32, &float_limits);
-                    } else {
-                        filter_integer_lds(shared_tile, first_after, LDS_STRIDE as u32, &integer_limits);
+                        if block_row > 0 && block_row < down && block_col >= 0 && block_col < across {
+                            let lane = line & 3;
+                            let lx = (local_col * 4 - local_row * 4 + X_SHIFT + lane) as u32;
+                            let ly = (local_row * 4 + HALO_BEFORE) as u32;
+                            let first_after = ly * LDS_STRIDE as u32 + lx;
+                            if is_float != 0 {
+                                filter_float_lds(shared_tile, first_after, LDS_STRIDE as u32, &float_limits);
+                            } else {
+                                filter_integer_lds(
+                                    shared_tile,
+                                    first_after,
+                                    LDS_STRIDE as u32,
+                                    &integer_limits,
+                                );
+                            }
+                        }
                     }
+
+                    subgroup_memory_barrier();
+
+                    if line < lines {
+                        let local_row = first_row + (line >> 2);
+                        let local_col = local_step - local_row;
+                        let block_row = tile_row * SUPER_H_BLOCKS + local_row;
+                        let block_col = tile_col * SUPER_W_BLOCKS - local_row + local_col;
+
+                        if block_row >= 0 && block_row < down && block_col > 0 && block_col < across {
+                            let lane = line & 3;
+                            let lx = (local_col * 4 - local_row * 4 + X_SHIFT) as u32;
+                            let ly = (local_row * 4 + HALO_BEFORE + lane) as u32;
+                            let first_after = ly * LDS_STRIDE as u32 + lx;
+                            if is_float != 0 {
+                                filter_float_lds(shared_tile, first_after, 1, &float_limits);
+                            } else {
+                                filter_integer_lds(shared_tile, first_after, 1, &integer_limits);
+                            }
+                        }
+                    }
+
+                    subgroup_memory_barrier();
+                    local_step += 1;
                 }
             }
 
             workgroup_memory_barrier_with_group_sync();
+        } else {
+            let mut local_step = 0i32;
+            while local_step < local_steps {
+                let first_row = (local_step - (SUPER_W_BLOCKS - 1)).max(0);
+                let last_row = local_step.min(SUPER_H_BLOCKS - 1);
+                let lines = (last_row - first_row + 1) * 4;
 
-            if line < lines {
-                let local_row = first_row + (line >> 2);
-                let local_col = local_step - local_row;
-                let block_row = tile_row * SUPER_H_BLOCKS + local_row;
-                let block_col = tile_col * SUPER_W_BLOCKS - local_row + local_col;
+                if line < lines {
+                    let local_row = first_row + (line >> 2);
+                    let local_col = local_step - local_row;
+                    let block_row = tile_row * SUPER_H_BLOCKS + local_row;
+                    let block_col = tile_col * SUPER_W_BLOCKS - local_row + local_col;
 
-                if block_row >= 0 && block_row < down && block_col > 0 && block_col < across {
-                    let lane = line & 3;
-                    let lx = (local_col * 4 - local_row * 4 + X_SHIFT) as u32;
-                    let ly = (local_row * 4 + HALO_BEFORE + lane) as u32;
-                    let first_after = ly * LDS_STRIDE as u32 + lx;
-                    if is_float != 0 {
-                        filter_float_lds(shared_tile, first_after, 1, &float_limits);
-                    } else {
-                        filter_integer_lds(shared_tile, first_after, 1, &integer_limits);
+                    if block_row > 0 && block_row < down && block_col >= 0 && block_col < across {
+                        let lane = line & 3;
+                        let lx = (local_col * 4 - local_row * 4 + X_SHIFT + lane) as u32;
+                        let ly = (local_row * 4 + HALO_BEFORE) as u32;
+                        let first_after = ly * LDS_STRIDE as u32 + lx;
+                        if is_float != 0 {
+                            filter_float_lds(shared_tile, first_after, LDS_STRIDE as u32, &float_limits);
+                        } else {
+                            filter_integer_lds(shared_tile, first_after, LDS_STRIDE as u32, &integer_limits);
+                        }
                     }
                 }
-            }
 
-            workgroup_memory_barrier_with_group_sync();
-            local_step += 1;
+                workgroup_memory_barrier_with_group_sync();
+
+                if line < lines {
+                    let local_row = first_row + (line >> 2);
+                    let local_col = local_step - local_row;
+                    let block_row = tile_row * SUPER_H_BLOCKS + local_row;
+                    let block_col = tile_col * SUPER_W_BLOCKS - local_row + local_col;
+
+                    if block_row >= 0 && block_row < down && block_col > 0 && block_col < across {
+                        let lane = line & 3;
+                        let lx = (local_col * 4 - local_row * 4 + X_SHIFT) as u32;
+                        let ly = (local_row * 4 + HALO_BEFORE + lane) as u32;
+                        let first_after = ly * LDS_STRIDE as u32 + lx;
+                        if is_float != 0 {
+                            filter_float_lds(shared_tile, first_after, 1, &float_limits);
+                        } else {
+                            filter_integer_lds(shared_tile, first_after, 1, &integer_limits);
+                        }
+                    }
+                }
+
+                workgroup_memory_barrier_with_group_sync();
+                local_step += 1;
+            }
         }
 
         // Interior rows 1..32 excluding rightmost 4 seam cols: 8 pipelined non-atomic stores per thread.
@@ -550,8 +620,13 @@ pub fn h264_supertile_wavefront(
 
         // Bottom 3 rows (<= 3 * 68 = 204 px): 1 L2-coherent store per thread (stride 72 per row).
         if thread_id < 216 {
-            let bot_row = (thread_id / 72) as usize;
-            let bot_col = thread_id % 72;
+            let (bot_row, bot_col) = if thread_id < 72 {
+                (0usize, thread_id)
+            } else if thread_id < 144 {
+                (1usize, thread_id - 72)
+            } else {
+                (2usize, thread_id - 144)
+            };
             let bot_y = bottom_seam_start + bot_row;
             let global_y = origin_y + bot_y as i32;
             if global_y >= 0 && global_y < height_i32 {
@@ -581,6 +656,64 @@ pub fn h264_supertile_wavefront(
             }
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry points receive each binding and workgroup variable as a parameter"
+)]
+#[spirv(compute(threads(256, 1, 1)))]
+pub fn h264_supertile_wavefront(
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(push_constant)] push: &H264SuperTilePush,
+    #[spirv(spec_constant(id = 0, default = 0))] is_float: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] samples: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] layout: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] schedule: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] state: &mut [u32],
+    #[spirv(workgroup)] shared_tile: &mut [u32; LDS_LEN],
+    #[spirv(workgroup)] shared_ticket: &mut u32,
+) {
+    run_supertile_wavefront::<false>(
+        local_id,
+        push,
+        is_float,
+        samples,
+        layout,
+        schedule,
+        state,
+        shared_tile,
+        shared_ticket,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry points receive each binding and workgroup variable as a parameter"
+)]
+#[spirv(compute(threads(256, 1, 1)))]
+pub fn h264_supertile_wavefront_w32(
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(push_constant)] push: &H264SuperTilePush,
+    #[spirv(spec_constant(id = 0, default = 0))] is_float: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] samples: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] layout: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] schedule: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] state: &mut [u32],
+    #[spirv(workgroup)] shared_tile: &mut [u32; LDS_LEN],
+    #[spirv(workgroup)] shared_ticket: &mut u32,
+) {
+    run_supertile_wavefront::<true>(
+        local_id,
+        push,
+        is_float,
+        samples,
+        layout,
+        schedule,
+        state,
+        shared_tile,
+        shared_ticket,
+    );
 }
 
 #[inline(always)]
@@ -639,6 +772,66 @@ pub fn h264_crop(
         let word = crop_sample(samples, word_index, push);
         unsafe {
             *output.index_unchecked_mut(word_index as usize) = word;
+        }
+    }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn h264_crop_2d(
+    #[spirv(global_invocation_id)] global_id: UVec3,
+    #[spirv(push_constant)] push: &H264Crop2dPush,
+    #[spirv(spec_constant(id = 0, default = 0))] sample_kind: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] samples: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [u32],
+) {
+    let word_x = global_id.x;
+    let row = global_id.y;
+    if row >= push.output_height {
+        return;
+    }
+
+    if sample_kind == 0 {
+        let words_per_row = push.output_width >> 2;
+        if word_x >= words_per_row {
+            return;
+        }
+
+        let col = word_x << 2;
+        let source = (push.offset + row * push.padded_width + col) as usize;
+        let first = unsafe { *samples.index_unchecked(source) };
+        let second = unsafe { *samples.index_unchecked(source + 1) };
+        let third = unsafe { *samples.index_unchecked(source + 2) };
+        let fourth = unsafe { *samples.index_unchecked(source + 3) };
+        let packed = pack_u8x4(first, second, third, fourth);
+        let destination = (row * words_per_row + word_x) as usize;
+        unsafe {
+            *output.index_unchecked_mut(destination) = packed;
+        }
+    } else if sample_kind == 1 {
+        let words_per_row = push.output_width >> 1;
+        if word_x >= words_per_row {
+            return;
+        }
+
+        let col = word_x << 1;
+        let source = (push.offset + row * push.padded_width + col) as usize;
+        let low = unsafe { *samples.index_unchecked(source) };
+        let high = unsafe { *samples.index_unchecked(source + 1) };
+        let packed = pack_u16x2(low, high);
+        let destination = (row * words_per_row + word_x) as usize;
+        unsafe {
+            *output.index_unchecked_mut(destination) = packed;
+        }
+    } else {
+        if word_x >= push.output_width {
+            return;
+        }
+
+        let source = (push.offset + row * push.padded_width + word_x) as usize;
+        let word = unsafe { *samples.index_unchecked(source) };
+        let destination = (row * push.output_width + word_x) as usize;
+        unsafe {
+            *output.index_unchecked_mut(destination) = word;
         }
     }
 }
