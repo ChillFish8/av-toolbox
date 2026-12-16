@@ -26,8 +26,18 @@ pub fn open_backend(
     device: Device,
     tuning: Tuning,
 ) -> Result<Backend, OpenBackendError> {
+    open_backend_with_queues(accelerators, device, tuning, 0)
+}
+
+/// Opens the first of `accelerators` that starts on `device`, asking for `requested_queues`.
+pub fn open_backend_with_queues(
+    accelerators: &[Accelerator],
+    device: Device,
+    tuning: Tuning,
+    requested_queues: u32,
+) -> Result<Backend, OpenBackendError> {
     for accelerator in accelerators {
-        let opened = Backend::open(*accelerator, device);
+        let opened = Backend::open_with_queues(*accelerator, device, requested_queues);
         if let Some(backend) = opened {
             return Ok(backend.with_tuning(tuning));
         }

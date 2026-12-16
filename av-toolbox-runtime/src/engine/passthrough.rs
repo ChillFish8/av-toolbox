@@ -1,6 +1,11 @@
-use super::channel::{ExitMessage, forward, send_done};
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use av_toolbox_gpu::FrameContext;
+
+use super::channel::{DownstreamLink, ExitMessage, Slotted, forward, send_done};
 use super::region::PassthroughRegion;
 use crate::RunError;
+use crate::worker::RegionRunner;
 
 /// Runs a region that only carries one upstream's output forward.
 ///
@@ -20,7 +25,7 @@ pub(super) fn run_passthrough(region: PassthroughRegion) -> Result<(), RunError>
 
     runner.start(&mut context)?;
 
-    while let Ok((slot, message)) = upstream.recv() {
+    while let Some((slot, message)) = recv_upstream(&upstream, &mut runner, &mut context, &downstream)? {
         match message {
             ExitMessage::Item(item) => {
                 let mut bundle = vec![None; slot + 1];
@@ -39,4 +44,25 @@ pub(super) fn run_passthrough(region: PassthroughRegion) -> Result<(), RunError>
     send_done(&downstream);
 
     Ok(())
+}
+
+/// Receives the next upstream message, draining pending async unloads before blocking when empty.
+fn recv_upstream(
+    upstream: &Receiver<Slotted>,
+    runner: &mut RegionRunner,
+    context: &mut FrameContext,
+    downstream: &[DownstreamLink],
+) -> Result<Option<Slotted>, RunError> {
+    if runner.has_pending_unloads() {
+        match upstream.try_recv() {
+            Ok(message) => return Ok(Some(message)),
+            Err(TryRecvError::Disconnected) => return Ok(None),
+            Err(TryRecvError::Empty) => {
+                let drained = runner.drain_unloads(context)?;
+                forward(downstream, drained);
+            },
+        }
+    }
+
+    Ok(upstream.recv().ok())
 }

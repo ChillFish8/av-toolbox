@@ -1,7 +1,8 @@
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use av_toolbox_core::Crossing;
-use av_toolbox_graph::NodeRole;
+use av_toolbox_graph::{NodeRole, Routing};
 
 use crate::Settings;
 use crate::engine::tests as engine;
@@ -135,4 +136,216 @@ fn a_widened_stage_feeding_a_device_sink_and_a_host_sink_delivers_every_frame_to
     let expected: Vec<u64> = (0..16).flat_map(|index| [index, index]).collect();
     assert_eq!(report.frames, 32, "every frame counts once at each sink");
     assert_eq!(delivered, expected);
+}
+
+#[test]
+fn async_unload_in_chunked_and_frame_regions_never_deadlocks_under_tight_budget() {
+    let frame = engine::format().total_bytes();
+
+    // 1. ByFrame region with tight budget
+    let property = "async_unload_in_frame_region_never_deadlocks_under_tight_budget";
+    engine::clear_recorded();
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 12], 0),
+        engine::filter_spec("filter", "input", Some(2)),
+        engine::host_sink_spec("out", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    assert_eq!(engine::routing_of(&graph, "filter"), Routing::ByFrame);
+    let settings = Settings {
+        frame_budget: Some(2 * frame),
+        ..Settings::default()
+    };
+    let report = engine::run_with_watchdog(engine::engine_from(&graph, &solved, settings), property);
+    assert_eq!(report.frames, 12);
+    assert_eq!(engine::recorded_indices(), (0..12).collect::<Vec<_>>());
+    engine::assert_every_thread_exited(property);
+
+    // 2. ByChunk region with tight budget
+    let property = "async_unload_in_chunked_region_never_deadlocks_under_tight_budget";
+    engine::clear_recorded();
+    let specs = vec![
+        engine::host_source_spec("input", &[0, 0, 0, 1, 1, 1, 2, 2, 2], 0),
+        engine::flushing_spec("filter", "input", 2, true),
+        engine::host_sink_spec("out", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    assert_eq!(engine::routing_of(&graph, "filter"), Routing::ByChunk);
+    let settings = Settings {
+        frame_budget: Some(2 * frame),
+        ..Settings::default()
+    };
+    let report = engine::run_with_watchdog(engine::engine_from(&graph, &solved, settings), property);
+    assert_eq!(report.frames, 12);
+    assert_eq!(engine::recorded_indices(), (0..12).collect::<Vec<_>>());
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_in_passthrough_region_never_deadlocks_under_one_frame_budget() {
+    let property = "async_unload_in_passthrough_region_never_deadlocks_under_one_frame_budget";
+    engine::clear_recorded();
+    let frame = engine::format().total_bytes();
+
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 10], 0),
+        engine::filter_spec("filter", "input", Some(1)),
+        engine::host_sink_spec("out", "filter"),
+        engine::host_cut_tag_recording_spec("tags", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    let filter_id = graph
+        .nodes()
+        .iter()
+        .find(|node| node.name() == "filter")
+        .expect("filter exists")
+        .id();
+    let source_id = graph
+        .nodes()
+        .iter()
+        .find(|node| node.name() == "input")
+        .expect("source exists")
+        .id();
+    let plan = graph.execution_plan().expect("planned");
+    assert_ne!(
+        plan.node(filter_id).region(),
+        plan.node(source_id).region(),
+        "filter must run in its own PassthroughRegion"
+    );
+
+    let settings = Settings {
+        frame_budget: Some(frame),
+        ..Settings::default()
+    };
+    let report = engine::run_with_watchdog(engine::engine_from(&graph, &solved, settings), property);
+
+    assert_eq!(report.frames, 20);
+    assert_eq!(engine::recorded_indices(), (0..10).collect::<Vec<_>>());
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_with_device_source_never_deadlocks_under_tight_budget() {
+    let property = "async_unload_with_device_source_never_deadlocks_under_tight_budget";
+    engine::clear_recorded();
+    let frame = engine::format().total_bytes();
+
+    let specs = vec![
+        engine::source_spec("input", &[0; 12], 0),
+        engine::filter_spec("filter", "input", Some(2)),
+        engine::host_sink_spec("out", "filter"),
+    ];
+    let settings = Settings {
+        frame_budget: Some(2 * frame),
+        ..Settings::default()
+    };
+    let report = engine::run_with_watchdog(engine::build_engine(&specs, settings), property);
+
+    assert_eq!(report.frames, 12);
+    assert_eq!(engine::recorded_indices(), (0..12).collect::<Vec<_>>());
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_in_head_unload_region_completes_with_exact_order() {
+    let property = "async_unload_in_head_unload_region_completes_with_exact_order";
+    engine::clear_recorded();
+
+    let specs = vec![
+        engine::source_spec("input", &[0; 16], 0),
+        engine::filter_spec("filter", "input", Some(4)),
+        engine::sink_spec("gpu", "filter"),
+        engine::host_sink_spec("host", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    let unload_id = graph
+        .nodes()
+        .iter()
+        .find(|node| *node.role() == NodeRole::Crossing(Crossing::Unload))
+        .expect("graph has unload crossing")
+        .id();
+    let plan = graph.execution_plan().expect("planned");
+    let unload_region = plan.region(plan.node(unload_id).region());
+    assert_eq!(unload_region.head(), unload_id);
+
+    let report = engine::run_with_watchdog(
+        engine::engine_from(&graph, &solved, Settings::default()),
+        property,
+    );
+    assert_eq!(report.frames, 32);
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_preserves_record_order_in_widened_region() {
+    let property = "async_unload_preserves_record_order_in_widened_region";
+    engine::clear_flows();
+
+    let specs = vec![
+        engine::host_source_spec("input", &[0, 0, 1, 1, 2, 2], 0),
+        engine::marking_spec("mark", "input", 2, true),
+        engine::host_pass_spec("host", "mark", Some(1)),
+        engine::flow_recording_spec("log", "host"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    assert_eq!(crossings_of(&graph, Crossing::Unload), 1);
+
+    let report = engine::run_with_watchdog(
+        engine::engine_from(&graph, &solved, Settings::default()),
+        property,
+    );
+    assert_eq!(report.frames, 6);
+
+    let flows = engine::FLOWS.lock().expect("not poisoned").clone();
+    assert_eq!(
+        flows,
+        vec![
+            "frame 0",
+            "mark filter.mark 0",
+            "frame 1",
+            "mark filter.mark 1",
+            "chunk filter.mark 2",
+            "frame 2",
+            "mark filter.mark 2",
+            "frame 3",
+            "mark filter.mark 3",
+            "chunk filter.mark 2",
+            "frame 4",
+            "mark filter.mark 4",
+            "frame 5",
+            "mark filter.mark 5",
+            "chunk filter.mark 2",
+        ]
+    );
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_cancels_cleanly_while_batches_are_in_flight() {
+    let property = "async_unload_cancels_cleanly_while_batches_are_in_flight";
+    let (got_sender, got_receiver) = mpsc::channel();
+    let (release_sender, release_receiver) = mpsc::channel();
+
+    *engine::GATED_GOT.lock().expect("not poisoned") = Some(got_sender);
+    *engine::GATED_RELEASE.lock().expect("not poisoned") = Some(release_receiver);
+
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 32], 0),
+        engine::filter_spec("filter", "input", Some(2)),
+        engine::gated_spec("out", "filter"),
+    ];
+    let run_engine = engine::build_engine(&specs, Settings::default());
+
+    let report = engine::run_driven_with_watchdog(run_engine, property, |cancel| {
+        got_receiver
+            .recv_timeout(engine::WATCHDOG)
+            .expect("first frame reaches gated sink");
+        cancel.stop();
+        release_sender.send(()).ok();
+        drop(release_sender);
+    })
+    .expect("cancelled run finishes cleanly");
+
+    assert!(report.cancelled);
+    engine::assert_every_thread_exited(property);
 }

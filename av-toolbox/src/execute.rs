@@ -30,11 +30,11 @@ pub(crate) fn run(args: &Args, execute: &ExecuteArgs, bars: &MultiProgress) -> E
         profile = Some(read);
     }
 
-    if !load::builds(&source, &mut stderr) {
+    let Some(requested_queues) = load::build_queues(&source, &mut stderr) else {
         return ExitCode::FAILURE;
-    }
+    };
 
-    let Some(backend) = load::backend(args, Retune::No) else {
+    let Some(backend) = load::backend_with_queues(args, Retune::No, requested_queues) else {
         return ExitCode::FAILURE;
     };
 

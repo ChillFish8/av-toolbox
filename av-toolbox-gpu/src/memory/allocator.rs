@@ -180,6 +180,9 @@ pub trait DeviceAllocator: Send + Sync + fmt::Debug {
     /// Reserves kernel-writable device memory for `bytes` and copies them in.
     fn upload_writable(&self, bytes: &[u8]) -> Result<DeviceBuffer, RuntimeError>;
 
+    /// Copies `bytes` into the start of an existing device buffer `target`.
+    fn upload_into(&self, target: &DeviceBuffer, bytes: &[u8]) -> Result<(), RuntimeError>;
+
     /// The byte alignment every ranged buffer view has to start on.
     fn alignment(&self) -> usize;
 
@@ -254,6 +257,13 @@ impl DeviceAllocator for ClientAllocator {
             .upload(padded.as_ref())
             .map_err(RuntimeError::Upload)?;
         Ok(DeviceBuffer::from_gpu(buffer))
+    }
+
+    fn upload_into(&self, target: &DeviceBuffer, bytes: &[u8]) -> Result<(), RuntimeError> {
+        let padded = pad_to_words(bytes);
+        self.client
+            .upload_into(target.gpu_buffer(), padded.as_ref())
+            .map_err(RuntimeError::Upload)
     }
 
     fn alignment(&self) -> usize {
@@ -470,5 +480,72 @@ mod tests {
             .expect("unload finishes");
         let returned = landed[0].plane(Channel::Y).expect("mask carries plane");
         assert_eq!(returned, payload.as_slice());
+    }
+
+    #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
+    #[test]
+    fn repeated_odd_sized_uploads_reuse_the_same_buffer_and_zero_padding() {
+        use crate::{
+            Backend,
+            FrameMeta,
+            HostPlanes,
+            LoadItem,
+            MaskFormat,
+            SampleFormat,
+            StreamFormat,
+            test_device,
+        };
+
+        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let context = backend.frame_context();
+        let mask_format = MaskFormat {
+            frame_rate: None,
+            width: 7,
+            height: 5,
+            sample: SampleFormat::U8,
+            chroma: None,
+        };
+
+        let first_payload: Vec<u8> = (0..35)
+            .map(|index| (index as u8).wrapping_mul(3) ^ 0x55)
+            .collect();
+        let mut first_host = HostPlanes::zeroed(&StreamFormat::Mask(mask_format));
+        first_host
+            .plane_mut(Channel::Y)
+            .expect("mask has luma")
+            .copy_from_slice(&first_payload);
+        let first_item = LoadItem::new(&first_host, FrameMeta::at(0));
+        let first_loaded = context.load_one(&first_item).expect("first mask loads");
+        let first_mask = first_loaded.as_mask().expect("loaded mask");
+        let first_id = first_mask.plane().gpu_buffer().id();
+        drop(first_loaded);
+
+        let second_payload: Vec<u8> = (0..35)
+            .map(|index| (index as u8).wrapping_mul(11).wrapping_add(1))
+            .collect();
+        let mut second_host = HostPlanes::zeroed(&StreamFormat::Mask(mask_format));
+        second_host
+            .plane_mut(Channel::Y)
+            .expect("mask has luma")
+            .copy_from_slice(&second_payload);
+        let second_item = LoadItem::new(&second_host, FrameMeta::at(1));
+        let second_loaded = context.load_one(&second_item).expect("second mask loads");
+        let second_mask = second_loaded.as_mask().expect("loaded mask");
+        let second_gpu = second_mask.plane().gpu_buffer();
+
+        assert_eq!(second_gpu.id(), first_id, "pooled upload should reuse the buffer");
+        assert_eq!(second_gpu.bytes(), 36);
+
+        let raw: Vec<u8> = backend.client().read(second_gpu).expect("raw read succeeds");
+        assert_eq!(raw.len(), 36);
+        assert_eq!(raw[35], 0, "trailing padding byte must be zeroed");
+
+        let landed = context
+            .unload_one(second_loaded)
+            .expect("unload starts")
+            .wait()
+            .expect("unload finishes");
+        let returned = landed[0].plane(Channel::Y).expect("mask carries plane");
+        assert_eq!(returned, second_payload.as_slice());
     }
 }

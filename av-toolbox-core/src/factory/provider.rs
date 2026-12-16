@@ -1,7 +1,6 @@
 use std::marker::PhantomData;
 
 use av_toolbox_gpu::{
-    Backend,
     BuildContext,
     BuildTask,
     Capabilities,
@@ -86,9 +85,9 @@ impl<D: ProviderDefinition> PreparedProvider for Prepared<D> {
         <D::Side as ProviderSide>::RESIDENCY
     }
 
-    fn build(
+    fn build_on(
         self: Box<Self>,
-        backend: &Backend,
+        context: &BuildContext,
         formats: &ResolvedFormats,
     ) -> Result<BuiltProvider, BuildStageError> {
         let identifier = self.identifier;
@@ -99,7 +98,7 @@ impl<D: ProviderDefinition> PreparedProvider for Prepared<D> {
             marker: PhantomData,
         };
 
-        backend
+        context
             .build(task)
             .map_err(|source| BuildStageError::Build { identifier, source })
     }

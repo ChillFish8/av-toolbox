@@ -1,7 +1,7 @@
 use std::fmt;
 
-use crate::frame::{Channel, HostItem, HostPlanes, StreamFormat, StreamItem};
-use crate::memory::{DeviceRead, RuntimeError};
+use crate::frame::{Channel, HostItem, HostPlanes, HostStreamItem, StreamFormat, StreamItem};
+use crate::memory::{DeviceRead, HostPool, RuntimeError};
 
 /// Where one plane of one item sits in a flattened batch.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -192,6 +192,20 @@ impl PendingBatch {
         self.wait_into(&mut items)?;
 
         Ok(items)
+    }
+
+    /// Blocks until a single-item readback lands and returns it as a [HostStreamItem].
+    pub fn wait_host(self) -> Result<HostStreamItem, RuntimeError> {
+        let landed = self
+            .wait()?
+            .into_iter()
+            .next()
+            .expect("a batch of one item lands as exactly one item");
+
+        let meta = landed.meta().clone();
+        let (format, planes) = landed.into_planes().into_parts();
+
+        Ok(HostPool::adopt_item(format, planes, meta))
     }
 
     /// Waits, reusing `dst`'s allocations rather than making new ones.
@@ -665,5 +679,14 @@ mod tests {
 
         assert_eq!(items[0].meta().index, 0);
         assert_eq!(items[1].meta().index, 1);
+    }
+
+    #[test]
+    fn wait_host_lands_single_frame_and_preserves_metadata() {
+        let batch = batch_over(&[frames(64, 64)]);
+        let host = batch.wait_host().expect("the fake always lands");
+
+        assert_eq!(host.meta().index, 0);
+        assert_eq!(host.format(), frames(64, 64));
     }
 }

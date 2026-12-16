@@ -272,17 +272,7 @@ impl FrameContext {
     /// Reads a device item back as a host item in the same place in the stream, waiting for it to
     /// land.
     pub fn unload_host(&self, item: StreamItem) -> Result<HostStreamItem, RuntimeError> {
-        let batch = self.unload_one(item)?;
-        let landed = batch
-            .wait()?
-            .into_iter()
-            .next()
-            .expect("a batch of one item lands as exactly one item");
-
-        let meta = landed.meta().clone();
-        let (format, planes) = landed.into_planes().into_parts();
-
-        Ok(HostPool::adopt_item(format, planes, meta))
+        self.unload_one(item)?.wait_host()
     }
 
     /// Memory for one step's working set, returned to the pool when it drops.

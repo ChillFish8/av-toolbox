@@ -301,7 +301,7 @@ pub(crate) fn engine_result_from(
         &held,
         settings,
         |region, worker| instantiate(graph, region, worker),
-        testing_context,
+        |_region, _worker| testing_context(),
     )?;
 
     Ok(engine.writing_artefacts_to(writers))

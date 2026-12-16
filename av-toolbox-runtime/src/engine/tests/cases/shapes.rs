@@ -46,7 +46,7 @@ fn a_widened_source_is_rejected() {
         &held,
         Settings::default(),
         |region, worker| instantiate(&graph, region, worker),
-        testing_context,
+        |_region, _worker| testing_context(),
     );
 
     let Err(diagnostics) = result else {

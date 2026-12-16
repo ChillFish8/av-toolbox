@@ -1,5 +1,9 @@
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use av_gpu_client::GpuError;
 
 use crate::memory::{DeviceBuffer, DeviceRead, FakeReadback, RuntimeError};
 use crate::{
@@ -42,6 +46,8 @@ pub(crate) struct CountingAllocator {
     requests: Mutex<Vec<usize>>,
     reads: Mutex<Vec<usize>>,
     uploads: Mutex<Vec<Vec<u8>>>,
+    #[cfg(test)]
+    fail_uploads: AtomicBool,
 }
 
 impl CountingAllocator {
@@ -51,7 +57,15 @@ impl CountingAllocator {
             requests: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_uploads: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failing_uploads(self) -> Self {
+        self.fail_uploads.store(true, Ordering::Relaxed);
+        self
     }
 
     #[cfg(test)]
@@ -110,6 +124,30 @@ impl DeviceAllocator for CountingAllocator {
         self.upload(bytes)
     }
 
+    fn upload_into(&self, target: &DeviceBuffer, bytes: &[u8]) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        if self.fail_uploads.load(Ordering::Relaxed) {
+            let error = GpuError::Backend("simulated upload failure".to_string());
+            return Err(RuntimeError::Upload(error));
+        }
+
+        if bytes.len() > target.bytes() {
+            let error = GpuError::BindingRange {
+                offset: 0,
+                bytes: bytes.len() as u64,
+                size: target.bytes() as u64,
+            };
+            return Err(RuntimeError::Upload(error));
+        }
+
+        self.uploads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(bytes.to_vec());
+
+        Ok(())
+    }
+
     fn alignment(&self) -> usize {
         self.alignment
     }
@@ -152,6 +190,12 @@ pub fn testing_capabilities(accelerator: Accelerator) -> Capabilities {
 /// A [FrameContext] over a fake allocator, for tests with no device.
 pub fn testing_context() -> FrameContext {
     let allocator = Arc::new(CountingAllocator::new(64));
+
+    testing_context_with(allocator)
+}
+
+/// A [FrameContext] over `allocator`, for device-free tests needing custom readback behaviour.
+pub fn testing_context_with(allocator: Arc<dyn DeviceAllocator>) -> FrameContext {
     let accelerator = default_accelerators()[0];
     let capabilities = testing_capabilities(accelerator);
     let pool = BufferPool::new(allocator);

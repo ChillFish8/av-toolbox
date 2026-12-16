@@ -72,6 +72,10 @@ impl DeviceAllocator for FakeAllocator {
         self.upload(bytes)
     }
 
+    fn upload_into(&self, _target: &DeviceBuffer, _bytes: &[u8]) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     fn alignment(&self) -> usize {
         1
     }

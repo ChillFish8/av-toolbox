@@ -67,22 +67,6 @@ impl PlaneBuffer {
         }
     }
 
-    /// Memory that goes straight back to the device when its last holder drops it, crediting
-    /// `budget` back at the same time when there is one.
-    ///
-    /// An upload always writes into a fresh buffer, so host-mapped read-only buffers are never
-    /// recycled into writable pool slots.
-    pub(crate) fn charged(buffer: DeviceBuffer, bytes: usize, budget: Option<Weak<FrameBudget>>) -> Self {
-        Self {
-            buffer: Some(buffer),
-            offset: 0,
-            bytes,
-            recycle: None,
-            budget,
-            owner: None,
-        }
-    }
-
     /// The underlying device buffer handle.
     pub fn device_buffer(&self) -> &DeviceBuffer {
         self.buffer

@@ -20,6 +20,8 @@ pub struct BackendOptions {
     pub device: Device,
     pub tuning: Tuning,
     pub retune: Retune,
+    /// Compute queues to request when opening the device, or `0` for the single-queue default.
+    pub requested_queues: u32,
 }
 
 impl Default for BackendOptions {
@@ -29,6 +31,7 @@ impl Default for BackendOptions {
             device: Device::Default,
             tuning: Tuning::Cached,
             retune: Retune::No,
+            requested_queues: 0,
         }
     }
 }
@@ -39,14 +42,21 @@ pub fn open_backend(options: &BackendOptions) -> Result<Backend, SessionError> {
         tracing::info!("{CACHE_ENV} disables on-disk pipeline and tuning caches");
     }
 
-    let opened = av_toolbox_pipeline::open_backend(&options.accelerators, options.device, options.tuning);
+    let opened = av_toolbox_pipeline::open_backend_with_queues(
+        &options.accelerators,
+        options.device,
+        options.tuning,
+        options.requested_queues,
+    );
     let opened = opened.map_err(backend_error)?;
     let backend = opened.with_retune(options.retune);
 
     let accelerator = backend.accelerator();
+    let queues = backend.queue_count();
     tracing::info!(
         accelerator = %accelerator,
         device = %options.device,
+        queues,
         tuning = %options.tuning,
         retune = %options.retune,
         "opened the backend"

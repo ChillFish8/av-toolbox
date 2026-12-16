@@ -2,6 +2,7 @@ mod aggregate;
 mod channel;
 mod disperse;
 mod freedom;
+mod lanes;
 mod passthrough;
 mod plan;
 mod region;
@@ -40,6 +41,7 @@ pub(crate) use self::aggregate::run_aggregate;
 use self::channel::{DownstreamLink, Slotted};
 use self::freedom::FirstIdle;
 pub(crate) use self::freedom::WorkerFreedom;
+use self::lanes::{LaneContexts, plan_lanes};
 use self::passthrough::run_passthrough;
 pub(crate) use self::plan::FRAME_UNITS_IN_FLIGHT;
 #[cfg(test)]
@@ -64,7 +66,7 @@ pub(crate) use self::worker::run_worker;
 use self::wrap::{SinkTally, wrap_head_source, wrap_sinks};
 use crate::artefacts::{ArtefactCollector, write_artefacts};
 use crate::profile::Profiler;
-use crate::worker::RegionRunner;
+use crate::worker::{ASYNC_UNLOAD_DEPTH, RegionRunner};
 use crate::{Aggregate, Cancel, Disperse, NodeTiming, Profiling, Progress, RunError};
 
 /// What one run of an [Engine] is allowed to keep in flight.
@@ -147,14 +149,22 @@ impl Engine {
     ) -> Result<Engine, Diagnostics> {
         let held = graph.held_frames(registry, formats)?;
         let writers = graph.build_artefact_sinks(registry)?;
+        let plan = graph
+            .execution_plan()
+            .expect("a graph must be planned before an engine can be built from it");
+        let lane_plan = plan_lanes(graph, plan);
+        let lane_contexts = LaneContexts::new(&lane_plan, backend);
 
         let engine = Self::build_with(
             graph,
             formats,
             &held,
             settings,
-            |region, _worker| graph.instantiate_region(registry, backend, formats, region),
-            || backend.frame_context(),
+            |region, worker| {
+                let context = lane_contexts.context(region.id(), worker);
+                graph.instantiate_region_on(registry, context, formats, region)
+            },
+            |region, worker| lane_contexts.context(region.id(), worker).frame_context(),
         )?;
 
         Ok(engine.writing_artefacts_to(writers))
@@ -184,7 +194,7 @@ impl Engine {
     ) -> Result<Engine, Diagnostics>
     where
         Instantiate: FnMut(&Region, usize) -> Result<Vec<(NodeId, StageBox)>, Diagnostics>,
-        MakeContext: FnMut() -> FrameContext,
+        MakeContext: FnMut(&Region, usize) -> FrameContext,
     {
         let plan = graph
             .execution_plan()
@@ -308,7 +318,7 @@ impl Engine {
 
                     source_budgets.insert(region.id(), budget.clone());
 
-                    let context = make_context().with_budget(budget.clone());
+                    let context = make_context(region, 0).with_budget(budget.clone());
                     let exhausted = Arc::new(AtomicBool::new(false));
                     let nodes = wrap_head_source(
                         nodes,
@@ -334,8 +344,8 @@ impl Engine {
                         .get(&region.id())
                         .and_then(|source| source_budgets.get(source));
                     let context = match inherited_budget {
-                        Some(budget) => make_context().with_charged_budget(budget.clone()),
-                        None => make_context(),
+                        Some(budget) => make_context(region, 0).with_charged_budget(budget.clone()),
+                        None => make_context(region, 0),
                     };
                     let edges = build_region_edges(graph, region);
                     let links = graph.node(region.head()).inputs().len();
@@ -343,7 +353,8 @@ impl Engine {
                         .fed_by(links)
                         .routed_on(region.route())
                         .profiled(profiler.clone())
-                        .collecting(artefacts.clone());
+                        .collecting(artefacts.clone())
+                        .with_async_unload(ASYNC_UNLOAD_DEPTH);
                     let upstream = inbound
                         .remove(&region.id())
                         .expect("a region that reads no input is refused before anything is wired");
@@ -418,7 +429,7 @@ impl Engine {
 
             let mut worker_slots = Vec::with_capacity(width);
             let mut result_receivers = Vec::with_capacity(width);
-            for (nodes, work_receiver) in workers.into_iter().zip(work_receivers) {
+            for (worker, (nodes, work_receiver)) in workers.into_iter().zip(work_receivers).enumerate() {
                 debug_assert_eq!(
                     nodes.first().map(|(id, _)| *id),
                     Some(region.head()),
@@ -429,8 +440,9 @@ impl Engine {
                 let runner = RegionRunner::new(nodes, edges)
                     .routed_on(region.route())
                     .profiled(profiler.clone())
-                    .collecting(artefacts.clone());
-                let context = make_context();
+                    .collecting(artefacts.clone())
+                    .with_async_unload(ASYNC_UNLOAD_DEPTH);
+                let context = make_context(region, worker);
                 let (result_sender, result_receiver) = mpsc::sync_channel(results_in_flight);
 
                 result_receivers.push(result_receiver);

@@ -80,7 +80,7 @@ pub use self::optimise::{
     optimise,
 };
 pub use self::output_depth::inject_output_depth;
-pub use self::plan::{ExecutionPlan, Narrowed, NodePlan, Region, RegionId, Routing, plan};
+pub use self::plan::{ExecutionPlan, Narrowed, NodePlan, QueueEstimate, Region, RegionId, Routing, plan};
 pub use self::probes::{NodeProbe, record_probes, record_probes_for, run_probes, run_probes_for};
 pub use self::render::{RenderOptions, render_ascii, render_html};
 pub use self::residency::place_transfers;

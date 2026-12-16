@@ -38,6 +38,7 @@ pub(crate) use self::specs::{
     flow_recording_spec,
     flushing_spec,
     gated_spec,
+    host_cut_tag_recording_spec,
     host_pass_spec,
     host_sink_spec,
     host_slow_spec,

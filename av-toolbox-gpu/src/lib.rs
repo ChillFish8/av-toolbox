@@ -143,5 +143,5 @@ pub use self::negotiate::{FormatSet, Offered, OutputFormats, ResolvedFormats, St
 pub use self::side::{AnyItem, DeviceSide, HostSide, Side};
 pub use self::sniff::{auto_select_accelerator, sniff_best_accelerator};
 #[cfg(any(test, feature = "test-support"))]
-pub use self::testing::{test_device, testing_capabilities, testing_context};
+pub use self::testing::{test_device, testing_capabilities, testing_context, testing_context_with};
 pub use self::tuning::{Retune, Tuning};

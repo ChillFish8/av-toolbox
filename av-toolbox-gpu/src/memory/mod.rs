@@ -8,6 +8,8 @@ mod budget;
 mod host_pool;
 mod pool;
 mod ring;
+#[cfg(test)]
+mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::allocator::FakeReadback;

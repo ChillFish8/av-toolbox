@@ -76,11 +76,17 @@ pub(crate) fn build<'r>(
 
 /// Installs the kernel cache and opens the first backend that starts on the chosen device, retuning by `retune`.
 pub(crate) fn backend(args: &Args, retune: Retune) -> Option<Backend> {
+    backend_with_queues(args, retune, 0)
+}
+
+/// Opens the first backend that starts on the chosen device, asking for `requested_queues`.
+pub(crate) fn backend_with_queues(args: &Args, retune: Retune, requested_queues: u32) -> Option<Backend> {
     let options = BackendOptions {
         accelerators: args.accelerators.clone(),
         device: args.device,
         tuning: args.tune,
         retune,
+        requested_queues,
     };
 
     let opened = av_toolbox::open_backend(&options);
@@ -137,16 +143,16 @@ pub(crate) fn source(
     }
 }
 
-/// Whether the stages as written build without a device, printing why when they do not.
-pub(crate) fn builds(source: &PipelineSource, stderr: &mut dyn WriteColor) -> bool {
+/// Builds the stages as written without a device and returns the estimated compute queue count.
+pub(crate) fn build_queues(source: &PipelineSource, stderr: &mut dyn WriteColor) -> Option<u32> {
     let built = source.build();
 
     match built {
-        Ok(_) => true,
+        Ok(pipeline) => Some(pipeline.requested_queues()),
         Err(error) => {
             report(&error, stderr);
 
-            false
+            None
         },
     }
 }
