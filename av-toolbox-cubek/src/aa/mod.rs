@@ -34,7 +34,15 @@ pub use self::eedi3::{
 #[cfg(any(test, feature = "test-support"))]
 pub use self::eedi3::{eedi3_field_with_check_capacity, eedi3_fields_with_check_capacity, eedi3_mul_exact};
 pub use self::merge::merge_fields;
-pub use self::sangnom::{SangnomPlanes, sangnom_aaf, sangnom_field, sangnom_max, sangnom_scratch};
+pub use self::sangnom::{
+    SangnomBothPlanes,
+    SangnomPlanes,
+    sangnom_aaf,
+    sangnom_field,
+    sangnom_fields,
+    sangnom_max,
+    sangnom_scratch,
+};
 pub use self::transpose::transpose;
 
 /// Returns `[groups_x, groups_y, 1]` and `row_stride` (`groups_x`) for one workgroup per row.

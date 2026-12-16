@@ -4,10 +4,9 @@ use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use super::{Eedi2Settings, FieldBuffer, FieldPass, GapBuffer};
-use crate::aa::row_groups;
-use crate::dispatch::launch_groups;
+use crate::dispatch::launch_2d;
 #[cfg(any(test, feature = "test-support"))]
-use crate::dispatch::row_stride_1d;
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::shaders::aa::EEDI2_FILL_GAPS_KERNEL;
 #[cfg(any(test, feature = "test-support"))]
 use crate::shaders::aa::EEDI2_FILL_ROUND_KERNEL;
@@ -15,9 +14,8 @@ use crate::shaders::aa::EEDI2_FILL_ROUND_KERNEL;
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct FillGapsPush {
-    gap_rows: u32,
-    row_stride: u32,
     width: u32,
+    gap_rows: u32,
     peak: f32,
     neutral: f32,
     eight: f32,
@@ -42,12 +40,9 @@ pub(super) fn fill_gaps(
     assert_ne!(source, destination, "a fill cannot fill a gap map in place");
 
     let gap_rows = pass.rows - 1;
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_groups(gap_rows, max_workgroups);
     let push = FillGapsPush {
-        gap_rows,
-        row_stride,
         width: pass.width,
+        gap_rows,
         peak: settings.peak,
         neutral: settings.neutral,
         eight: settings.eight,
@@ -59,7 +54,15 @@ pub(super) fn fill_gaps(
         pass.gap_range(destination),
     ];
 
-    launch_groups(client, &EEDI2_FILL_GAPS_KERNEL, &[], &push, &bindings, groups)
+    launch_2d(
+        client,
+        &EEDI2_FILL_GAPS_KERNEL,
+        &[],
+        &push,
+        &bindings,
+        pass.width,
+        gap_rows,
+    )
 }
 
 /// Evaluates the fills' `FILLROUND(difference, length, step)` on the device for each case, handing back a

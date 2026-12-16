@@ -630,3 +630,63 @@ fn fill_round_matches_the_reference_on_the_device() {
         assert_eq!(*got as i64, *want, "FILLROUND({difference}, {length}, {step})");
     }
 }
+
+#[test]
+fn non_tile_multiple_planes_and_maxd_29_match_reference() {
+    let backend = backend();
+    let client = backend.client();
+    let parameters = Eedi2Parameters {
+        bits: 8,
+        ssw: 0,
+        mthresh: 10,
+        lthresh: 20,
+        vthresh: 20,
+        estr: 2,
+        dstr: 4,
+        maxd: 29,
+        nt: 50,
+        pp: 1,
+    };
+    let settings = settings_for(&parameters);
+
+    for (width, height) in [(17u32, 18u32), (129, 20), (257, 22)] {
+        let mut input = Vec::with_capacity((width * height) as usize);
+        for row in 0..height {
+            for column in 0..width {
+                let diag = (column + 2 * row) / 6 % 2;
+                let value = if diag == 0 { 24.0 } else { 228.0 };
+                input.push(value);
+            }
+        }
+
+        let sizes = eedi2_scratch(width, height);
+        let input_buffer = upload_f32(client, &input);
+        let output_buffer = empty(client, size_of_val(input.as_slice()));
+        let edges = empty(client, sizes.edges);
+        let working = empty(client, sizes.working);
+        let directions = empty(client, sizes.directions);
+        let spare = empty(client, sizes.spare);
+        let candidates = empty(client, sizes.candidates);
+        let rebuilt = empty(client, sizes.rebuilt);
+        let scratch = Eedi2Scratch {
+            edges: &edges,
+            working: &working,
+            directions: &directions,
+            spare: &spare,
+            candidates: &candidates,
+            rebuilt: &rebuilt,
+        };
+
+        for offset in [0u32, 1] {
+            let input_plane = plane(&input_buffer, width, height);
+            let output_plane = plane(&output_buffer, width, height);
+            eedi2_field(client, input_plane, output_plane, scratch, offset, &settings)
+                .expect("eedi2_field should succeed");
+
+            let actual = read_f32(client, &output_buffer);
+            let expected = reference_eedi2_field(&input, width, height, offset, &parameters);
+            let label = format!("{width}x{height} maxd=29 offset {offset}");
+            assert_same_plane(&actual, &expected, width, &label);
+        }
+    }
+}

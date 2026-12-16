@@ -1,4 +1,12 @@
-use av_toolbox_cubek::aa::{SangnomPlanes, sangnom_aaf, sangnom_field, sangnom_max, sangnom_scratch};
+use av_toolbox_cubek::aa::{
+    SangnomBothPlanes,
+    SangnomPlanes,
+    sangnom_aaf,
+    sangnom_field,
+    sangnom_fields,
+    sangnom_max,
+    sangnom_scratch,
+};
 use av_toolbox_cubek::testing::{SANGNOM_FIXTURES, assert_same_plane, reference_sangnom_field};
 
 use crate::support::{backend, empty, plane, read_f32, upload_f32};
@@ -176,4 +184,63 @@ fn an_undersized_scratch_is_refused() {
         smoothed: &smoothed,
     };
     let _ = sangnom_field(client, planes, 0, 63.0, 255.0);
+}
+
+#[test]
+fn paired_sangnom_fields_matches_single_field_passes() {
+    let backend = backend();
+    let client = backend.client();
+    let aaf = sangnom_aaf(48, 8);
+    let max = 255.0;
+
+    for (width, height) in [
+        (1u32, 120u32),
+        (3, 120),
+        (17, 120),
+        (64, 120),
+        (201, 120),
+        (300, 120),
+    ] {
+        let mut input = Vec::with_capacity((width * height) as usize);
+        for row in 0..height {
+            for column in 0..width {
+                let band = (column + 2 * row) / 5 % 2;
+                let base = if band == 0 { 30 } else { 215 };
+                let noise = scramble(column, row) % 31;
+                let value = (base + noise).min(255);
+                input.push(value as f32);
+            }
+        }
+
+        let [single0, single1] = on_device(&input, width, height, aaf, max);
+        let bytes = size_of_val(input.as_slice());
+        let smoothed_bytes = sangnom_scratch(width, height);
+
+        let input_buffer = upload_f32(client, &input);
+        let even_output = empty(client, bytes);
+        let odd_output = empty(client, bytes);
+        let even_smoothed = empty(client, smoothed_bytes);
+        let odd_smoothed = empty(client, smoothed_bytes);
+
+        let planes = SangnomBothPlanes {
+            input: plane(&input_buffer, width, height),
+            even_output: plane(&even_output, width, height),
+            odd_output: plane(&odd_output, width, height),
+            even_smoothed: &even_smoothed,
+            odd_smoothed: &odd_smoothed,
+        };
+        sangnom_fields(client, planes, aaf, max).expect("sangnom_fields should succeed");
+
+        let paired0 = read_f32(client, &even_output);
+        let paired1 = read_f32(client, &odd_output);
+        let label0 = format!("{width}x{height} paired offset 0");
+        let label1 = format!("{width}x{height} paired offset 1");
+        assert_same_plane(&paired0, &single0, width, &label0);
+        assert_same_plane(&paired1, &single1, width, &label1);
+
+        let expected0 = reference_sangnom_field(&input, width, height, 0, aaf, max);
+        let expected1 = reference_sangnom_field(&input, width, height, 1, aaf, max);
+        assert_same_plane(&paired0, &expected0, width, &label0);
+        assert_same_plane(&paired1, &expected1, width, &label1);
+    }
 }

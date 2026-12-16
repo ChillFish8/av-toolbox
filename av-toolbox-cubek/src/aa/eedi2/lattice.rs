@@ -3,8 +3,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::{Eedi2Settings, FieldBuffer, FieldPass, GapBuffer};
 use crate::DevicePlane;
-use crate::aa::row_groups;
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::shaders::aa::{
     EEDI2_ASSEMBLE_KERNEL,
     EEDI2_LATTICE_CANDIDATES_KERNEL,
@@ -14,9 +13,8 @@ use crate::shaders::aa::{
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct LatticeCandidatesPush {
-    samples: u32,
-    row_stride: u32,
     width: u32,
+    rows: u32,
     offset: u32,
     peak: f32,
     neutral: f32,
@@ -34,9 +32,8 @@ struct LatticeCandidatesPush {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct LatticeResolvePush {
-    gap_rows: u32,
-    row_stride: u32,
     width: u32,
+    gap_rows: u32,
     offset: u32,
     peak: f32,
     neutral: f32,
@@ -64,17 +61,10 @@ pub(super) fn lattice_candidates(
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
 ) -> Result<(), GpuError> {
-    let samples = pass.gap_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(
-        samples,
-        EEDI2_LATTICE_CANDIDATES_KERNEL.workgroup[0],
-        max_workgroups,
-    );
+    let gap_rows = pass.rows - 1;
     let push = LatticeCandidatesPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
+        rows: gap_rows,
         offset: pass.offset,
         peak: settings.peak,
         neutral: settings.neutral,
@@ -96,13 +86,14 @@ pub(super) fn lattice_candidates(
         pass.gap_range(GapBuffer::Spare),
     ];
 
-    launch_groups(
+    launch_2d(
         client,
         &EEDI2_LATTICE_CANDIDATES_KERNEL,
         &[],
         &push,
         &bindings,
-        groups,
+        pass.width,
+        gap_rows,
     )
 }
 
@@ -112,12 +103,9 @@ pub(super) fn lattice_resolve(
     settings: &Eedi2Settings,
 ) -> Result<(), GpuError> {
     let gap_rows = pass.rows - 1;
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_groups(gap_rows, max_workgroups);
     let push = LatticeResolvePush {
-        gap_rows,
-        row_stride,
         width: pass.width,
+        gap_rows,
         offset: pass.offset,
         peak: settings.peak,
         neutral: settings.neutral,
@@ -133,13 +121,14 @@ pub(super) fn lattice_resolve(
         pass.gap_range(GapBuffer::Rebuilt),
     ];
 
-    launch_groups(
+    launch_2d(
         client,
         &EEDI2_LATTICE_RESOLVE_KERNEL,
         &[],
         &push,
         &bindings,
-        groups,
+        pass.width,
+        gap_rows,
     )
 }
 

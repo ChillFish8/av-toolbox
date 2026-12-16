@@ -105,7 +105,7 @@ pub const EEDI2_ASSEMBLE_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xbe32d0c757716894,
+    source_hash: 0x9f722062a53f5a63,
 };
 
 pub const EEDI2_CLEAN_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
@@ -125,37 +125,12 @@ pub const EEDI2_CLEAN_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 32,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xe696cb6a50910860,
-};
-
-pub const EEDI2_DILATE_KERNEL: KernelEntry = KernelEntry {
-    name: "eedi2_dilate_kernel",
-    #[cfg(feature = "vulkan")]
-    entry: "eedi2::masks::eedi2_dilate_kernel",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/aa/eedi2_dilate_kernel.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "eedi2_masks_eedi2_dilate_kernel",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/aa/eedi2_dilate_kernel.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
-    push_bytes: 20,
-    workgroup: [256, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0xc33ff8b6d51526b0,
+    source_hash: 0x707b00b2b94df4f2,
 };
 
 pub const EEDI2_EDGE_MASK_KERNEL: KernelEntry = KernelEntry {
@@ -175,37 +150,12 @@ pub const EEDI2_EDGE_MASK_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1],
     writable_bindings: 0x00000002,
-    push_bytes: 40,
-    workgroup: [256, 1, 1],
+    push_bytes: 32,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x7a4ff0f493f86723,
-};
-
-pub const EEDI2_ERODE_KERNEL: KernelEntry = KernelEntry {
-    name: "eedi2_erode_kernel",
-    #[cfg(feature = "vulkan")]
-    entry: "eedi2::masks::eedi2_erode_kernel",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/aa/eedi2_erode_kernel.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "eedi2_masks_eedi2_erode_kernel",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/aa/eedi2_erode_kernel.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
-    push_bytes: 20,
-    workgroup: [256, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0xcfc8a89890f1b834,
+    source_hash: 0x1588ace6931b489e,
 };
 
 pub const EEDI2_EXPAND_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
@@ -225,12 +175,12 @@ pub const EEDI2_EXPAND_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 32,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x03223bdab731fb3e,
+    source_hash: 0x95634cdcb3a1d753,
 };
 
 pub const EEDI2_EXPAND_GAPS_KERNEL: KernelEntry = KernelEntry {
@@ -250,12 +200,12 @@ pub const EEDI2_EXPAND_GAPS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 32,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xb08930988bfa6196,
+    source_hash: 0x07d62f9eae1fef84,
 };
 
 pub const EEDI2_FILL_GAPS_KERNEL: KernelEntry = KernelEntry {
@@ -275,12 +225,12 @@ pub const EEDI2_FILL_GAPS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 28,
-    workgroup: [1, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xc7fa71314dd4dfb2,
+    source_hash: 0x330b2549eb169853,
 };
 
 pub const EEDI2_FILL_ROUND_KERNEL: KernelEntry = KernelEntry {
@@ -305,7 +255,7 @@ pub const EEDI2_FILL_ROUND_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x568b8dfd9a254b7c,
+    source_hash: 0x7c1eb33bb24f7ee1,
 };
 
 pub const EEDI2_FILTER_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
@@ -325,12 +275,12 @@ pub const EEDI2_FILTER_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 32,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x707b6c5337c64e6c,
+    source_hash: 0x1cb3fff3b42f118c,
 };
 
 pub const EEDI2_FILTER_GAPS_KERNEL: KernelEntry = KernelEntry {
@@ -350,12 +300,12 @@ pub const EEDI2_FILTER_GAPS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 32,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xd8ac0560ea0a7221,
+    source_hash: 0x8257f5b9cf1f0ddf,
 };
 
 pub const EEDI2_GAP_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
@@ -375,12 +325,12 @@ pub const EEDI2_GAP_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 32,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xb8f82171481fcdf0,
+    source_hash: 0xbd269766f4cb8325,
 };
 
 pub const EEDI2_LATTICE_CANDIDATES_KERNEL: KernelEntry = KernelEntry {
@@ -400,12 +350,12 @@ pub const EEDI2_LATTICE_CANDIDATES_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2, 3, 4],
     writable_bindings: 0x00000018,
-    push_bytes: 60,
-    workgroup: [256, 1, 1],
+    push_bytes: 56,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xfc3a41d9dfdd58f4,
+    source_hash: 0x90188eab500977b5,
 };
 
 pub const EEDI2_LATTICE_RESOLVE_KERNEL: KernelEntry = KernelEntry {
@@ -425,12 +375,12 @@ pub const EEDI2_LATTICE_RESOLVE_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000030,
-    push_bytes: 32,
-    workgroup: [1, 1, 1],
+    push_bytes: 28,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x6d2b22733f1ab756,
+    source_hash: 0xbd3f97abc9d23760,
 };
 
 pub const EEDI2_RAW_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
@@ -450,37 +400,37 @@ pub const EEDI2_RAW_DIRECTIONS_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 44,
-    workgroup: [256, 1, 1],
+    push_bytes: 36,
+    workgroup: [128, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x778131dd370d9931,
+    source_hash: 0xa16b8075904c4ac8,
 };
 
-pub const EEDI2_REMOVE_SMALL_GAPS_KERNEL: KernelEntry = KernelEntry {
-    name: "eedi2_remove_small_gaps_kernel",
+pub const EEDI2_REFINE_EDGES_KERNEL: KernelEntry = KernelEntry {
+    name: "eedi2_refine_edges_kernel",
     #[cfg(feature = "vulkan")]
-    entry: "eedi2::masks::eedi2_remove_small_gaps_kernel",
+    entry: "eedi2::masks::eedi2_refine_edges_kernel",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/aa/eedi2_remove_small_gaps_kernel.spv.zst"),
+    spirv: include_bytes!("../../shaders/aa/eedi2_refine_edges_kernel.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "eedi2_masks_eedi2_remove_small_gaps_kernel",
+    msl_entry: "eedi2_masks_eedi2_refine_edges_kernel",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/aa/eedi2_remove_small_gaps_kernel.msl.zst"),
+    msl: include_bytes!("../../shaders/aa/eedi2_refine_edges_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
     bindings: &[0, 1],
     writable_bindings: 0x00000002,
     push_bytes: 16,
-    workgroup: [256, 1, 1],
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x8d2240c70bef844c,
+    source_hash: 0xad22177289c2fff7,
 };
 
 pub const EEDI3_ASSEMBLE_KERNEL: KernelEntry = KernelEntry {
@@ -1083,6 +1033,31 @@ pub const PSCALE_BLEND_KERNEL: KernelEntry = KernelEntry {
     source_hash: 0x1bbef2286f98ec21,
 };
 
+pub const SANGNOM_CHOOSE_BOTH_KERNEL: KernelEntry = KernelEntry {
+    name: "sangnom_choose_both_kernel",
+    #[cfg(feature = "vulkan")]
+    entry: "sangnom::sangnom_choose_both_kernel",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/aa/sangnom_choose_both_kernel.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "sangnom_sangnom_choose_both_kernel",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/aa/sangnom_choose_both_kernel.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4],
+    writable_bindings: 0x00000018,
+    push_bytes: 16,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xef6302a4cc4aecce,
+};
+
 pub const SANGNOM_CHOOSE_KERNEL: KernelEntry = KernelEntry {
     name: "sangnom_choose_kernel",
     #[cfg(feature = "vulkan")]
@@ -1100,12 +1075,37 @@ pub const SANGNOM_CHOOSE_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 28,
+    push_bytes: 20,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x937d83b5dfa8be73,
+};
+
+pub const SANGNOM_SMOOTH_STRIP_BOTH_KERNEL: KernelEntry = KernelEntry {
+    name: "sangnom_smooth_strip_both_kernel",
+    #[cfg(feature = "vulkan")]
+    entry: "sangnom::sangnom_smooth_strip_both_kernel",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/aa/sangnom_smooth_strip_both_kernel.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "sangnom_sangnom_smooth_strip_both_kernel",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/aa/sangnom_smooth_strip_both_kernel.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000006,
+    push_bytes: 20,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x9501cbc5565c9d6e,
+    source_hash: 0xf6705437085dacee,
 };
 
 pub const SANGNOM_SMOOTH_STRIP_KERNEL: KernelEntry = KernelEntry {
@@ -1130,7 +1130,7 @@ pub const SANGNOM_SMOOTH_STRIP_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x4d950dbba745173b,
+    source_hash: 0x57f4965a527faa5f,
 };
 
 pub const TILED_TRANSPOSE_KERNEL: KernelEntry = KernelEntry {
@@ -1189,9 +1189,7 @@ pub const ALL: &[&KernelEntry] = &[
     &DOUBLE_MCLIP_TURNED_KERNEL,
     &EEDI2_ASSEMBLE_KERNEL,
     &EEDI2_CLEAN_DIRECTIONS_KERNEL,
-    &EEDI2_DILATE_KERNEL,
     &EEDI2_EDGE_MASK_KERNEL,
-    &EEDI2_ERODE_KERNEL,
     &EEDI2_EXPAND_DIRECTIONS_KERNEL,
     &EEDI2_EXPAND_GAPS_KERNEL,
     &EEDI2_FILL_GAPS_KERNEL,
@@ -1202,7 +1200,7 @@ pub const ALL: &[&KernelEntry] = &[
     &EEDI2_LATTICE_CANDIDATES_KERNEL,
     &EEDI2_LATTICE_RESOLVE_KERNEL,
     &EEDI2_RAW_DIRECTIONS_KERNEL,
-    &EEDI2_REMOVE_SMALL_GAPS_KERNEL,
+    &EEDI2_REFINE_EDGES_KERNEL,
     &EEDI3_ASSEMBLE_KERNEL,
     &EEDI3_BACKTRACK_BOTH_KERNEL,
     &EEDI3_BACKTRACK_KERNEL,
@@ -1227,7 +1225,9 @@ pub const ALL: &[&KernelEntry] = &[
     &EEDI3_PERSISTENT_CHECKS_W512_KERNEL,
     &MERGE_FIELDS_KERNEL,
     &PSCALE_BLEND_KERNEL,
+    &SANGNOM_CHOOSE_BOTH_KERNEL,
     &SANGNOM_CHOOSE_KERNEL,
+    &SANGNOM_SMOOTH_STRIP_BOTH_KERNEL,
     &SANGNOM_SMOOTH_STRIP_KERNEL,
     &TILED_TRANSPOSE_KERNEL,
     &TRANSPOSE_KERNEL,

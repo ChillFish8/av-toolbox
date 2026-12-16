@@ -9,9 +9,8 @@ use super::votes::{MapScale, lim};
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct LatticeCandidatesPush {
-    pub samples: u32,
-    pub row_stride: u32,
     pub width: u32,
+    pub rows: u32,
     pub offset: u32,
     pub peak: f32,
     pub neutral: f32,
@@ -29,9 +28,8 @@ pub struct LatticeCandidatesPush {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct LatticeResolvePush {
-    pub gap_rows: u32,
-    pub row_stride: u32,
     pub width: u32,
+    pub gap_rows: u32,
     pub offset: u32,
     pub peak: f32,
     pub neutral: f32,
@@ -475,7 +473,7 @@ fn rebuild(
     Rebuilt { value, direction }
 }
 
-#[spirv(compute(threads(256)))]
+#[spirv(compute(threads(16, 16, 1)))]
 pub fn eedi2_lattice_candidates_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(push_constant)] push: &LatticeCandidatesPush,
@@ -485,13 +483,13 @@ pub fn eedi2_lattice_candidates_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] values: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] candidate_directions: &mut [f32],
 ) {
-    let position = linear_id_2d(gid.x, gid.y, push.row_stride);
-    if position >= push.samples {
+    let column = gid.x;
+    let gap = gid.y;
+    if column >= push.width || gap >= push.rows {
         return;
     }
 
-    let gap = position / push.width;
-    let column = position % push.width;
+    let position = gap * push.width + column;
     let rows = GapRows {
         width: push.width,
         offset: push.offset,
@@ -529,7 +527,20 @@ pub fn eedi2_lattice_candidates_kernel(
     }
 }
 
-#[spirv(compute(threads(1)))]
+#[inline(always)]
+fn needs_left_check(gaps: &[f32], row_start: u32, column: u32, scale: &MapScale) -> bool {
+    let index = (row_start + column) as usize;
+    let direction = unsafe { *gaps.index_unchecked(index) };
+    if direction == scale.peak {
+        return false;
+    }
+
+    let threshold = lim(direction, scale);
+    let right = unsafe { *gaps.index_unchecked(index + 1) };
+    (direction - right).abs() > threshold
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
 #[expect(clippy::too_many_arguments, reason = "SPIR-V entry point binds buffers")]
 pub fn eedi2_lattice_resolve_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
@@ -541,46 +552,57 @@ pub fn eedi2_lattice_resolve_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] used: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
 ) {
-    let gap = linear_id_2d(gid.x, gid.y, push.row_stride);
-    if gap >= push.gap_rows {
+    let column = gid.x;
+    let gap = gid.y;
+    if column >= push.width || gap >= push.gap_rows {
         return;
     }
 
-    let scale = MapScale::new(push.peak, push.neutral, push.unit, push.reduce_quarter);
-    let rows = GapRows {
-        width: push.width,
-        offset: push.offset,
-        gap,
-    };
     let row_start = gap * push.width;
-    let mut previous = push.peak;
+    let index = (row_start + column) as usize;
+    let mut value = unsafe { *values.index_unchecked(index) };
+    let mut new_direction = unsafe { *candidate_directions.index_unchecked(index) };
 
-    let mut column = 0u32;
-    while column < push.width {
-        let index = (row_start + column) as usize;
-        let direction = unsafe { *gaps.index_unchecked(index) };
-        let inside = column >= 1 && column + 1 < push.width;
-        let mut value = unsafe { *values.index_unchecked(index) };
-        let mut new_direction = unsafe { *candidate_directions.index_unchecked(index) };
+    let inside = column >= 1 && column + 1 < push.width;
+    if inside {
+        let scale = MapScale::new(push.peak, push.neutral, push.unit, push.reduce_quarter);
+        if needs_left_check(gaps, row_start, column, &scale) {
+            let mut anchor = column - 1;
+            while anchor >= 1 && needs_left_check(gaps, row_start, anchor, &scale) {
+                anchor -= 1;
+            }
 
-        if inside && direction != push.peak {
-            let threshold = lim(direction, &scale);
-            let right = unsafe { *gaps.index_unchecked(index + 1) };
-            let left_far = (direction - previous).abs() > threshold;
-            let right_far = (direction - right).abs() > threshold;
+            let mut previous =
+                unsafe { *candidate_directions.index_unchecked((row_start + anchor) as usize) };
+            let mut step_col = anchor + 1;
+            while step_col <= column {
+                let step_idx = (row_start + step_col) as usize;
+                let dir_step = unsafe { *gaps.index_unchecked(step_idx) };
+                let threshold = lim(dir_step, &scale);
+                let left_far = (dir_step - previous).abs() > threshold;
 
-            if left_far && right_far {
-                value = rows.vertical(input, column);
-                new_direction = push.neutral;
+                if left_far {
+                    if step_col == column {
+                        let rows = GapRows {
+                            width: push.width,
+                            offset: push.offset,
+                            gap,
+                        };
+                        value = rows.vertical(input, column);
+                        new_direction = push.neutral;
+                    }
+                    previous = push.neutral;
+                } else {
+                    previous = unsafe { *candidate_directions.index_unchecked(step_idx) };
+                }
+                step_col += 1;
             }
         }
+    }
 
-        unsafe {
-            *rebuilt.index_unchecked_mut(index) = value;
-            *used.index_unchecked_mut(index) = new_direction;
-        }
-        previous = new_direction;
-        column += 1;
+    unsafe {
+        *rebuilt.index_unchecked_mut(index) = value;
+        *used.index_unchecked_mut(index) = new_direction;
     }
 }
 

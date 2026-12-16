@@ -10,7 +10,15 @@ use av_toolbox_core::{
     StageInstance,
 };
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_cubek::aa::{SangnomPlanes, sangnom_aaf, sangnom_field, sangnom_max, sangnom_scratch};
+use av_toolbox_cubek::aa::{
+    SangnomBothPlanes,
+    SangnomPlanes,
+    sangnom_aaf,
+    sangnom_field,
+    sangnom_fields,
+    sangnom_max,
+    sangnom_scratch,
+};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
@@ -224,6 +232,26 @@ impl FieldPass for SangnomPass<'_> {
             smoothed: smoothed.gpu_buffer(),
         };
         sangnom_field(self.client, planes, offset, self.aaf, self.max)
+    }
+
+    fn run_both(
+        &self,
+        context: &FrameContext,
+        input: DevicePlane<'_>,
+        even_output: DevicePlane<'_>,
+        odd_output: DevicePlane<'_>,
+    ) -> Result<(), GpuError> {
+        let bytes = sangnom_scratch(input.width(), input.height());
+        let even_smoothed = context.scratch(bytes);
+        let odd_smoothed = context.scratch(bytes);
+        let planes = SangnomBothPlanes {
+            input,
+            even_output,
+            odd_output,
+            even_smoothed: even_smoothed.gpu_buffer(),
+            odd_smoothed: odd_smoothed.gpu_buffer(),
+        };
+        sangnom_fields(self.client, planes, self.aaf, self.max)
     }
 }
 

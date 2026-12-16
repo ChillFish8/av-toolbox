@@ -224,14 +224,6 @@ impl<'a> FieldPass<'a> {
         }
     }
 
-    fn field_samples(&self) -> usize {
-        self.rows as usize * self.width as usize
-    }
-
-    fn gap_samples(&self) -> usize {
-        (self.rows as usize - 1) * self.width as usize
-    }
-
     fn field_range(&self, buffer: FieldBuffer) -> BufferRange<'a> {
         let gpu_buffer = match buffer {
             FieldBuffer::Edges => self.scratch.edges,
@@ -260,11 +252,6 @@ fn run_pass(
     number: u32,
 ) -> Result<(), GpuError> {
     match number {
-        1 => masks::edge_mask(client, pass, settings),
-        2 => masks::erode(client, pass, settings),
-        3 => masks::dilate(client, pass, settings),
-        4 => masks::erode(client, pass, settings),
-        5 => masks::remove_small_gaps(client, pass),
         6 => directions::raw_directions(client, pass, settings),
         7 => directions::filter_directions(client, pass, settings),
         8 => directions::expand_directions(client, pass, settings),
@@ -278,7 +265,7 @@ fn run_pass(
         16 => lattice::lattice_resolve(client, pass, settings),
         17 => directions::filter_gaps(client, pass, settings, GapBuffer::Directions, GapBuffer::Spare),
         18 => directions::expand_gaps(client, pass, settings, GapBuffer::Spare, GapBuffer::Working),
-        _ => panic!("EEDI2's scratch passes are 1 to 18, not {number}"),
+        _ => panic!("EEDI2's scratch passes are 6 to 18, not {number}"),
     }
 }
 
@@ -288,8 +275,14 @@ pub(crate) fn run_passes(
     settings: &Eedi2Settings,
     last_pass: u32,
 ) -> Result<(), GpuError> {
-    for number in 1..=last_pass {
-        run_pass(client, pass, settings, number)?;
+    if last_pass == 1 {
+        masks::edge_mask(client, pass, settings, FieldBuffer::Edges)?;
+    } else {
+        masks::edge_mask(client, pass, settings, FieldBuffer::Working)?;
+        masks::refine_edges(client, pass, settings)?;
+        for number in 6..=last_pass {
+            run_pass(client, pass, settings, number)?;
+        }
     }
     Ok(())
 }

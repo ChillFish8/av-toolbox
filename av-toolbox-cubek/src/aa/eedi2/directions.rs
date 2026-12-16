@@ -2,7 +2,7 @@ use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use super::{Eedi2Settings, FieldBuffer, FieldPass, GapBuffer};
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups};
 use crate::shaders::aa::{
     EEDI2_CLEAN_DIRECTIONS_KERNEL,
     EEDI2_EXPAND_DIRECTIONS_KERNEL,
@@ -13,11 +13,11 @@ use crate::shaders::aa::{
     EEDI2_RAW_DIRECTIONS_KERNEL,
 };
 
+const RAW_TILE_W: u32 = 128;
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct RawDirectionsPush {
-    samples: u32,
-    row_stride: u32,
     width: u32,
     rows: u32,
     offset: u32,
@@ -32,8 +32,6 @@ struct RawDirectionsPush {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct DirectionMapPush {
-    samples: u32,
-    row_stride: u32,
     width: u32,
     rows: u32,
     peak: f32,
@@ -45,8 +43,6 @@ struct DirectionMapPush {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct CleanDirectionsPush {
-    samples: u32,
-    row_stride: u32,
     width: u32,
     rows: u32,
     peak: f32,
@@ -60,13 +56,8 @@ pub(super) fn raw_directions(
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
 ) -> Result<(), GpuError> {
-    let samples = pass.field_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) =
-        row_stride_1d(samples, EEDI2_RAW_DIRECTIONS_KERNEL.workgroup[0], max_workgroups);
+    let groups = [pass.width.div_ceil(RAW_TILE_W), pass.rows, 1];
     let push = RawDirectionsPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
         rows: pass.rows,
         offset: pass.offset,
@@ -98,16 +89,7 @@ pub(super) fn filter_directions(
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
 ) -> Result<(), GpuError> {
-    let samples = pass.field_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(
-        samples,
-        EEDI2_FILTER_DIRECTIONS_KERNEL.workgroup[0],
-        max_workgroups,
-    );
     let push = DirectionMapPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
         rows: pass.rows,
         peak: settings.peak,
@@ -121,13 +103,14 @@ pub(super) fn filter_directions(
         pass.field_range(FieldBuffer::Directions),
     ];
 
-    launch_groups(
+    launch_2d(
         client,
         &EEDI2_FILTER_DIRECTIONS_KERNEL,
         &[],
         &push,
         &bindings,
-        groups,
+        pass.width,
+        pass.rows,
     )
 }
 
@@ -136,16 +119,7 @@ pub(super) fn expand_directions(
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
 ) -> Result<(), GpuError> {
-    let samples = pass.field_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(
-        samples,
-        EEDI2_EXPAND_DIRECTIONS_KERNEL.workgroup[0],
-        max_workgroups,
-    );
     let push = DirectionMapPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
         rows: pass.rows,
         peak: settings.peak,
@@ -159,13 +133,14 @@ pub(super) fn expand_directions(
         pass.field_range(FieldBuffer::Working),
     ];
 
-    launch_groups(
+    launch_2d(
         client,
         &EEDI2_EXPAND_DIRECTIONS_KERNEL,
         &[],
         &push,
         &bindings,
-        groups,
+        pass.width,
+        pass.rows,
     )
 }
 
@@ -174,16 +149,7 @@ pub(super) fn clean_directions(
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
 ) -> Result<(), GpuError> {
-    let samples = pass.field_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(
-        samples,
-        EEDI2_CLEAN_DIRECTIONS_KERNEL.workgroup[0],
-        max_workgroups,
-    );
     let push = CleanDirectionsPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
         rows: pass.rows,
         peak: settings.peak,
@@ -197,13 +163,14 @@ pub(super) fn clean_directions(
         pass.field_range(FieldBuffer::Directions),
     ];
 
-    launch_groups(
+    launch_2d(
         client,
         &EEDI2_CLEAN_DIRECTIONS_KERNEL,
         &[],
         &push,
         &bindings,
-        groups,
+        pass.width,
+        pass.rows,
     )
 }
 
@@ -212,15 +179,10 @@ pub(super) fn gap_directions(
     pass: &FieldPass<'_>,
     settings: &Eedi2Settings,
 ) -> Result<(), GpuError> {
-    let samples = pass.gap_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) =
-        row_stride_1d(samples, EEDI2_GAP_DIRECTIONS_KERNEL.workgroup[0], max_workgroups);
+    let gap_rows = pass.rows - 1;
     let push = DirectionMapPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
-        rows: pass.rows - 1,
+        rows: gap_rows,
         peak: settings.peak,
         neutral: settings.neutral,
         unit: settings.unit,
@@ -232,13 +194,14 @@ pub(super) fn gap_directions(
         pass.gap_range(GapBuffer::Working),
     ];
 
-    launch_groups(
+    launch_2d(
         client,
         &EEDI2_GAP_DIRECTIONS_KERNEL,
         &[],
         &push,
         &bindings,
-        groups,
+        pass.width,
+        gap_rows,
     )
 }
 
@@ -251,14 +214,10 @@ pub(super) fn filter_gaps(
 ) -> Result<(), GpuError> {
     assert_ne!(source, destination, "filter2x cannot filter a gap map in place");
 
-    let samples = pass.gap_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(samples, EEDI2_FILTER_GAPS_KERNEL.workgroup[0], max_workgroups);
+    let gap_rows = pass.rows - 1;
     let push = DirectionMapPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
-        rows: pass.rows - 1,
+        rows: gap_rows,
         peak: settings.peak,
         neutral: settings.neutral,
         unit: settings.unit,
@@ -270,7 +229,15 @@ pub(super) fn filter_gaps(
         pass.gap_range(destination),
     ];
 
-    launch_groups(client, &EEDI2_FILTER_GAPS_KERNEL, &[], &push, &bindings, groups)
+    launch_2d(
+        client,
+        &EEDI2_FILTER_GAPS_KERNEL,
+        &[],
+        &push,
+        &bindings,
+        pass.width,
+        gap_rows,
+    )
 }
 
 pub(super) fn expand_gaps(
@@ -282,14 +249,10 @@ pub(super) fn expand_gaps(
 ) -> Result<(), GpuError> {
     assert_ne!(source, destination, "expand2x cannot expand a gap map in place");
 
-    let samples = pass.gap_samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(samples, EEDI2_EXPAND_GAPS_KERNEL.workgroup[0], max_workgroups);
+    let gap_rows = pass.rows - 1;
     let push = DirectionMapPush {
-        samples: samples as u32,
-        row_stride,
         width: pass.width,
-        rows: pass.rows - 1,
+        rows: gap_rows,
         peak: settings.peak,
         neutral: settings.neutral,
         unit: settings.unit,
@@ -301,5 +264,13 @@ pub(super) fn expand_gaps(
         pass.gap_range(destination),
     ];
 
-    launch_groups(client, &EEDI2_EXPAND_GAPS_KERNEL, &[], &push, &bindings, groups)
+    launch_2d(
+        client,
+        &EEDI2_EXPAND_GAPS_KERNEL,
+        &[],
+        &push,
+        &bindings,
+        pass.width,
+        gap_rows,
+    )
 }

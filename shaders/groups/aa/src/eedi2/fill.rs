@@ -8,9 +8,8 @@ use super::directions::touches_edge;
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct FillGapsPush {
-    pub gap_rows: u32,
-    pub row_stride: u32,
     pub width: u32,
+    pub gap_rows: u32,
     pub peak: f32,
     pub neutral: f32,
     pub eight: f32,
@@ -149,140 +148,55 @@ fn fill_round(difference: i32, quotient: &Quotient, step: u32) -> i32 {
     result
 }
 
+#[inline(always)]
+fn is_missing_gap(source: &[f32], edges: &[f32], width: u32, gap: u32, column: u32, peak: f32) -> bool {
+    let value = unsafe { *source.index_unchecked((gap * width + column) as usize) };
+    value == peak && touches_edge(edges, width, gap, column)
+}
+
 #[derive(Copy, Clone)]
-struct Backing {
-    row: u32,
-    width: u32,
-    exists: bool,
-    peak: f32,
+struct BackingSummary {
     supported: bool,
-    lowest: f32,
-    highest: f32,
-}
-
-impl Backing {
-    #[inline(always)]
-    fn new(row: u32, width: u32, exists: bool, peak: f32) -> Self {
-        Self {
-            row,
-            width,
-            exists,
-            peak,
-            supported: false,
-            lowest: peak,
-            highest: 0.0,
-        }
-    }
-
-    #[inline(always)]
-    fn start(&mut self, source: &[f32], edges: &[f32], column: u32) {
-        self.supported = self.exists;
-        self.lowest = self.peak;
-        self.highest = 0.0;
-        self.take(source, edges, column);
-    }
-
-    #[inline(always)]
-    fn take(&mut self, source: &[f32], edges: &[f32], column: u32) {
-        if self.supported {
-            let value = unsafe { *source.index_unchecked((self.row * self.width + column) as usize) };
-            let on_edge = touches_edge(edges, self.width, self.row, column);
-
-            if value == self.peak || !on_edge {
-                self.supported = false;
-            }
-
-            self.lowest = self.lowest.min(value);
-            self.highest = self.highest.max(value);
-        }
-    }
-
-    #[inline(always)]
-    fn spread(&self) -> f32 {
-        if self.supported {
-            self.highest - self.lowest
-        } else {
-            0.0
-        }
-    }
-}
-
-#[derive(Copy, Clone)]
-struct Run {
-    first: u32,
-    last: u32,
-    back: f32,
-    forward: f32,
-}
-
-#[derive(Copy, Clone)]
-struct FillScale {
-    peak: f32,
-    neutral: f32,
-    eight: f32,
-    reduce_quarter: f32,
+    spread: f32,
 }
 
 #[inline(always)]
-fn fill_run(
-    destination: &mut [f32],
-    row_start: u32,
-    run: &Run,
-    above: &Backing,
-    below: &Backing,
-    scale: &FillScale,
-) {
-    let back_found = run.first >= 1 && run.back != scale.peak;
-    let forward_found = run.forward != scale.peak;
+#[expect(clippy::too_many_arguments, reason = "EEDI2 backing row scan helper")]
+fn scan_backing(
+    source: &[f32],
+    edges: &[f32],
+    width: u32,
+    row: u32,
+    exists: bool,
+    first: u32,
+    last: u32,
+    peak: f32,
+) -> BackingSummary {
+    let mut supported = exists;
+    let mut lowest = peak;
+    let mut highest = 0.0f32;
+    let row_start = row * width;
 
-    if back_found && forward_found {
-        let forward_reach = (run.forward - scale.neutral).abs();
-        let back_reach = (run.back - scale.neutral).abs();
-        let reach = forward_reach.max(back_reach);
-        let quarter_reach = (reach * 0.25).floor();
-        let threshold = quarter_reach
-            .max(scale.eight)
-            .max(above.spread())
-            .max(below.spread());
-        let shifted_reach = (reach * scale.reduce_quarter).floor();
-        let lim = shifted_reach.min(6.0);
-        let length = run.last - run.first;
-        let difference = run.forward - run.back;
+    let mut column = first;
+    while supported && column <= last {
+        let value = unsafe { *source.index_unchecked((row_start + column) as usize) };
+        let on_edge = touches_edge(edges, width, row, column);
 
-        let close = difference.abs() <= threshold;
-        let short = (length - 1) as f32 <= lim;
-        let supported = above.supported || below.supported;
-
-        if close && (short || supported) {
-            let whole_difference = difference as i32;
-            let magnitude = difference.abs() as u32;
-
-            if magnitude == 0 {
-                let mut column = run.first + 1;
-                while column < run.last {
-                    unsafe {
-                        *destination.index_unchecked_mut((row_start + column) as usize) = run.back;
-                    }
-                    column += 1;
-                }
-            } else {
-                let quotient = float_quotient(magnitude, length);
-                let mut column = run.first + 1;
-                while column < run.last {
-                    let step = column - run.first - 1;
-                    let offset = fill_round(whole_difference, &quotient, step);
-                    unsafe {
-                        *destination.index_unchecked_mut((row_start + column) as usize) =
-                            run.back + offset as f32;
-                    }
-                    column += 1;
-                }
-            }
+        if value == peak || !on_edge {
+            supported = false;
+        } else {
+            lowest = lowest.min(value);
+            highest = highest.max(value);
         }
+        column += 1;
     }
+
+    let spread = if supported { highest - lowest } else { 0.0 };
+
+    BackingSummary { supported, spread }
 }
 
-#[spirv(compute(threads(1)))]
+#[spirv(compute(threads(16, 16, 1)))]
 pub fn eedi2_fill_gaps_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(push_constant)] push: &FillGapsPush,
@@ -290,68 +204,94 @@ pub fn eedi2_fill_gaps_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
 ) {
-    let gap = linear_id_2d(gid.x, gid.y, push.row_stride);
-    if gap >= push.gap_rows {
+    let column = gid.x;
+    let gap = gid.y;
+    if column >= push.width || gap >= push.gap_rows {
         return;
     }
 
-    let scale = FillScale {
-        peak: push.peak,
-        neutral: push.neutral,
-        eight: push.eight,
-        reduce_quarter: push.reduce_quarter,
-    };
     let row_start = gap * push.width;
-    let above_exists = gap >= 1;
-    let below_exists = gap + 1 < push.gap_rows;
-    let above_row = gap.max(1) - 1;
-    let below_row = gap + 1;
+    let index = (row_start + column) as usize;
+    let value = unsafe { *source.index_unchecked(index) };
+    let mut result = value;
 
-    let mut above = Backing::new(above_row, push.width, above_exists, push.peak);
-    let mut below = Backing::new(below_row, push.width, below_exists, push.peak);
-    let mut in_run = false;
-    let mut first = 0u32;
-    let mut back = push.peak;
-    let mut previous = push.peak;
-
-    let mut column = 0u32;
-    while column < push.width {
-        let index = (row_start + column) as usize;
-        let value = unsafe { *source.index_unchecked(index) };
-        unsafe {
-            *destination.index_unchecked_mut(index) = value;
+    let interior = column >= 1 && column + 1 < push.width;
+    if interior && value == push.peak && touches_edge(edges, push.width, gap, column) {
+        let mut first = column - 1;
+        while first >= 1 && is_missing_gap(source, edges, push.width, gap, first, push.peak) {
+            first -= 1;
         }
 
-        let on_edge = touches_edge(edges, push.width, gap, column);
-        let missing = value == push.peak && on_edge;
-        let can_start = column >= 1 && column + 1 < push.width;
-
-        if in_run {
-            above.take(source, edges, column);
-            below.take(source, edges, column);
-
-            if !missing {
-                let run = Run {
-                    first,
-                    last: column,
-                    back,
-                    forward: value,
-                };
-                fill_run(destination, row_start, &run, &above, &below, &scale);
-                in_run = false;
+        let back = unsafe { *source.index_unchecked((row_start + first) as usize) };
+        if first >= 1 && back != push.peak {
+            let mut last = column + 1;
+            while last < push.width && is_missing_gap(source, edges, push.width, gap, last, push.peak) {
+                last += 1;
             }
-        } else if missing && can_start {
-            in_run = true;
-            first = column - 1;
-            back = previous;
-            above.start(source, edges, first);
-            above.take(source, edges, column);
-            below.start(source, edges, first);
-            below.take(source, edges, column);
-        }
 
-        previous = value;
-        column += 1;
+            if last < push.width {
+                let forward = unsafe { *source.index_unchecked((row_start + last) as usize) };
+                if forward != push.peak {
+                    let above_exists = gap >= 1;
+                    let below_exists = gap + 1 < push.gap_rows;
+                    let above_row = gap.max(1) - 1;
+                    let below_row = gap + 1;
+
+                    let above = scan_backing(
+                        source,
+                        edges,
+                        push.width,
+                        above_row,
+                        above_exists,
+                        first,
+                        last,
+                        push.peak,
+                    );
+                    let below = scan_backing(
+                        source,
+                        edges,
+                        push.width,
+                        below_row,
+                        below_exists,
+                        first,
+                        last,
+                        push.peak,
+                    );
+
+                    let forward_reach = (forward - push.neutral).abs();
+                    let back_reach = (back - push.neutral).abs();
+                    let reach = forward_reach.max(back_reach);
+                    let quarter_reach = (reach * 0.25).floor();
+                    let threshold = quarter_reach.max(push.eight).max(above.spread).max(below.spread);
+                    let shifted_reach = (reach * push.reduce_quarter).floor();
+                    let lim = shifted_reach.min(6.0);
+                    let length = last - first;
+                    let difference = forward - back;
+
+                    let close = difference.abs() <= threshold;
+                    let short = (length - 1) as f32 <= lim;
+                    let supported = above.supported || below.supported;
+
+                    if close && (short || supported) {
+                        let whole_difference = difference as i32;
+                        let magnitude = difference.abs() as u32;
+
+                        if magnitude == 0 {
+                            result = back;
+                        } else {
+                            let quotient = float_quotient(magnitude, length);
+                            let step = column - first - 1;
+                            let offset = fill_round(whole_difference, &quotient, step);
+                            result = back + offset as f32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        *destination.index_unchecked_mut(index) = result;
     }
 }
 
