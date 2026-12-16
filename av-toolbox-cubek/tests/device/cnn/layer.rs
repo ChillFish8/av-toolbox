@@ -11,7 +11,6 @@ use av_toolbox_cubek::cnn::{
     Region,
     run_candidate,
     run_layer,
-    supports_coop_mat_16,
 };
 use av_toolbox_cubek::testing::{fresh_tune_config, reference_layer, synthetic_layer};
 use av_toolbox_gpu::{BuildContext, BuildTask, GpuBuffer, GpuClient};
@@ -74,7 +73,7 @@ impl BuildTask for CandidateTask {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        if self.candidate == Candidate::CoopMat16x16 && !supports_coop_mat_16(client) {
+        if !self.candidate.is_supported(client, self.precision) {
             return None;
         }
 
@@ -185,7 +184,10 @@ fn every_f16_candidate_matches_reference_including_winograd_and_coop_mat() {
         (Candidate::TiledGemm64x64, false, 3e-3),
         (Candidate::Direct3x3, false, 3e-3),
         (Candidate::Winograd, true, 1.5e-2),
+        (Candidate::WinogradCoop, true, 1.5e-2),
         (Candidate::CoopMat16x16, false, 3e-3),
+        (Candidate::CoopMat64x64, false, 3e-3),
+        (Candidate::CoopMat128x64, false, 3e-3),
     ];
 
     for (candidate, winograd, bound) in candidates {

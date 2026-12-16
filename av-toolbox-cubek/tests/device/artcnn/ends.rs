@@ -167,3 +167,119 @@ fn last_layer_and_padded_shuffle_match_reference() {
         );
     }
 }
+
+#[test]
+fn last_layer_multi_pass_and_scalar_fallback() {
+    struct Task {
+        features: u32,
+        precision: Precision,
+    }
+
+    impl BuildTask for Task {
+        type Output = (f64, f64);
+
+        fn run(self, build: &BuildContext) -> Self::Output {
+            let client = build.client();
+            let features = self.features;
+            let weights = synthetic_weights(features, 1, 7);
+            let network = Network::upload(client, &weights, self.precision).expect("valid weights");
+            let width = 11;
+            let height = 9;
+            let peak = 255.0f32;
+            let region = Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+
+            let input_unit = textured(width, height);
+            let input_scaled: Vec<f32> = input_unit.iter().map(|v| v * peak).collect();
+            let input_buf = upload_f32(client, &input_scaled);
+            let first_out = empty(
+                client,
+                (width * height * features) as usize * self.precision.bytes(),
+            );
+
+            first_layer(
+                client,
+                &network,
+                plane(&input_buf, width, height),
+                peak,
+                region,
+                &first_out,
+            )
+            .expect("first_layer launches");
+            client.sync().expect("first_layer finishes");
+
+            let actual_first = read_maps(
+                client,
+                &first_out,
+                (width * height * features) as usize,
+                self.precision,
+            );
+            let input_f64: Vec<f64> = input_unit.iter().map(|v| f64::from(*v)).collect();
+            let expected_first = reference_conv3x3(&input_f64, width, height, &weights.layers[0]);
+            let err_first = actual_first
+                .iter()
+                .zip(&expected_first)
+                .map(|(a, e)| (f64::from(*a) - *e).abs())
+                .fold(0.0f64, f64::max);
+
+            let count = (width * height * features) as usize;
+            let last_vals: Vec<f32> = (0..count).map(|i| ((i as f32 * 0.11).sin()) * 0.4).collect();
+            let last_in = upload_maps(client, &last_vals, self.precision);
+            let last_out = empty(client, (width * height * 4) as usize * size_of::<f32>());
+
+            last_layer(
+                client,
+                &network,
+                &last_in,
+                region,
+                region,
+                peak,
+                false,
+                plane(&last_out, width * 2, height * 2),
+            )
+            .expect("last_layer launches");
+            client.sync().expect("last_layer finishes");
+
+            let actual_last = read_f32(client, &last_out);
+            let last_f64: Vec<f64> = last_vals
+                .iter()
+                .map(|v| match self.precision {
+                    Precision::F16 => f64::from(half::f16::from_f32(*v).to_f32()),
+                    Precision::F32 => f64::from(*v),
+                })
+                .collect();
+            let last_w = weights.layers.last().expect("has last layer");
+            let conv = reference_conv3x3(&last_f64, width, height, last_w);
+            let expected_last: Vec<f64> = reference_depth_to_space(&conv, width, height)
+                .into_iter()
+                .map(|v| v.clamp(0.0, 1.0) * f64::from(peak))
+                .collect();
+            let err_last = actual_last
+                .iter()
+                .zip(&expected_last)
+                .map(|(a, e)| (f64::from(*a) - *e).abs())
+                .fold(0.0f64, f64::max);
+
+            (err_first, err_last)
+        }
+    }
+
+    for features in [96u32, 12u32] {
+        let (err_first, err_last) = backend().build(Task {
+            features,
+            precision: Precision::F16,
+        });
+        assert!(
+            err_first <= 2e-3,
+            "features={features} f16 first_layer error {err_first:e}"
+        );
+        assert!(
+            err_last <= 2e-1,
+            "features={features} f16 last_layer error {err_last:e}"
+        );
+    }
+}

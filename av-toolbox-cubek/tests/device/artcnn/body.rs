@@ -12,7 +12,6 @@ use av_toolbox_cubek::artcnn::{
     run_region,
     run_region_with_candidate,
     scratch_sizes,
-    supports_coop_mat_16,
 };
 use av_toolbox_cubek::cnn::ConvLayer;
 use av_toolbox_cubek::testing::{GOLDEN_R8F64, golden_input, reference_artcnn};
@@ -56,10 +55,8 @@ impl BuildTask for GoldenTask {
 
     fn run(self, build: &BuildContext) -> Self::Output {
         let client = build.client();
-        if matches!(
-            self.candidate,
-            Some(Candidate::CoopMat16x16 | Candidate::CoopMat64x64 | Candidate::WinogradCoop)
-        ) && !supports_coop_mat_16(client)
+        if let Some(candidate) = self.candidate
+            && !candidate.is_supported(client, self.precision)
         {
             return None;
         }
@@ -146,6 +143,7 @@ fn r8f64_matches_onnx_golden_in_f16_across_candidates() {
         (Candidate::WinogradCoop, 5e-3),
         (Candidate::CoopMat16x16, 2e-3),
         (Candidate::CoopMat64x64, 2e-3),
+        (Candidate::CoopMat128x64, 2e-3),
     ] {
         let maybe_error = backend().build(GoldenTask {
             precision: Precision::F16,
@@ -242,18 +240,20 @@ impl BuildTask for NonMultipleGridTask {
         client.sync().expect("baseline syncs");
         let baseline = read_f16(&baseline_buf);
 
-        let mut candidates = vec![
+        let candidates = [
             (Candidate::TiledGemm32x64, 5e-3),
             (Candidate::TiledGemm64x64, 5e-3),
             (Candidate::Winograd, 2e-2),
+            (Candidate::CoopMat16x16, 5e-3),
+            (Candidate::CoopMat64x64, 5e-3),
+            (Candidate::CoopMat128x64, 5e-3),
+            (Candidate::WinogradCoop, 2e-2),
         ];
-        if supports_coop_mat_16(client) {
-            candidates.push((Candidate::CoopMat16x16, 5e-3));
-            candidates.push((Candidate::CoopMat64x64, 5e-3));
-            candidates.push((Candidate::WinogradCoop, 2e-2));
-        }
 
         for (candidate, bound) in candidates {
+            if !candidate.is_supported(client, Precision::F16) {
+                continue;
+            }
             let out_buf = empty(client, out_bytes);
             let conv = BodyConvolution {
                 output: &out_buf,

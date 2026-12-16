@@ -3,7 +3,7 @@ use bytemuck::{Pod, Zeroable};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::kernels::epilogue_flags;
-use super::kernels::{BodyConvolution, Candidate, run_candidate};
+use super::kernels::{BodyConvolution, Candidate, run_candidate_with_scratch};
 use super::tune::{CnnPlan, Epilogue};
 use crate::cnn::{ConvLayer, PADDED_CHANNELS, PaddedLastLayer, Precision, Region};
 use crate::dispatch::{launch_groups, row_stride_1d};
@@ -231,7 +231,12 @@ pub fn run_layer(
 ) -> Result<LayerRun, CnnError> {
     let convolution = BodyConvolution::of_conv(layer, maps.input, maps.output, region, finish);
     let candidate = plan.choose(client, &convolution, epilogue)?;
-    run_candidate(client, candidate, &convolution)?;
+    let scratch = if candidate == Candidate::WinogradCoop {
+        Some(plan.winograd_scratch(client, &convolution)?)
+    } else {
+        None
+    };
+    run_candidate_with_scratch(client, candidate, &convolution, scratch.as_ref())?;
 
     Ok(LayerRun { candidate })
 }

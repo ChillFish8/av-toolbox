@@ -130,7 +130,20 @@ pub(crate) fn coop_igemm_64x64_entry(client: &GpuClient) -> Option<&'static Kern
     }
 }
 
-/// Selects the cooperative-matrix Winograd shader entry for `client`, if supported.
+/// Selects the cooperative-matrix 128x64 implicit-GEMM shader entry for `client`, if supported.
+#[cfg(feature = "vulkan")]
+pub(crate) fn coop_igemm_128x64_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
+    if !supports_coop_mat_16(client) {
+        return None;
+    }
+
+    match coop_mat_subgroup_width(client) {
+        Some(32) => Some(&shaders::CNN_COOP_IGEMM_128X64_W32_F16),
+        _ => None,
+    }
+}
+
+/// Selects the cooperative-matrix Winograd batched GEMM shader entry for `client`, if supported.
 #[cfg(feature = "vulkan")]
 pub(crate) fn winograd_coop_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
     if !supports_coop_mat_16(client) {
@@ -138,8 +151,8 @@ pub(crate) fn winograd_coop_entry(client: &GpuClient) -> Option<&'static KernelE
     }
 
     match coop_mat_subgroup_width(client) {
-        Some(32) => Some(&shaders::CNN_WINOGRAD_COOP_W32_F16),
-        Some(64) => Some(&shaders::CNN_WINOGRAD_COOP_W64_F16),
+        Some(32) => Some(&shaders::CNN_WINOGRAD_GEMM_64X64_W32_F16),
+        Some(64) => Some(&shaders::CNN_WINOGRAD_GEMM_64X64_W64_F16),
         _ => None,
     }
 }

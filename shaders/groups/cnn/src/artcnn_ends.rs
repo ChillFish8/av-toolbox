@@ -1,11 +1,21 @@
 use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
-use spirv_std::glam::UVec3;
+use spirv_std::float::f16x2_to_vec2;
+use spirv_std::glam::{UVec3, UVec4, Vec2};
 use spirv_std::spirv;
 
 use crate::Sample;
 
-const FIRST_TILE: usize = 16;
-const FIRST_HALO: usize = FIRST_TILE + 2;
+const FIRST_TILE_W: usize = 16;
+const FIRST_TILE_H: usize = 4;
+const FIRST_HALO_W: usize = FIRST_TILE_W + 2;
+const FIRST_HALO_H: usize = FIRST_TILE_H + 2;
+
+const LAST_TILE: usize = 8;
+const LAST_HALO: usize = LAST_TILE + 2;
+const LAST_HALO_PIXELS: usize = LAST_HALO * LAST_HALO;
+const LAST_K_CHUNK_F16: usize = 32;
+const LAST_K_CHUNK_F32: usize = 16;
+const LAST_K_CHUNK_V4: usize = 8;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -82,6 +92,23 @@ fn write_doubled(
 }
 
 #[inline(always)]
+fn dot_f16x8(in0: Vec2, in1: Vec2, in2: Vec2, in3: Vec2, weights: UVec4) -> f32 {
+    let w0 = f16x2_to_vec2(weights.x);
+    let w1 = f16x2_to_vec2(weights.y);
+    let w2 = f16x2_to_vec2(weights.z);
+    let w3 = f16x2_to_vec2(weights.w);
+
+    in0.x * w0.x
+        + in0.y * w0.y
+        + in1.x * w1.x
+        + in1.y * w1.y
+        + in2.x * w2.x
+        + in2.y * w2.y
+        + in3.x * w3.x
+        + in3.y * w3.y
+}
+
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "tiled first-layer helper takes built-ins, buffers and workgroup halo"
@@ -94,18 +121,14 @@ fn first_layer_impl<S: Sample>(
     weights: &[S],
     bias: &[S],
     output: &mut [S],
-    shared_in: &mut [f32; FIRST_HALO * FIRST_HALO],
+    shared_in: &mut [f32; FIRST_HALO_W * FIRST_HALO_H],
 ) {
-    let tile_col_base = (wg_id.x * (FIRST_TILE as u32)) as i32;
-    let tile_row_base = (wg_id.y * (FIRST_TILE as u32)) as i32;
-    let tid = lid.y * (FIRST_TILE as u32) + lid.x;
-
-    let mut load_idx = tid;
-    while load_idx < (FIRST_HALO * FIRST_HALO) as u32 {
-        let local_row = (load_idx / (FIRST_HALO as u32)) as i32;
-        let local_col = (load_idx % (FIRST_HALO as u32)) as i32;
-        let src_row = tile_row_base + local_row - 1;
-        let src_col = tile_col_base + local_col - 1;
+    let tid = lid.y * 64 + lid.x;
+    if tid < (FIRST_HALO_W * FIRST_HALO_H) as u32 {
+        let local_row = (tid / (FIRST_HALO_W as u32)) as i32;
+        let local_col = (tid % (FIRST_HALO_W as u32)) as i32;
+        let src_row = (wg_id.y * (FIRST_TILE_H as u32)) as i32 + local_row - 1;
+        let src_col = (wg_id.x * (FIRST_TILE_W as u32)) as i32 + local_col - 1;
         let inside = src_col >= 0
             && src_row >= 0
             && src_col < push.region_width as i32
@@ -118,143 +141,177 @@ fn first_layer_impl<S: Sample>(
         } else {
             0.0f32
         };
-        shared_in[load_idx as usize] = value;
-        load_idx += 256;
+        shared_in[tid as usize] = value;
     }
 
     workgroup_memory_barrier_with_group_sync();
 
-    let column = wg_id.x * (FIRST_TILE as u32) + lid.x;
-    let row = wg_id.y * (FIRST_TILE as u32) + lid.y;
-    if column >= push.region_width || row >= push.region_height {
+    let channel = wg_id.z * 64 + lid.x;
+    let row = wg_id.y * (FIRST_TILE_H as u32) + lid.y;
+    if channel >= push.features || row >= push.region_height {
         return;
     }
 
+    let w_base = (channel * 9) as usize;
+    let bias_val = unsafe { bias.index_unchecked(channel as usize).to_f32() };
+    let w0 = unsafe { weights.index_unchecked(w_base).to_f32() };
+    let w1 = unsafe { weights.index_unchecked(w_base + 1).to_f32() };
+    let w2 = unsafe { weights.index_unchecked(w_base + 2).to_f32() };
+    let w3 = unsafe { weights.index_unchecked(w_base + 3).to_f32() };
+    let w4 = unsafe { weights.index_unchecked(w_base + 4).to_f32() };
+    let w5 = unsafe { weights.index_unchecked(w_base + 5).to_f32() };
+    let w6 = unsafe { weights.index_unchecked(w_base + 6).to_f32() };
+    let w7 = unsafe { weights.index_unchecked(w_base + 7).to_f32() };
+    let w8 = unsafe { weights.index_unchecked(w_base + 8).to_f32() };
+
     let base_row = lid.y as usize;
-    let base_col = lid.x as usize;
-    let tap0 = shared_in[base_row * FIRST_HALO + base_col];
-    let tap1 = shared_in[base_row * FIRST_HALO + base_col + 1];
-    let tap2 = shared_in[base_row * FIRST_HALO + base_col + 2];
-    let tap3 = shared_in[(base_row + 1) * FIRST_HALO + base_col];
-    let tap4 = shared_in[(base_row + 1) * FIRST_HALO + base_col + 1];
-    let tap5 = shared_in[(base_row + 1) * FIRST_HALO + base_col + 2];
-    let tap6 = shared_in[(base_row + 2) * FIRST_HALO + base_col];
-    let tap7 = shared_in[(base_row + 2) * FIRST_HALO + base_col + 1];
-    let tap8 = shared_in[(base_row + 2) * FIRST_HALO + base_col + 2];
+    let row0 = base_row * FIRST_HALO_W;
+    let row1 = (base_row + 1) * FIRST_HALO_W;
+    let row2 = (base_row + 2) * FIRST_HALO_W;
+    let col_base = wg_id.x * (FIRST_TILE_W as u32);
+    let row_out_base = row * push.region_width;
 
-    let out_base = (row * push.region_width + column) * push.features;
-    for channel in 0..push.features {
-        let w_base = (channel * 9) as usize;
-        let mut sum = unsafe { bias.index_unchecked(channel as usize).to_f32() };
-        sum += unsafe { weights.index_unchecked(w_base).to_f32() } * tap0;
-        sum += unsafe { weights.index_unchecked(w_base + 1).to_f32() } * tap1;
-        sum += unsafe { weights.index_unchecked(w_base + 2).to_f32() } * tap2;
-        sum += unsafe { weights.index_unchecked(w_base + 3).to_f32() } * tap3;
-        sum += unsafe { weights.index_unchecked(w_base + 4).to_f32() } * tap4;
-        sum += unsafe { weights.index_unchecked(w_base + 5).to_f32() } * tap5;
-        sum += unsafe { weights.index_unchecked(w_base + 6).to_f32() } * tap6;
-        sum += unsafe { weights.index_unchecked(w_base + 7).to_f32() } * tap7;
-        sum += unsafe { weights.index_unchecked(w_base + 8).to_f32() } * tap8;
+    for dx in 0..(FIRST_TILE_W as u32) {
+        let column = col_base + dx;
+        if column < push.region_width {
+            let col = dx as usize;
+            let mut sum = bias_val;
+            sum += w0 * shared_in[row0 + col];
+            sum += w1 * shared_in[row0 + col + 1];
+            sum += w2 * shared_in[row0 + col + 2];
+            sum += w3 * shared_in[row1 + col];
+            sum += w4 * shared_in[row1 + col + 1];
+            sum += w5 * shared_in[row1 + col + 2];
+            sum += w6 * shared_in[row2 + col];
+            sum += w7 * shared_in[row2 + col + 1];
+            sum += w8 * shared_in[row2 + col + 2];
 
-        unsafe {
-            *output.index_unchecked_mut((out_base + channel) as usize) = S::from_f32(sum);
+            let out_idx = ((row_out_base + column) * push.features + channel) as usize;
+            unsafe {
+                *output.index_unchecked_mut(out_idx) = S::from_f32(sum);
+            }
         }
     }
 }
 
 #[inline(always)]
-fn last_layer_impl<S: Sample>(
-    gid: UVec3,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "LDS-tiled last-layer helper takes built-ins, buffers and shared tiles"
+)]
+fn last_layer_impl<S: Sample, const K_CHUNK: usize, const IN_LEN: usize>(
+    lid: UVec3,
+    wg_id: UVec3,
     push: &LastLayerPush,
     input: &[S],
     weights: &[S],
     bias: &[S],
     output: &mut [f32],
+    shared_in: &mut [S; IN_LEN],
+    shared_red: &mut [f32; 64 * 4 * 4],
 ) {
-    let cx = gid.x;
-    let cy = gid.y;
-    if cx >= push.core_width || cy >= push.core_height {
-        return;
-    }
-
-    let plane_column = push.core_x + cx;
-    let plane_row = push.core_y + cy;
-    let column = (plane_column - push.region_x) as i32;
-    let row = (plane_row - push.region_y) as i32;
+    let tid = lid.x;
+    let px = tid / 4;
+    let sub = tid % 4;
+    let local_y = px / (LAST_TILE as u32);
+    let local_x = px % (LAST_TILE as u32);
+    let tile_col_base = (push.core_x - push.region_x + wg_id.x * (LAST_TILE as u32)) as i32;
+    let tile_row_base = (push.core_y - push.region_y + wg_id.y * (LAST_TILE as u32)) as i32;
     let width = push.region_width as i32;
     let height = push.region_height as i32;
     let features = push.features;
+    let k_slice = (K_CHUNK / 4) as u32;
 
-    let mut acc0 = unsafe { bias.index_unchecked(0).to_f32() };
-    let mut acc1 = unsafe { bias.index_unchecked(1).to_f32() };
-    let mut acc2 = unsafe { bias.index_unchecked(2).to_f32() };
-    let mut acc3 = unsafe { bias.index_unchecked(3).to_f32() };
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
 
-    for tap in 0..9u32 {
-        let source_column = column + (tap % 3) as i32 - 1;
-        let source_row = row + (tap / 3) as i32 - 1;
-        let inside = source_column >= 0 && source_row >= 0 && source_column < width && source_row < height;
+    let mut k_base = 0u32;
+    while k_base < features {
+        let mut load_idx = tid;
+        while load_idx < (LAST_HALO_PIXELS * K_CHUNK) as u32 {
+            let hp = load_idx / (K_CHUNK as u32);
+            let k_off = load_idx % (K_CHUNK as u32);
+            let hy = hp / (LAST_HALO as u32);
+            let hx = hp % (LAST_HALO as u32);
+            let src_r = tile_row_base + hy as i32 - 1;
+            let src_c = tile_col_base + hx as i32 - 1;
+            let in_ch = k_base + k_off;
+            let inside = src_r >= 0 && src_c >= 0 && src_r < height && src_c < width && in_ch < features;
+            let val = if inside {
+                let idx = ((src_r as u32 * push.region_width + src_c as u32) * features + in_ch) as usize;
+                unsafe { *input.index_unchecked(idx) }
+            } else {
+                S::from_f32(0.0)
+            };
+            shared_in[load_idx as usize] = val;
+            load_idx += 256;
+        }
 
-        if inside {
-            let source = (source_row as u32 * push.region_width + source_column as u32) * features;
+        workgroup_memory_barrier_with_group_sync();
+
+        for tap in 0..9u32 {
+            let ty = tap / 3;
+            let tx = tap % 3;
+            let in_base = ((local_y + ty) * (LAST_HALO as u32) + (local_x + tx)) * (K_CHUNK as u32);
             let w0_base = tap * features;
             let w1_base = (9 + tap) * features;
             let w2_base = (18 + tap) * features;
             let w3_base = (27 + tap) * features;
 
-            for feature in 0..features {
-                let value = unsafe { input.index_unchecked((source + feature) as usize).to_f32() };
-                acc0 += unsafe { weights.index_unchecked((w0_base + feature) as usize).to_f32() } * value;
-                acc1 += unsafe { weights.index_unchecked((w1_base + feature) as usize).to_f32() } * value;
-                acc2 += unsafe { weights.index_unchecked((w2_base + feature) as usize).to_f32() } * value;
-                acc3 += unsafe { weights.index_unchecked((w3_base + feature) as usize).to_f32() } * value;
+            for dk in 0..k_slice {
+                let k_local = sub * k_slice + dk;
+                let in_ch = k_base + k_local;
+                if in_ch < features {
+                    let value = shared_in[(in_base + k_local) as usize].to_f32();
+                    acc0 += unsafe { weights.index_unchecked((w0_base + in_ch) as usize).to_f32() } * value;
+                    acc1 += unsafe { weights.index_unchecked((w1_base + in_ch) as usize).to_f32() } * value;
+                    acc2 += unsafe { weights.index_unchecked((w2_base + in_ch) as usize).to_f32() } * value;
+                    acc3 += unsafe { weights.index_unchecked((w3_base + in_ch) as usize).to_f32() } * value;
+                }
             }
+        }
+
+        k_base += K_CHUNK as u32;
+        if k_base < features {
+            workgroup_memory_barrier_with_group_sync();
         }
     }
 
-    write_doubled(
-        output,
-        push.output_width,
-        plane_column,
-        plane_row,
-        0,
-        acc0,
-        push.peak,
-        push.rounded,
-    );
-    write_doubled(
-        output,
-        push.output_width,
-        plane_column,
-        plane_row,
-        1,
-        acc1,
-        push.peak,
-        push.rounded,
-    );
-    write_doubled(
-        output,
-        push.output_width,
-        plane_column,
-        plane_row,
-        2,
-        acc2,
-        push.peak,
-        push.rounded,
-    );
-    write_doubled(
-        output,
-        push.output_width,
-        plane_column,
-        plane_row,
-        3,
-        acc3,
-        push.peak,
-        push.rounded,
-    );
+    let red_base = (px * 16 + sub * 4) as usize;
+    shared_red[red_base] = acc0;
+    shared_red[red_base + 1] = acc1;
+    shared_red[red_base + 2] = acc2;
+    shared_red[red_base + 3] = acc3;
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let cx = wg_id.x * (LAST_TILE as u32) + local_x;
+    let cy = wg_id.y * (LAST_TILE as u32) + local_y;
+    if cx < push.core_width && cy < push.core_height {
+        let oc = sub;
+        let px_base = (px * 16 + oc) as usize;
+        let total = unsafe { bias.index_unchecked(oc as usize).to_f32() }
+            + shared_red[px_base]
+            + shared_red[px_base + 4]
+            + shared_red[px_base + 8]
+            + shared_red[px_base + 12];
+
+        write_doubled(
+            output,
+            push.output_width,
+            push.core_x + cx,
+            push.core_y + cy,
+            oc,
+            total,
+            push.peak,
+            push.rounded,
+        );
+    }
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
+#[spirv(compute(threads(64, 4, 1)))]
 #[expect(
     clippy::too_many_arguments,
     reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
@@ -267,12 +324,12 @@ pub fn artcnn_first_layer_f32(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] weights: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] bias: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] output: &mut [f32],
-    #[spirv(workgroup)] shared_in: &mut [f32; FIRST_HALO * FIRST_HALO],
+    #[spirv(workgroup)] shared_in: &mut [f32; FIRST_HALO_W * FIRST_HALO_H],
 ) {
     first_layer_impl(lid, wg_id, push, input, weights, bias, output, shared_in);
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
+#[spirv(compute(threads(64, 4, 1)))]
 #[expect(
     clippy::too_many_arguments,
     reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
@@ -285,33 +342,185 @@ pub fn artcnn_first_layer_f16(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] weights: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] bias: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] output: &mut [f16],
-    #[spirv(workgroup)] shared_in: &mut [f32; FIRST_HALO * FIRST_HALO],
+    #[spirv(workgroup)] shared_in: &mut [f32; FIRST_HALO_W * FIRST_HALO_H],
 ) {
     first_layer_impl(lid, wg_id, push, input, weights, bias, output, shared_in);
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
+#[spirv(compute(threads(256, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
+)]
 pub fn artcnn_last_layer_f32(
-    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(push_constant)] push: &LastLayerPush,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] weights: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] bias: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] output: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [f32; LAST_HALO_PIXELS * LAST_K_CHUNK_F32],
+    #[spirv(workgroup)] shared_red: &mut [f32; 64 * 4 * 4],
 ) {
-    last_layer_impl(gid, push, input, weights, bias, output);
+    last_layer_impl::<f32, LAST_K_CHUNK_F32, { LAST_HALO_PIXELS * LAST_K_CHUNK_F32 }>(
+        lid, wg_id, push, input, weights, bias, output, shared_in, shared_red,
+    );
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
+#[spirv(compute(threads(256, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
+)]
 pub fn artcnn_last_layer_f16(
-    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(push_constant)] push: &LastLayerPush,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] weights: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] bias: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] output: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [f16; LAST_HALO_PIXELS * LAST_K_CHUNK_F16],
+    #[spirv(workgroup)] shared_red: &mut [f32; 64 * 4 * 4],
 ) {
-    last_layer_impl(gid, push, input, weights, bias, output);
+    last_layer_impl::<f16, LAST_K_CHUNK_F16, { LAST_HALO_PIXELS * LAST_K_CHUNK_F16 }>(
+        lid, wg_id, push, input, weights, bias, output, shared_in, shared_red,
+    );
+}
+
+#[spirv(compute(threads(256, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
+)]
+pub fn artcnn_last_layer_vec4_f16(
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(push_constant)] push: &LastLayerPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[UVec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] weights: &[UVec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] bias: &[f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] output: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [UVec4; LAST_HALO_PIXELS * LAST_K_CHUNK_V4],
+    #[spirv(workgroup)] shared_w: &mut [UVec4; 36 * LAST_K_CHUNK_V4],
+    #[spirv(workgroup)] shared_red: &mut [f32; 64 * 4 * 4],
+) {
+    let tid = lid.x;
+    let px = tid / 4;
+    let sub = tid % 4;
+    let local_y = px / (LAST_TILE as u32);
+    let local_x = px % (LAST_TILE as u32);
+    let tile_col_base = (push.core_x - push.region_x + wg_id.x * (LAST_TILE as u32)) as i32;
+    let tile_row_base = (push.core_y - push.region_y + wg_id.y * (LAST_TILE as u32)) as i32;
+    let width = push.region_width as i32;
+    let height = push.region_height as i32;
+    let features_v4 = push.features / 8;
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+
+    let mut k_base_v4 = 0u32;
+    while k_base_v4 < features_v4 {
+        let mut load_idx = tid;
+        while load_idx < (LAST_HALO_PIXELS * LAST_K_CHUNK_V4) as u32 {
+            let hp = load_idx / (LAST_K_CHUNK_V4 as u32);
+            let cv = load_idx % (LAST_K_CHUNK_V4 as u32);
+            let hy = hp / (LAST_HALO as u32);
+            let hx = hp % (LAST_HALO as u32);
+            let src_r = tile_row_base + hy as i32 - 1;
+            let src_c = tile_col_base + hx as i32 - 1;
+            let ch_v4 = k_base_v4 + cv;
+            let inside = src_r >= 0 && src_c >= 0 && src_r < height && src_c < width && ch_v4 < features_v4;
+            let val = if inside {
+                let idx = ((src_r as u32 * push.region_width + src_c as u32) * features_v4 + ch_v4) as usize;
+                unsafe { *input.index_unchecked(idx) }
+            } else {
+                UVec4::ZERO
+            };
+            shared_in[load_idx as usize] = val;
+            load_idx += 256;
+        }
+
+        let mut w_idx = tid;
+        while w_idx < (36 * LAST_K_CHUNK_V4) as u32 {
+            let w_row = w_idx / (LAST_K_CHUNK_V4 as u32);
+            let cv = w_idx % (LAST_K_CHUNK_V4 as u32);
+            let ch_v4 = k_base_v4 + cv;
+            let val = if ch_v4 < features_v4 {
+                let idx = (w_row * features_v4 + ch_v4) as usize;
+                unsafe { *weights.index_unchecked(idx) }
+            } else {
+                UVec4::ZERO
+            };
+            shared_w[w_idx as usize] = val;
+            w_idx += 256;
+        }
+
+        workgroup_memory_barrier_with_group_sync();
+
+        for tap in 0..9u32 {
+            let ty = tap / 3;
+            let tx = tap % 3;
+            let in_base = ((local_y + ty) * (LAST_HALO as u32) + (local_x + tx)) * (LAST_K_CHUNK_V4 as u32);
+            let w0_base = tap * (LAST_K_CHUNK_V4 as u32);
+            let w1_base = (9 + tap) * (LAST_K_CHUNK_V4 as u32);
+            let w2_base = (18 + tap) * (LAST_K_CHUNK_V4 as u32);
+            let w3_base = (27 + tap) * (LAST_K_CHUNK_V4 as u32);
+
+            for c_off in 0..2u32 {
+                let cv = sub * 2 + c_off;
+                let in_v4 = shared_in[(in_base + cv) as usize];
+                let in0 = f16x2_to_vec2(in_v4.x);
+                let in1 = f16x2_to_vec2(in_v4.y);
+                let in2 = f16x2_to_vec2(in_v4.z);
+                let in3 = f16x2_to_vec2(in_v4.w);
+
+                acc0 += dot_f16x8(in0, in1, in2, in3, shared_w[(w0_base + cv) as usize]);
+                acc1 += dot_f16x8(in0, in1, in2, in3, shared_w[(w1_base + cv) as usize]);
+                acc2 += dot_f16x8(in0, in1, in2, in3, shared_w[(w2_base + cv) as usize]);
+                acc3 += dot_f16x8(in0, in1, in2, in3, shared_w[(w3_base + cv) as usize]);
+            }
+        }
+
+        k_base_v4 += LAST_K_CHUNK_V4 as u32;
+        if k_base_v4 < features_v4 {
+            workgroup_memory_barrier_with_group_sync();
+        }
+    }
+
+    let red_base = (px * 16 + sub * 4) as usize;
+    shared_red[red_base] = acc0;
+    shared_red[red_base + 1] = acc1;
+    shared_red[red_base + 2] = acc2;
+    shared_red[red_base + 3] = acc3;
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let cx = wg_id.x * (LAST_TILE as u32) + local_x;
+    let cy = wg_id.y * (LAST_TILE as u32) + local_y;
+    if cx < push.core_width && cy < push.core_height {
+        let oc = sub;
+        let px_base = (px * 16 + oc) as usize;
+        let total = unsafe { *bias.index_unchecked(oc as usize) as f32 }
+            + shared_red[px_base]
+            + shared_red[px_base + 4]
+            + shared_red[px_base + 8]
+            + shared_red[px_base + 12];
+
+        write_doubled(
+            output,
+            push.output_width,
+            push.core_x + cx,
+            push.core_y + cy,
+            oc,
+            total,
+            push.peak,
+            push.rounded,
+        );
+    }
 }
 
 #[spirv(compute(threads(256, 1, 1)))]

@@ -14,13 +14,18 @@ pub(crate) use self::direct::dispatch_body_conv;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use self::direct::epilogue_flags;
 #[cfg(feature = "vulkan")]
-pub(crate) use self::direct::{coop_igemm_64x64_entry, coop_igemm_entry, winograd_coop_entry};
+pub(crate) use self::direct::{
+    coop_igemm_64x64_entry,
+    coop_igemm_128x64_entry,
+    coop_igemm_entry,
+    winograd_coop_entry,
+};
 pub use self::direct::{run_gemm, supports_coop_mat_16};
 pub use self::strided::{Stride, StridedLayer, run_strided};
 #[cfg(any(test, feature = "test-support"))]
 pub use self::winograd::transform_input;
-pub(crate) use self::winograd::transform_values;
 use self::winograd::{POSITIONS, run_winograd, run_winograd_coop};
+pub(crate) use self::winograd::{WinogradScratch, transform_values};
 use crate::cnn::{Activation, CnnError, ConvLayer, Finish, Precision, Region};
 use crate::shaders::cnn as shaders;
 
@@ -134,12 +139,14 @@ pub enum Candidate {
     Direct3x3,
     /// Fused Winograd F(2x2, 3x3) for f16 layers with transformed weights.
     Winograd,
-    /// Vulkan `CooperativeMatrixKHR` fused Winograd F(2x2, 3x3) for f16 layers.
+    /// Vulkan `CooperativeMatrixKHR` decoupled Winograd F(2x2, 3x3) for f16 layers.
     WinogradCoop,
     /// Vulkan `CooperativeMatrixKHR` 16x16x16 f16 implicit-GEMM.
     CoopMat16x16,
     /// Vulkan `CooperativeMatrixKHR` multi-wave 64x64 f16 implicit-GEMM.
     CoopMat64x64,
+    /// Vulkan `CooperativeMatrixKHR` 8-wave 128x64 f16 implicit-GEMM.
+    CoopMat128x64,
 }
 
 impl Candidate {
@@ -154,7 +161,13 @@ impl Candidate {
             Self::WinogradCoop => "winograd-coop-f2x2",
             Self::CoopMat16x16 => "coop-mat-16x16",
             Self::CoopMat64x64 => "coop-mat-64x64",
+            Self::CoopMat128x64 => "coop-mat-128x64",
         }
+    }
+
+    /// Whether this candidate has a compiled kernel entry supported on `client` at `precision`.
+    pub fn is_supported(self, client: &GpuClient, precision: Precision) -> bool {
+        self.entry(client, precision).is_some()
     }
 
     /// Resolves the compiled [KernelEntry] for this candidate at `precision`, if legal on `client`.
@@ -194,6 +207,14 @@ impl Candidate {
                 None
             },
             (Self::CoopMat64x64, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMat128x64, Precision::F16) => coop_igemm_128x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMat128x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMat128x64, Precision::F32) => None,
         }
     }
 
@@ -205,12 +226,11 @@ impl Candidate {
             Self::TiledGemm64x64 => (64 * 16 + 16 * 64) * size_of::<f32>() + 128 * size_of::<i32>(),
             Self::Direct3x3 => (36 * 16 + 16 * 16) * size_of::<f32>(),
             Self::Winograd => (100 * 16 + 16 * 16 + 16 * 16) * size_of::<f32>(),
-            Self::WinogradCoop => {
-                (100 * 16 + 16 * 24 + 64 * 24) * size_of::<half::f16>() + 4 * 256 * size_of::<f32>()
-            },
+            Self::WinogradCoop => (2 * 64 * 12 * 2) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
             Self::CoopMat16x16 => 256 * size_of::<half::f16>() * 2 + 256 * size_of::<f32>(),
-            Self::CoopMat64x64 => {
-                (64 * 24 * 2) * size_of::<half::f16>() + 4 * 256 * size_of::<f32>() + 128 * size_of::<i32>()
+            Self::CoopMat64x64 => (2 * 64 * 12 * 2) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
+            Self::CoopMat128x64 => {
+                (2 * 128 * 12 + 2 * 64 * 12) * size_of::<u32>() + 8 * 256 * size_of::<f32>()
             },
         }
     }
@@ -227,6 +247,7 @@ impl SiteCandidate for Candidate {
         Self::WinogradCoop,
         Self::CoopMat16x16,
         Self::CoopMat64x64,
+        Self::CoopMat128x64,
     ];
 
     fn name(self) -> &'static str {
@@ -250,7 +271,7 @@ impl SiteCandidate for Candidate {
                 },
                 rationale: "Winograd F(2x2, 3x3) f16 transform rounding",
             },
-            Self::CoopMat16x16 | Self::CoopMat64x64 => Fidelity::Approximate {
+            Self::CoopMat16x16 | Self::CoopMat64x64 | Self::CoopMat128x64 => Fidelity::Approximate {
                 bound: ErrorBound {
                     min_psnr: 50.0,
                     max_abs: 2e-2,
@@ -297,6 +318,11 @@ impl SiteCandidate for Candidate {
                 representative: Self::CoopMat64x64,
                 members: &[Self::CoopMat64x64],
             },
+            FlatFamily {
+                id: FamilyId("coop-mat-128x64"),
+                representative: Self::CoopMat128x64,
+                members: &[Self::CoopMat128x64],
+            },
         ])
     }
 }
@@ -307,12 +333,26 @@ pub fn run_candidate(
     candidate: Candidate,
     convolution: &BodyConvolution<'_>,
 ) -> Result<(), CnnError> {
+    run_candidate_with_scratch(client, candidate, convolution, None)
+}
+
+pub(crate) fn run_candidate_with_scratch(
+    client: &GpuClient,
+    candidate: Candidate,
+    convolution: &BodyConvolution<'_>,
+    winograd_scratch: Option<&WinogradScratch>,
+) -> Result<(), CnnError> {
     convolution.check();
 
     if candidate == Candidate::Winograd {
-        if convolution.precision != Precision::F16 || !convolution.winograd {
+        if convolution.precision != Precision::F16
+            || !convolution.winograd
+            || convolution.features == 0
+            || !convolution.features.is_multiple_of(16)
+        {
             return Err(CnnError::Unsupported(
-                "Winograd requires an f16 layer with transformed weights".to_string(),
+                "Winograd requires an f16 layer with transformed weights and features divisible by 16"
+                    .to_string(),
             ));
         }
 
@@ -320,13 +360,18 @@ pub fn run_candidate(
     }
 
     if candidate == Candidate::WinogradCoop {
-        if convolution.precision != Precision::F16 || !convolution.winograd {
-            return Err(CnnError::Unsupported(
-                "Winograd requires an f16 layer with transformed weights".to_string(),
-            ));
-        }
+        return run_winograd_coop(client, convolution, winograd_scratch);
+    }
 
-        return run_winograd_coop(client, convolution);
+    if matches!(candidate, Candidate::CoopMat64x64 | Candidate::CoopMat128x64)
+        && (convolution.precision != Precision::F16
+            || convolution.features == 0
+            || !convolution.features.is_multiple_of(16))
+    {
+        return Err(CnnError::Unsupported(format!(
+            "candidate {} requires f16 precision and features divisible by 16",
+            candidate.name(),
+        )));
     }
 
     let kernel = candidate.entry(client, convolution.precision).ok_or_else(|| {
@@ -350,6 +395,7 @@ pub fn run_candidate(
         ],
         Candidate::CoopMat16x16 => [m_total.div_ceil(16), features.div_ceil(16), 1],
         Candidate::CoopMat64x64 => [m_total.div_ceil(64), features.div_ceil(64), 1],
+        Candidate::CoopMat128x64 => [m_total.div_ceil(128), features.div_ceil(64), 1],
         Candidate::Winograd | Candidate::WinogradCoop => unreachable!("Winograd handled above"),
     };
 

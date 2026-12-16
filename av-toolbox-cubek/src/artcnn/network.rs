@@ -3,6 +3,7 @@ use half::f16;
 
 use crate::DevicePlane;
 use crate::artcnn::{Layer, Model, Weights, WeightsError, first_layer, last_layer, winograd_allowed};
+use crate::cnn::kernels::run_candidate_with_scratch;
 use crate::cnn::{
     Activation,
     BodyConvolution,
@@ -18,7 +19,6 @@ use crate::cnn::{
     PaddedLastLayer,
     Precision,
     Region,
-    run_candidate,
     run_layer,
     upload_encoded,
 };
@@ -391,7 +391,12 @@ fn run_body_layer(
 ) -> Result<LayerRun, CnnError> {
     if let Some(candidate) = forced_candidate {
         let convolution = BodyConvolution::of_layer(network, layer, input, output, region, finish);
-        run_candidate(client, candidate, &convolution)?;
+        let scratch = if candidate == Candidate::WinogradCoop {
+            Some(network.plan().winograd_scratch(client, &convolution)?)
+        } else {
+            None
+        };
+        run_candidate_with_scratch(client, candidate, &convolution, scratch.as_ref())?;
         return Ok(LayerRun { candidate });
     }
 

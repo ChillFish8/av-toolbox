@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use av_toolbox_gpu::tune::{
     DecideLimits,
@@ -24,7 +25,7 @@ use av_toolbox_gpu::tune::{
 };
 use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError, KernelEntry, Retune, Tuning, cnn_tune_dir};
 
-use super::kernels::{BodyConvolution, Candidate, run_candidate};
+use super::kernels::{BodyConvolution, Candidate, WinogradScratch, run_candidate_with_scratch};
 use crate::cnn::{CnnError, Precision};
 
 /// The epilogue shape a body convolution site tunes under.
@@ -85,6 +86,7 @@ pub struct CnnPlan {
     config: CnnTuneConfig,
     fixed: Option<Candidate>,
     plan: Mutex<KernelPlan>,
+    winograd_scratch: Mutex<Option<WinogradScratch>>,
 }
 
 impl Default for CnnPlan {
@@ -100,6 +102,7 @@ impl CnnPlan {
             config: CnnTuneConfig::off(),
             fixed: Some(Candidate::TiledGemm32x32),
             plan: Mutex::new(KernelPlan::baseline()),
+            winograd_scratch: Mutex::new(None),
         }
     }
 
@@ -109,6 +112,7 @@ impl CnnPlan {
             config: CnnTuneConfig::off(),
             fixed: Some(candidate),
             plan: Mutex::new(KernelPlan::baseline()),
+            winograd_scratch: Mutex::new(None),
         }
     }
 
@@ -131,7 +135,32 @@ impl CnnPlan {
             config,
             fixed: None,
             plan: Mutex::new(initial_plan),
+            winograd_scratch: Mutex::new(None),
         }
+    }
+
+    /// Returns cached Winograd strip scratch buffers large enough for `convolution`, growing if needed.
+    pub(crate) fn winograd_scratch(
+        &self,
+        client: &GpuClient,
+        convolution: &BodyConvolution<'_>,
+    ) -> Result<WinogradScratch, CnnError> {
+        let (_, required) =
+            WinogradScratch::required_bytes(convolution.width, convolution.height, convolution.features);
+        let mut guard = self
+            .winograd_scratch
+            .lock()
+            .expect("the CNN Winograd scratch lock is not poisoned");
+
+        if let Some(scratch) = guard.as_ref()
+            && scratch.capacity_bytes() >= required
+        {
+            return Ok(scratch.clone());
+        }
+
+        let allocated = WinogradScratch::alloc(client, required)?;
+        *guard = Some(allocated.clone());
+        Ok(allocated)
     }
 
     /// Resolves the candidate to run for `convolution` under `epilogue`, tuning on first encounter if enabled.
@@ -194,6 +223,15 @@ fn is_legal_for_site(client: &GpuClient, convolution: &BodyConvolution<'_>, cand
     if matches!(candidate, Candidate::Winograd | Candidate::WinogradCoop)
         && (convolution.precision != Precision::F16
             || !convolution.winograd
+            || convolution.features == 0
+            || !convolution.features.is_multiple_of(16))
+    {
+        return false;
+    }
+
+    if matches!(candidate, Candidate::CoopMat64x64 | Candidate::CoopMat128x64)
+        && (convolution.precision != Precision::F16
+            || convolution.features == 0
             || !convolution.features.is_multiple_of(16))
     {
         return false;
@@ -207,6 +245,7 @@ struct CnnBodySite<'a> {
     convolution: &'a BodyConvolution<'a>,
     key: SiteKey,
     output_bytes: u64,
+    winograd_scratch: Mutex<Option<WinogradScratch>>,
 }
 
 impl<'a> VariantSite for CnnBodySite<'a> {
@@ -258,7 +297,30 @@ impl<'a> VariantSite for CnnBodySite<'a> {
             output: outputs,
             ..*self.convolution
         };
-        run_candidate(self.client, candidate, &scratch_conv)
+        let winograd_scratch = if candidate == Candidate::WinogradCoop {
+            let (_, required) = WinogradScratch::required_bytes(
+                scratch_conv.width,
+                scratch_conv.height,
+                scratch_conv.features,
+            );
+            let mut guard = self
+                .winograd_scratch
+                .lock()
+                .expect("the CNN site Winograd scratch lock is not poisoned");
+            if guard
+                .as_ref()
+                .is_none_or(|scratch| scratch.capacity_bytes() < required)
+            {
+                let allocated = WinogradScratch::alloc(self.client, required)
+                    .map_err(|error| GpuError::Backend(error.to_string()))?;
+                *guard = Some(allocated);
+            }
+            guard.clone()
+        } else {
+            None
+        };
+
+        run_candidate_with_scratch(self.client, candidate, &scratch_conv, winograd_scratch.as_ref())
             .map_err(|error| GpuError::Backend(error.to_string()))
     }
 
@@ -319,6 +381,7 @@ fn tune_and_store(
         convolution,
         key: key.clone(),
         output_bytes,
+        winograd_scratch: Mutex::new(None),
     };
 
     let _lock = TuneLock::acquire(config.store.as_deref());
@@ -327,7 +390,13 @@ fn tune_and_store(
         Retune::Exhaustive => SearchMode::Exhaustive,
         Retune::No | Retune::Families => SearchMode::Families,
     };
-    let limits = DecideLimits::default();
+    let mut limits = DecideLimits {
+        hard_cap: Duration::from_secs(30),
+        ..DecideLimits::default()
+    };
+    if u64::from(convolution.width) * u64::from(convolution.height) <= 4096 {
+        limits.min_time = Duration::from_millis(50);
+    }
     let priority = PriorityTable::neutral();
 
     let ranking = tune_site(&site, priority, mode, &limits).map_err(|error| {

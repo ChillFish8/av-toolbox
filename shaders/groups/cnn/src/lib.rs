@@ -11,6 +11,8 @@ pub mod add;
 pub mod artcnn_ends;
 #[cfg(feature = "coop-mat")]
 pub mod coop_mat;
+#[cfg(feature = "coop-mat")]
+pub mod coop_mat_128x64;
 #[cfg(feature = "direct")]
 pub mod direct;
 #[cfg(feature = "ops")]

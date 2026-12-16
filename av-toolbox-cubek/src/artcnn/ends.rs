@@ -89,7 +89,11 @@ pub fn first_layer(
         Precision::F16 => &shaders::ARTCNN_FIRST_LAYER_F16,
         Precision::F32 => &shaders::ARTCNN_FIRST_LAYER_F32,
     };
-    let groups = [region.width.div_ceil(16), region.height.div_ceil(16), 1];
+    let groups = [
+        region.width.div_ceil(16),
+        region.height.div_ceil(4),
+        features.div_ceil(64),
+    ];
     let push = FirstLayerPush {
         plane_width: input.width(),
         region_x: region.x,
@@ -136,10 +140,11 @@ pub fn last_layer(
     );
 
     let kernel = match network.precision() {
+        Precision::F16 if features.is_multiple_of(8) => &shaders::ARTCNN_LAST_LAYER_VEC4_F16,
         Precision::F16 => &shaders::ARTCNN_LAST_LAYER_F16,
         Precision::F32 => &shaders::ARTCNN_LAST_LAYER_F32,
     };
-    let groups = [core.width.div_ceil(16), core.height.div_ceil(16), 1];
+    let groups = [core.width.div_ceil(8), core.height.div_ceil(8), 1];
     let push = LastLayerPush {
         output_width: output.width(),
         region_x: region.x,

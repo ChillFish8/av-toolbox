@@ -1,9 +1,4 @@
-#[cfg(target_arch = "spirv")]
-use core::arch::asm;
-#[cfg(target_arch = "spirv")]
-use core::mem::MaybeUninit;
-
-use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
+use spirv_std::arch::{IndexUnchecked, subgroup_barrier, workgroup_memory_barrier_with_group_sync};
 use spirv_std::cooperative_matrix::{
     COLUMN_MAJOR,
     CooperativeMatrix,
@@ -13,434 +8,470 @@ use spirv_std::cooperative_matrix::{
     ROW_MAJOR,
     mul_add,
 };
-use spirv_std::glam::UVec3;
+use spirv_std::float::f16x2_to_vec2;
+use spirv_std::glam::{UVec3, UVec4, Vec2};
 use spirv_std::spirv;
 
-use crate::coop_mat::{load_workgroup_at, store_workgroup_at};
+use crate::coop_mat::{
+    STRIDE_U32,
+    coop_zero_f32,
+    load_workgroup_at_u32,
+    pack_f16x2_rne,
+    store_uvec4_lds,
+    store_workgroup_at,
+};
 use crate::{FLAG_BIAS, FLAG_RESIDUAL, FLAG_SKIP, apply_activation};
 
 const HALO_SIDE: usize = 10;
 const HALO_PIXELS: usize = HALO_SIDE * HALO_SIDE;
-const K_TILE: usize = 16;
-const PAD_STRIDE: usize = 24;
+const IN_U32_STRIDE: usize = 32;
+const BUF_STRIDE_64: usize = 64 * STRIDE_U32;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct WinogradCoopPush {
+pub struct WinogradInPush {
     pub width: u32,
     pub height: u32,
-    pub features: u32,
+    pub features_v4: u32,
     pub tiles_x: u32,
-    pub tiles_y: u32,
+    pub ty_start: u32,
+    pub strip_ty: u32,
+    pub padded_tiles: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct WinogradGemmPush {
+    pub cur_tiles: u32,
+    pub padded_tiles: u32,
+    pub features: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct WinogradOutPush {
+    pub width: u32,
+    pub height: u32,
+    pub features_u32: u32,
+    pub tiles_x: u32,
+    pub ty_start: u32,
+    pub strip_ty: u32,
+    pub padded_tiles: u32,
     pub flags: u32,
-}
-
-#[inline(always)]
-unsafe fn coop_fadd(
-    lhs: CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>,
-    rhs: CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>,
-) -> CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16> {
-    #[cfg(target_arch = "spirv")]
-    unsafe {
-        let mut result = MaybeUninit::<CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>>::uninit();
-        asm!(
-            "%lhs = OpLoad _ {lhs}",
-            "%rhs = OpLoad _ {rhs}",
-            "%sum = OpFAdd typeof* {out} %lhs %rhs",
-            "OpStore {out} %sum",
-            lhs = in(reg) &lhs,
-            rhs = in(reg) &rhs,
-            out = in(reg) result.as_mut_ptr(),
-        );
-        result.assume_init()
-    }
-
-    #[cfg(not(target_arch = "spirv"))]
-    {
-        let _ = (lhs, rhs);
-        unreachable!("cooperative matrix add is GPU-only")
-    }
-}
-
-#[inline(always)]
-unsafe fn coop_fsub(
-    lhs: CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>,
-    rhs: CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>,
-) -> CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16> {
-    #[cfg(target_arch = "spirv")]
-    unsafe {
-        let mut result = MaybeUninit::<CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>>::uninit();
-        asm!(
-            "%lhs = OpLoad _ {lhs}",
-            "%rhs = OpLoad _ {rhs}",
-            "%diff = OpFSub typeof* {out} %lhs %rhs",
-            "OpStore {out} %diff",
-            lhs = in(reg) &lhs,
-            rhs = in(reg) &rhs,
-            out = in(reg) result.as_mut_ptr(),
-        );
-        result.assume_init()
-    }
-
-    #[cfg(not(target_arch = "spirv"))]
-    {
-        let _ = (lhs, rhs);
-        unreachable!("cooperative matrix sub is GPU-only")
-    }
-}
-
-#[inline(always)]
-fn transform_window_from_lds_f16(
-    shared_in: &[f16; HALO_PIXELS * K_TILE],
-    base_r: usize,
-    base_c: usize,
-    k_local: usize,
-    pr: u32,
-    pc: u32,
-) -> f16 {
-    let mut row_vals = [0.0f32; 4];
-    #[expect(
-        clippy::needless_range_loop,
-        reason = "rust-gpu cannot unsize fixed arrays into slice iterators"
-    )]
-    for c in 0..4usize {
-        let col = base_c + c;
-        let idx0 = (base_r * HALO_SIDE + col) * K_TILE + k_local;
-        let idx1 = ((base_r + 1) * HALO_SIDE + col) * K_TILE + k_local;
-        let idx2 = ((base_r + 2) * HALO_SIDE + col) * K_TILE + k_local;
-        let idx3 = ((base_r + 3) * HALO_SIDE + col) * K_TILE + k_local;
-        let val = if pr == 0 {
-            shared_in[idx0] as f32 - shared_in[idx2] as f32
-        } else if pr == 1 {
-            shared_in[idx1] as f32 + shared_in[idx2] as f32
-        } else if pr == 2 {
-            shared_in[idx2] as f32 - shared_in[idx1] as f32
-        } else {
-            shared_in[idx1] as f32 - shared_in[idx3] as f32
-        };
-        row_vals[c] = val;
-    }
-
-    let raw = if pc == 0 {
-        row_vals[0] - row_vals[2]
-    } else if pc == 1 {
-        row_vals[1] + row_vals[2]
-    } else if pc == 2 {
-        row_vals[2] - row_vals[1]
-    } else {
-        row_vals[1] - row_vals[3]
-    };
-
-    raw as f16
 }
 
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "Winograd epilogue helper takes accumulator, coordinates, buffers and staging tile"
+    reason = "Winograd input transform row emitter takes output buffer, indices and four transformed columns"
 )]
-fn store_winograd_pixel<const SUBGROUP: u32>(
+fn emit_winograd_in_row(
+    v_out: &mut [u32],
+    pos_row: u32,
+    tile_idx: u32,
+    padded_tiles: u32,
+    features_u32: u32,
+    u32_ch: u32,
+    t0: Vec2,
+    t1: Vec2,
+    t2: Vec2,
+    t3: Vec2,
+) {
+    let v0 = t0 - t2;
+    let v1 = t1 + t2;
+    let v2 = t2 - t1;
+    let v3 = t1 - t3;
+
+    let pos_base = pos_row * 4;
+    let idx0 = ((pos_base * padded_tiles + tile_idx) * features_u32 + u32_ch) as usize;
+    let idx1 = (((pos_base + 1) * padded_tiles + tile_idx) * features_u32 + u32_ch) as usize;
+    let idx2 = (((pos_base + 2) * padded_tiles + tile_idx) * features_u32 + u32_ch) as usize;
+    let idx3 = (((pos_base + 3) * padded_tiles + tile_idx) * features_u32 + u32_ch) as usize;
+
+    unsafe {
+        *v_out.index_unchecked_mut(idx0) = pack_f16x2_rne(v0);
+        *v_out.index_unchecked_mut(idx1) = pack_f16x2_rne(v1);
+        *v_out.index_unchecked_mut(idx2) = pack_f16x2_rne(v2);
+        *v_out.index_unchecked_mut(idx3) = pack_f16x2_rne(v3);
+    }
+}
+
+#[spirv(compute(threads(128, 1, 1)))]
+pub fn cnn_winograd_in_vec4_f16(
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(push_constant)] push: &WinogradInPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[UVec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] v_out: &mut [u32],
+    #[spirv(workgroup)] shared_in: &mut [u32; HALO_PIXELS * IN_U32_STRIDE],
+) {
+    let tid = lid.x;
+    let block_sr = ((push.ty_start + wg_id.y * 4) * 2) as i32 - 1;
+    let block_sc = (wg_id.x * 8) as i32 - 1;
+    let ch_v4_base = wg_id.z * 8;
+    let width = push.width as i32;
+    let height = push.height as i32;
+
+    let mut load_idx = tid;
+    while load_idx < (HALO_PIXELS * 8) as u32 {
+        let px = load_idx / 8;
+        let cv = load_idx % 8;
+        let hy = px / (HALO_SIDE as u32);
+        let hx = px % (HALO_SIDE as u32);
+        let sr = block_sr + hy as i32;
+        let sc = block_sc + hx as i32;
+        let ch_v4 = ch_v4_base + cv;
+        let inside = sr >= 0 && sc >= 0 && sr < height && sc < width && ch_v4 < push.features_v4;
+        let val = if inside {
+            let idx = ((sr as u32 * push.width + sc as u32) * push.features_v4 + ch_v4) as usize;
+            unsafe { *input.index_unchecked(idx) }
+        } else {
+            UVec4::ZERO
+        };
+        store_uvec4_lds(shared_in, (px * (IN_U32_STRIDE as u32) + cv * 4) as usize, val);
+        load_idx += 128;
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let features_u32 = push.features_v4 * 4;
+    let u32_local = tid % 32;
+    let local_tx = tid / 32;
+    let u32_ch = wg_id.z * 32 + u32_local;
+    let tx = wg_id.x * 4 + local_tx;
+
+    if tx >= push.tiles_x || u32_ch >= features_u32 {
+        return;
+    }
+
+    let base_c = (local_tx * 2) as usize;
+    let u32_local_idx = u32_local as usize;
+
+    for local_ty in 0..4u32 {
+        let s_ty = wg_id.y * 4 + local_ty;
+        if s_ty < push.strip_ty {
+            let tile_idx = s_ty * push.tiles_x + tx;
+            let base_r = (local_ty * 2) as usize;
+
+            let r0 = base_r * HALO_SIDE + base_c;
+            let r1 = (base_r + 1) * HALO_SIDE + base_c;
+            let r2 = (base_r + 2) * HALO_SIDE + base_c;
+            let r3 = (base_r + 3) * HALO_SIDE + base_c;
+
+            let d00 = f16x2_to_vec2(shared_in[r0 * IN_U32_STRIDE + u32_local_idx]);
+            let d01 = f16x2_to_vec2(shared_in[(r0 + 1) * IN_U32_STRIDE + u32_local_idx]);
+            let d02 = f16x2_to_vec2(shared_in[(r0 + 2) * IN_U32_STRIDE + u32_local_idx]);
+            let d03 = f16x2_to_vec2(shared_in[(r0 + 3) * IN_U32_STRIDE + u32_local_idx]);
+
+            let d10 = f16x2_to_vec2(shared_in[r1 * IN_U32_STRIDE + u32_local_idx]);
+            let d11 = f16x2_to_vec2(shared_in[(r1 + 1) * IN_U32_STRIDE + u32_local_idx]);
+            let d12 = f16x2_to_vec2(shared_in[(r1 + 2) * IN_U32_STRIDE + u32_local_idx]);
+            let d13 = f16x2_to_vec2(shared_in[(r1 + 3) * IN_U32_STRIDE + u32_local_idx]);
+
+            let d20 = f16x2_to_vec2(shared_in[r2 * IN_U32_STRIDE + u32_local_idx]);
+            let d21 = f16x2_to_vec2(shared_in[(r2 + 1) * IN_U32_STRIDE + u32_local_idx]);
+            let d22 = f16x2_to_vec2(shared_in[(r2 + 2) * IN_U32_STRIDE + u32_local_idx]);
+            let d23 = f16x2_to_vec2(shared_in[(r2 + 3) * IN_U32_STRIDE + u32_local_idx]);
+
+            let d30 = f16x2_to_vec2(shared_in[r3 * IN_U32_STRIDE + u32_local_idx]);
+            let d31 = f16x2_to_vec2(shared_in[(r3 + 1) * IN_U32_STRIDE + u32_local_idx]);
+            let d32 = f16x2_to_vec2(shared_in[(r3 + 2) * IN_U32_STRIDE + u32_local_idx]);
+            let d33 = f16x2_to_vec2(shared_in[(r3 + 3) * IN_U32_STRIDE + u32_local_idx]);
+
+            emit_winograd_in_row(
+                v_out,
+                0,
+                tile_idx,
+                push.padded_tiles,
+                features_u32,
+                u32_ch,
+                d00 - d20,
+                d01 - d21,
+                d02 - d22,
+                d03 - d23,
+            );
+            emit_winograd_in_row(
+                v_out,
+                1,
+                tile_idx,
+                push.padded_tiles,
+                features_u32,
+                u32_ch,
+                d10 + d20,
+                d11 + d21,
+                d12 + d22,
+                d13 + d23,
+            );
+            emit_winograd_in_row(
+                v_out,
+                2,
+                tile_idx,
+                push.padded_tiles,
+                features_u32,
+                u32_ch,
+                d20 - d10,
+                d21 - d11,
+                d22 - d12,
+                d23 - d13,
+            );
+            emit_winograd_in_row(
+                v_out,
+                3,
+                tile_idx,
+                push.padded_tiles,
+                features_u32,
+                u32_ch,
+                d10 - d30,
+                d11 - d31,
+                d12 - d32,
+                d13 - d33,
+            );
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Winograd GEMM sub-tile store takes accumulator, coordinates, output buffer and staging tile"
+)]
+fn store_m_subtile(
     acc: CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>,
     wave_c_offset: usize,
     lane_id: u32,
-    wg_id: UVec3,
-    wave_out_base: u32,
-    dy: u32,
-    dx: u32,
-    push: &WinogradCoopPush,
-    bias: &[f16],
-    residual: &[f16],
-    skip: &[f16],
-    output: &mut [f16],
+    pos: u32,
+    base_m: u32,
+    base_n_v4: u32,
+    padded_tiles: u32,
+    features_v4: u32,
+    m_out: &mut [UVec4],
     shared_c: &mut [f32; 4 * 256],
 ) {
     unsafe {
         store_workgroup_at(acc, shared_c, wave_c_offset, ROW_MAJOR, 16);
     }
-    workgroup_memory_barrier_with_group_sync();
+    subgroup_barrier();
 
-    let features = push.features;
-    let mut elem = lane_id;
-    while elem < 256 {
-        let tile_local = elem / 16;
-        let ch_local = elem % 16;
-        let local_ty = tile_local / 4;
-        let local_tx = tile_local % 4;
-        let tile_x = wg_id.x * 4 + local_tx;
-        let tile_y = wg_id.y * 4 + local_ty;
-        let out_ch = wave_out_base + ch_local;
-        let oy = tile_y * 2 + dy;
-        let ox = tile_x * 2 + dx;
+    if lane_id < 32 {
+        let row = lane_id / 2;
+        let col_v4 = lane_id % 2;
+        let out_m = base_m + row;
+        let out_n_v4 = base_n_v4 + col_v4;
 
-        if tile_x < push.tiles_x
-            && tile_y < push.tiles_y
-            && oy < push.height
-            && ox < push.width
-            && out_ch < features
-        {
-            let out_index = ((oy * push.width + ox) * features + out_ch) as usize;
-            let mut val = unsafe { *shared_c.index_unchecked(wave_c_offset + elem as usize) };
-
-            if (push.flags & FLAG_BIAS) != 0 {
-                val += unsafe { *bias.index_unchecked(out_ch as usize) as f32 };
-            }
-
-            val = apply_activation(val, push.flags);
-
-            if (push.flags & FLAG_RESIDUAL) != 0 {
-                val += unsafe { *residual.index_unchecked(out_index) as f32 };
-            }
-
-            if (push.flags & FLAG_SKIP) != 0 {
-                val += unsafe { *skip.index_unchecked(out_index) as f32 };
-            }
-
+        if out_n_v4 < features_v4 {
+            let c_base = wave_c_offset + (row * 16 + col_v4 * 8) as usize;
+            let v0 = Vec2::new(unsafe { *shared_c.index_unchecked(c_base) }, unsafe {
+                *shared_c.index_unchecked(c_base + 1)
+            });
+            let v1 = Vec2::new(unsafe { *shared_c.index_unchecked(c_base + 2) }, unsafe {
+                *shared_c.index_unchecked(c_base + 3)
+            });
+            let v2 = Vec2::new(unsafe { *shared_c.index_unchecked(c_base + 4) }, unsafe {
+                *shared_c.index_unchecked(c_base + 5)
+            });
+            let v3 = Vec2::new(unsafe { *shared_c.index_unchecked(c_base + 6) }, unsafe {
+                *shared_c.index_unchecked(c_base + 7)
+            });
+            let packed = UVec4::new(
+                pack_f16x2_rne(v0),
+                pack_f16x2_rne(v1),
+                pack_f16x2_rne(v2),
+                pack_f16x2_rne(v3),
+            );
+            let out_idx = ((pos * padded_tiles + out_m) * features_v4 + out_n_v4) as usize;
             unsafe {
-                *output.index_unchecked_mut(out_index) = val as f16;
+                *m_out.index_unchecked_mut(out_idx) = packed;
             }
         }
-
-        elem += SUBGROUP;
     }
 
-    workgroup_memory_barrier_with_group_sync();
+    subgroup_barrier();
 }
 
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "cooperative-matrix Winograd helper takes built-ins, buffers and workgroup scratch"
+    reason = "Winograd batched GEMM helper takes built-ins, buffers and shared tiles"
 )]
-fn winograd_coop_impl<const SUBGROUP: u32, const WG: u32>(
+fn winograd_gemm_64x64_impl<const SUBGROUP: u32>(
     lid: UVec3,
     wg_id: UVec3,
-    push: &WinogradCoopPush,
-    input: &[f16],
-    transformed_weights: &[f16],
-    bias: &[f16],
-    residual: &[f16],
-    skip: &[f16],
-    output: &mut [f16],
-    shared_in: &mut [f16; HALO_PIXELS * K_TILE],
-    shared_v: &mut [f16; 16 * PAD_STRIDE],
-    shared_w: &mut [f16; 64 * PAD_STRIDE],
+    push: &WinogradGemmPush,
+    v_in: &[UVec4],
+    u_weights: &[UVec4],
+    m_out: &mut [UVec4],
+    shared_a: &mut [u32; 2 * BUF_STRIDE_64],
+    shared_b: &mut [u32; 2 * BUF_STRIDE_64],
     shared_c: &mut [f32; 4 * 256],
 ) {
     let tid = lid.x;
     let wave_id = tid / SUBGROUP;
     let lane_id = tid % SUBGROUP;
+    let wave_m = (wave_id / 2) * 32;
+    let wave_n = (wave_id % 2) * 32;
+    let pos = wg_id.z;
     let features = push.features;
-    let out_c_base = wg_id.z * 64;
-    let wave_out_base = out_c_base + wave_id * 16;
-    let block_base_r = (wg_id.y * 8) as i32 - 1;
-    let block_base_c = (wg_id.x * 8) as i32 - 1;
+    let features_v4 = features / 8;
+    let num_steps = features / 16;
+    let tile_m_base = wg_id.x * 64;
+    let tile_n_base = wg_id.y * 64;
 
-    let mut init_idx = tid;
-    while init_idx < 4 * 256 {
-        shared_c[init_idx as usize] = 0.0f32;
-        init_idx += WG;
+    let active_loader = tid < 128;
+    let load_row = (tid & 127) / 2;
+    let load_col_v4 = tid & 1;
+    let m_row = tile_m_base + load_row;
+    let n_row = tile_n_base + load_row;
+    let m_valid = m_row < push.cur_tiles;
+    let n_valid = n_row < features;
+    let a_row_base = (pos * push.padded_tiles + m_row) * features_v4 + load_col_v4;
+    let b_row_base = (pos * features + n_row) * features_v4 + load_col_v4;
+    let lds_off = (load_row as usize) * STRIDE_U32 + (load_col_v4 as usize) * 4;
+
+    if active_loader {
+        let init_a = if m_valid {
+            unsafe { *v_in.index_unchecked(a_row_base as usize) }
+        } else {
+            UVec4::ZERO
+        };
+        let init_b = if n_valid {
+            unsafe { *u_weights.index_unchecked(b_row_base as usize) }
+        } else {
+            UVec4::ZERO
+        };
+        store_uvec4_lds(shared_a, lds_off, init_a);
+        store_uvec4_lds(shared_b, lds_off, init_b);
     }
 
     workgroup_memory_barrier_with_group_sync();
 
-    let wave_c_offset = (wave_id * 256) as usize;
-    let zero_acc = unsafe {
-        load_workgroup_at::<f32, MATRIX_ACCUMULATOR, 16, 16, 1024>(shared_c, wave_c_offset, ROW_MAJOR, 16)
-    };
-    let mut acc00 = unsafe {
-        load_workgroup_at::<f32, MATRIX_ACCUMULATOR, 16, 16, 1024>(shared_c, wave_c_offset, ROW_MAJOR, 16)
-    };
-    let mut acc01 = unsafe {
-        load_workgroup_at::<f32, MATRIX_ACCUMULATOR, 16, 16, 1024>(shared_c, wave_c_offset, ROW_MAJOR, 16)
-    };
-    let mut acc10 = unsafe {
-        load_workgroup_at::<f32, MATRIX_ACCUMULATOR, 16, 16, 1024>(shared_c, wave_c_offset, ROW_MAJOR, 16)
-    };
-    let mut acc11 = unsafe {
-        load_workgroup_at::<f32, MATRIX_ACCUMULATOR, 16, 16, 1024>(shared_c, wave_c_offset, ROW_MAJOR, 16)
-    };
+    let mut acc00 = unsafe { coop_zero_f32() };
+    let mut acc01 = unsafe { coop_zero_f32() };
+    let mut acc10 = unsafe { coop_zero_f32() };
+    let mut acc11 = unsafe { coop_zero_f32() };
 
-    let wave_w_offset = (wave_id as usize) * 16 * PAD_STRIDE;
+    let a0_off = (wave_m as usize) * STRIDE_U32;
+    let a1_off = ((wave_m + 16) as usize) * STRIDE_U32;
+    let b0_off = (wave_n as usize) * STRIDE_U32;
+    let b1_off = ((wave_n + 16) as usize) * STRIDE_U32;
 
-    let mut k_base = 0u32;
-    while k_base < features {
-        let mut load_idx = tid;
-        while load_idx < (HALO_PIXELS * K_TILE) as u32 {
-            let pixel_idx = load_idx / (K_TILE as u32);
-            let k_local = load_idx % (K_TILE as u32);
-            let halo_y = pixel_idx / (HALO_SIDE as u32);
-            let halo_x = pixel_idx % (HALO_SIDE as u32);
-            let src_r = block_base_r + halo_y as i32;
-            let src_c = block_base_c + halo_x as i32;
-            let in_ch = k_base + k_local;
-            let inside = src_r >= 0
-                && src_c >= 0
-                && src_r < push.height as i32
-                && src_c < push.width as i32
-                && in_ch < features;
-            let val = if inside {
-                let offset = ((src_r as u32 * push.width + src_c as u32) * features + in_ch) as usize;
-                unsafe { *input.index_unchecked(offset) }
-            } else {
-                0.0f32 as f16
-            };
-            shared_in[load_idx as usize] = val;
-            load_idx += WG;
+    let mut cur_buf = 0usize;
+    let mut step = 0u32;
+    while step < num_steps {
+        let has_next = step + 1 < num_steps;
+        let mut next_a = UVec4::ZERO;
+        let mut next_b = UVec4::ZERO;
+
+        if has_next && active_loader {
+            let next_k_v4 = (step + 1) * 2;
+            if m_valid {
+                next_a = unsafe { *v_in.index_unchecked((a_row_base + next_k_v4) as usize) };
+            }
+            if n_valid {
+                next_b = unsafe { *u_weights.index_unchecked((b_row_base + next_k_v4) as usize) };
+            }
         }
 
-        workgroup_memory_barrier_with_group_sync();
+        let buf_off = cur_buf * BUF_STRIDE_64;
+        let mat_a0 = unsafe {
+            load_workgroup_at_u32::<MATRIX_A, 16, 16, { 2 * BUF_STRIDE_64 }>(
+                shared_a,
+                buf_off + a0_off,
+                ROW_MAJOR,
+                STRIDE_U32 as u32,
+            )
+        };
+        let mat_a1 = unsafe {
+            load_workgroup_at_u32::<MATRIX_A, 16, 16, { 2 * BUF_STRIDE_64 }>(
+                shared_a,
+                buf_off + a1_off,
+                ROW_MAJOR,
+                STRIDE_U32 as u32,
+            )
+        };
+        let mat_b0 = unsafe {
+            load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+                shared_b,
+                buf_off + b0_off,
+                COLUMN_MAJOR,
+                STRIDE_U32 as u32,
+            )
+        };
+        acc00 = mul_add(mat_a0, mat_b0, acc00);
+        acc10 = mul_add(mat_a1, mat_b0, acc10);
 
-        for pos in 0..16u32 {
-            let pr = pos / 4;
-            let pc = pos % 4;
+        let mat_b1 = unsafe {
+            load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+                shared_b,
+                buf_off + b1_off,
+                COLUMN_MAJOR,
+                STRIDE_U32 as u32,
+            )
+        };
+        acc01 = mul_add(mat_a0, mat_b1, acc01);
+        acc11 = mul_add(mat_a1, mat_b1, acc11);
 
-            let mut v_idx = tid;
-            while v_idx < 256 {
-                let tile_local = v_idx / 16;
-                let k_local = v_idx % 16;
-                let local_ty = tile_local / 4;
-                let local_tx = tile_local % 4;
-                let tile_x = wg_id.x * 4 + local_tx;
-                let tile_y = wg_id.y * 4 + local_ty;
-                let in_ch = k_base + k_local;
-                let v_val = if tile_x < push.tiles_x && tile_y < push.tiles_y && in_ch < features {
-                    transform_window_from_lds_f16(
-                        shared_in,
-                        (local_ty * 2) as usize,
-                        (local_tx * 2) as usize,
-                        k_local as usize,
-                        pr,
-                        pc,
-                    )
-                } else {
-                    0.0f32 as f16
-                };
-                shared_v[(tile_local as usize) * PAD_STRIDE + (k_local as usize)] = v_val;
-                v_idx += WG;
+        if has_next {
+            let next_buf = 1 - cur_buf;
+            let next_off = next_buf * BUF_STRIDE_64 + lds_off;
+            if active_loader {
+                store_uvec4_lds(shared_a, next_off, next_a);
+                store_uvec4_lds(shared_b, next_off, next_b);
             }
-
-            let mut w_idx = tid;
-            while w_idx < 1024 {
-                let n_local = w_idx / 16;
-                let k_local = w_idx % 16;
-                let out_ch = out_c_base + n_local;
-                let in_ch = k_base + k_local;
-                let w_val = if out_ch < features && in_ch < features {
-                    let offset = ((pos * features + out_ch) * features + in_ch) as usize;
-                    unsafe { *transformed_weights.index_unchecked(offset) }
-                } else {
-                    0.0f32 as f16
-                };
-                shared_w[(n_local as usize) * PAD_STRIDE + (k_local as usize)] = w_val;
-                w_idx += WG;
-            }
-
             workgroup_memory_barrier_with_group_sync();
-
-            let mat_v = unsafe {
-                load_workgroup_at::<f16, MATRIX_A, 16, 16, { 16 * PAD_STRIDE }>(
-                    shared_v,
-                    0,
-                    ROW_MAJOR,
-                    PAD_STRIDE as u32,
-                )
-            };
-            let mat_w = unsafe {
-                load_workgroup_at::<f16, MATRIX_B, 16, 16, { 64 * PAD_STRIDE }>(
-                    shared_w,
-                    wave_w_offset,
-                    COLUMN_MAJOR,
-                    PAD_STRIDE as u32,
-                )
-            };
-            let m_pos = mul_add(mat_v, mat_w, zero_acc);
-
-            if pr < 3 && pc < 3 {
-                acc00 = unsafe { coop_fadd(acc00, m_pos) };
-            }
-
-            if pr < 3 && pc == 1 {
-                acc01 = unsafe { coop_fadd(acc01, m_pos) };
-            } else if pr < 3 && pc >= 2 {
-                acc01 = unsafe { coop_fsub(acc01, m_pos) };
-            }
-
-            if pr == 1 && pc < 3 {
-                acc10 = unsafe { coop_fadd(acc10, m_pos) };
-            } else if pr >= 2 && pc < 3 {
-                acc10 = unsafe { coop_fsub(acc10, m_pos) };
-            }
-
-            if (pr == 1 && pc == 1) || (pr >= 2 && pc >= 2) {
-                acc11 = unsafe { coop_fadd(acc11, m_pos) };
-            } else if (pr == 1 && pc >= 2) || (pr >= 2 && pc == 1) {
-                acc11 = unsafe { coop_fsub(acc11, m_pos) };
-            }
-
-            workgroup_memory_barrier_with_group_sync();
+            cur_buf = next_buf;
         }
 
-        k_base += K_TILE as u32;
+        step += 1;
     }
 
-    store_winograd_pixel::<SUBGROUP>(
+    let wave_c_offset = (wave_id * 256) as usize;
+    let base_n_v4 = (tile_n_base + wave_n) / 8;
+
+    store_m_subtile(
         acc00,
         wave_c_offset,
         lane_id,
-        wg_id,
-        wave_out_base,
-        0,
-        0,
-        push,
-        bias,
-        residual,
-        skip,
-        output,
+        pos,
+        tile_m_base + wave_m,
+        base_n_v4,
+        push.padded_tiles,
+        features_v4,
+        m_out,
         shared_c,
     );
-    store_winograd_pixel::<SUBGROUP>(
+    store_m_subtile(
         acc01,
         wave_c_offset,
         lane_id,
-        wg_id,
-        wave_out_base,
-        0,
-        1,
-        push,
-        bias,
-        residual,
-        skip,
-        output,
+        pos,
+        tile_m_base + wave_m,
+        base_n_v4 + 2,
+        push.padded_tiles,
+        features_v4,
+        m_out,
         shared_c,
     );
-    store_winograd_pixel::<SUBGROUP>(
+    store_m_subtile(
         acc10,
         wave_c_offset,
         lane_id,
-        wg_id,
-        wave_out_base,
-        1,
-        0,
-        push,
-        bias,
-        residual,
-        skip,
-        output,
+        pos,
+        tile_m_base + wave_m + 16,
+        base_n_v4,
+        push.padded_tiles,
+        features_v4,
+        m_out,
         shared_c,
     );
-    store_winograd_pixel::<SUBGROUP>(
+    store_m_subtile(
         acc11,
         wave_c_offset,
         lane_id,
-        wg_id,
-        wave_out_base,
-        1,
-        1,
-        push,
-        bias,
-        residual,
-        skip,
-        output,
+        pos,
+        tile_m_base + wave_m + 16,
+        base_n_v4 + 2,
+        push.padded_tiles,
+        features_v4,
+        m_out,
         shared_c,
     );
 }
@@ -450,35 +481,19 @@ fn winograd_coop_impl<const SUBGROUP: u32, const WG: u32>(
     clippy::too_many_arguments,
     reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
 )]
-pub fn cnn_winograd_coop_w32_f16(
+pub fn cnn_winograd_gemm_64x64_w32_f16(
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(push_constant)] push: &WinogradCoopPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] transformed_weights: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] bias: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] residual: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] skip: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f16],
-    #[spirv(workgroup)] shared_in: &mut [f16; HALO_PIXELS * K_TILE],
-    #[spirv(workgroup)] shared_v: &mut [f16; 16 * PAD_STRIDE],
-    #[spirv(workgroup)] shared_w: &mut [f16; 64 * PAD_STRIDE],
+    #[spirv(push_constant)] push: &WinogradGemmPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] v_in: &[UVec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] u_weights: &[UVec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] m_out: &mut [UVec4],
+    #[spirv(workgroup)] shared_a: &mut [u32; 2 * BUF_STRIDE_64],
+    #[spirv(workgroup)] shared_b: &mut [u32; 2 * BUF_STRIDE_64],
     #[spirv(workgroup)] shared_c: &mut [f32; 4 * 256],
 ) {
-    winograd_coop_impl::<32, 128>(
-        lid,
-        wg_id,
-        push,
-        input,
-        transformed_weights,
-        bias,
-        residual,
-        skip,
-        output,
-        shared_in,
-        shared_v,
-        shared_w,
-        shared_c,
+    winograd_gemm_64x64_impl::<32>(
+        lid, wg_id, push, v_in, u_weights, m_out, shared_a, shared_b, shared_c,
     );
 }
 
@@ -487,34 +502,161 @@ pub fn cnn_winograd_coop_w32_f16(
     clippy::too_many_arguments,
     reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
 )]
-pub fn cnn_winograd_coop_w64_f16(
+pub fn cnn_winograd_gemm_64x64_w64_f16(
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(push_constant)] push: &WinogradCoopPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] transformed_weights: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] bias: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] residual: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] skip: &[f16],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f16],
-    #[spirv(workgroup)] shared_in: &mut [f16; HALO_PIXELS * K_TILE],
-    #[spirv(workgroup)] shared_v: &mut [f16; 16 * PAD_STRIDE],
-    #[spirv(workgroup)] shared_w: &mut [f16; 64 * PAD_STRIDE],
+    #[spirv(push_constant)] push: &WinogradGemmPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] v_in: &[UVec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] u_weights: &[UVec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] m_out: &mut [UVec4],
+    #[spirv(workgroup)] shared_a: &mut [u32; 2 * BUF_STRIDE_64],
+    #[spirv(workgroup)] shared_b: &mut [u32; 2 * BUF_STRIDE_64],
     #[spirv(workgroup)] shared_c: &mut [f32; 4 * 256],
 ) {
-    winograd_coop_impl::<64, 256>(
-        lid,
-        wg_id,
+    winograd_gemm_64x64_impl::<64>(
+        lid, wg_id, push, v_in, u_weights, m_out, shared_a, shared_b, shared_c,
+    );
+}
+
+#[inline(always)]
+fn load_m_row(m_in: &[u32], base: u32, pos_stride: u32, pr: u32) -> (Vec2, Vec2) {
+    let p0 = pr * 4;
+    let m0 = f16x2_to_vec2(unsafe { *m_in.index_unchecked((base + p0 * pos_stride) as usize) });
+    let m1 = f16x2_to_vec2(unsafe { *m_in.index_unchecked((base + (p0 + 1) * pos_stride) as usize) });
+    let m2 = f16x2_to_vec2(unsafe { *m_in.index_unchecked((base + (p0 + 2) * pos_stride) as usize) });
+    let m3 = f16x2_to_vec2(unsafe { *m_in.index_unchecked((base + (p0 + 3) * pos_stride) as usize) });
+
+    let t0 = m0 + m1 + m2;
+    let t1 = m1 - m2 - m3;
+    (t0, t1)
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Winograd output pixel writer takes coordinates, transformed value, bias and epilogue buffers"
+)]
+fn write_winograd_out_pixel(
+    oy: u32,
+    ox: u32,
+    value: Vec2,
+    bias_v2: Vec2,
+    u32_ch: u32,
+    push: &WinogradOutPush,
+    residual: &[u32],
+    skip: &[u32],
+    output: &mut [u32],
+) {
+    if oy < push.height && ox < push.width {
+        let out_idx = ((oy * push.width + ox) * push.features_u32 + u32_ch) as usize;
+        let biased = value + bias_v2;
+        let mut res = Vec2::new(
+            apply_activation(biased.x, push.flags),
+            apply_activation(biased.y, push.flags),
+        );
+
+        if (push.flags & FLAG_RESIDUAL) != 0 {
+            res += f16x2_to_vec2(unsafe { *residual.index_unchecked(out_idx) });
+        }
+
+        if (push.flags & FLAG_SKIP) != 0 {
+            res += f16x2_to_vec2(unsafe { *skip.index_unchecked(out_idx) });
+        }
+
+        unsafe {
+            *output.index_unchecked_mut(out_idx) = pack_f16x2_rne(res);
+        }
+    }
+}
+
+#[spirv(compute(threads(32, 8, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V compute entry point takes built-ins and storage bindings"
+)]
+pub fn cnn_winograd_out_vec4_f16(
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(push_constant)] push: &WinogradOutPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] m_in: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] bias: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] residual: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] skip: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [u32],
+) {
+    let tx = wg_id.x * 8 + lid.y;
+    let s_ty = wg_id.y;
+    let u32_ch = wg_id.z * 32 + lid.x;
+
+    if tx >= push.tiles_x || s_ty >= push.strip_ty || u32_ch >= push.features_u32 {
+        return;
+    }
+
+    let tile_idx = s_ty * push.tiles_x + tx;
+    let ty = push.ty_start + s_ty;
+    let pos_stride = push.padded_tiles * push.features_u32;
+    let base = tile_idx * push.features_u32 + u32_ch;
+
+    let (r0_0, r0_1) = load_m_row(m_in, base, pos_stride, 0);
+    let mut y00 = r0_0;
+    let mut y01 = r0_1;
+
+    let (r1_0, r1_1) = load_m_row(m_in, base, pos_stride, 1);
+    y00 += r1_0;
+    y01 += r1_1;
+    let mut y10 = r1_0;
+    let mut y11 = r1_1;
+
+    let (r2_0, r2_1) = load_m_row(m_in, base, pos_stride, 2);
+    y00 += r2_0;
+    y01 += r2_1;
+    y10 -= r2_0;
+    y11 -= r2_1;
+
+    let (r3_0, r3_1) = load_m_row(m_in, base, pos_stride, 3);
+    y10 -= r3_0;
+    y11 -= r3_1;
+
+    let bias_v2 = if (push.flags & FLAG_BIAS) != 0 {
+        f16x2_to_vec2(unsafe { *bias.index_unchecked(u32_ch as usize) })
+    } else {
+        Vec2::ZERO
+    };
+
+    let base_y = ty * 2;
+    let base_x = tx * 2;
+    write_winograd_out_pixel(base_y, base_x, y00, bias_v2, u32_ch, push, residual, skip, output);
+    write_winograd_out_pixel(
+        base_y,
+        base_x + 1,
+        y01,
+        bias_v2,
+        u32_ch,
         push,
-        input,
-        transformed_weights,
-        bias,
         residual,
         skip,
         output,
-        shared_in,
-        shared_v,
-        shared_w,
-        shared_c,
+    );
+    write_winograd_out_pixel(
+        base_y + 1,
+        base_x,
+        y10,
+        bias_v2,
+        u32_ch,
+        push,
+        residual,
+        skip,
+        output,
+    );
+    write_winograd_out_pixel(
+        base_y + 1,
+        base_x + 1,
+        y11,
+        bias_v2,
+        u32_ch,
+        push,
+        residual,
+        skip,
+        output,
     );
 }

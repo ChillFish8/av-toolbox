@@ -26,11 +26,11 @@ pub const ARTCNN_FIRST_LAYER_F16: KernelEntry = KernelEntry {
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
     push_bytes: 28,
-    workgroup: [16, 16, 1],
+    workgroup: [64, 4, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x9b1b9ca2feead574,
+    source_hash: 0x1531ada256277ded,
 };
 
 pub const ARTCNN_FIRST_LAYER_F32: KernelEntry = KernelEntry {
@@ -51,11 +51,11 @@ pub const ARTCNN_FIRST_LAYER_F32: KernelEntry = KernelEntry {
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
     push_bytes: 28,
-    workgroup: [16, 16, 1],
+    workgroup: [64, 4, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2a4aa650f0052e83,
+    source_hash: 0xb7a54e8973c84041,
 };
 
 pub const ARTCNN_LAST_LAYER_F16: KernelEntry = KernelEntry {
@@ -76,11 +76,11 @@ pub const ARTCNN_LAST_LAYER_F16: KernelEntry = KernelEntry {
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
     push_bytes: 48,
-    workgroup: [16, 16, 1],
+    workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x155fcdfb50511f1e,
+    source_hash: 0x412502011a6e43ba,
 };
 
 pub const ARTCNN_LAST_LAYER_F32: KernelEntry = KernelEntry {
@@ -101,11 +101,36 @@ pub const ARTCNN_LAST_LAYER_F32: KernelEntry = KernelEntry {
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
     push_bytes: 48,
-    workgroup: [16, 16, 1],
+    workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x71ada0978466d4d8,
+    source_hash: 0x05e218f5d0c2001a,
+};
+
+pub const ARTCNN_LAST_LAYER_VEC4_F16: KernelEntry = KernelEntry {
+    name: "artcnn_last_layer_vec4_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "artcnn_ends::artcnn_last_layer_vec4_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/cnn/artcnn_last_layer_vec4_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "artcnn_ends_artcnn_last_layer_vec4_f16",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/cnn/artcnn_last_layer_vec4_f16.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x00000008,
+    push_bytes: 48,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: true,
+    source_hash: 0x205e15b52c928dbd,
 };
 
 pub const ARTCNN_SHUFFLE: KernelEntry = KernelEntry {
@@ -155,7 +180,7 @@ pub const CNN_ADD_IN_PLACE_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xebf138ed9526aad2,
+    source_hash: 0xa1e4fb795d8bc792,
 };
 
 pub const CNN_ADD_IN_PLACE_F32: KernelEntry = KernelEntry {
@@ -206,7 +231,7 @@ pub const CNN_COOP_GEMM_W32_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: Some(32),
     needs_f16: true,
-    source_hash: 0x97a80a391cfa26a8,
+    source_hash: 0xe56297fc3375bbb6,
 };
 
 #[cfg(feature = "vulkan")]
@@ -232,7 +257,33 @@ pub const CNN_COOP_GEMM_W64_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: Some(64),
     needs_f16: true,
-    source_hash: 0xdc5833fa0795415b,
+    source_hash: 0x0e85acbda46ad853,
+};
+
+#[cfg(feature = "vulkan")]
+pub const CNN_COOP_IGEMM_128X64_W32_F16: KernelEntry = KernelEntry {
+    name: "cnn_coop_igemm_128x64_w32_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "coop_mat_128x64::cnn_coop_igemm_128x64_w32_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/cnn/cnn_coop_igemm_128x64_w32_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "",
+    #[cfg(feature = "metal")]
+    msl: &[],
+    #[cfg(feature = "metal")]
+    msl_dict: None,
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4, 5],
+    writable_bindings: 0x00000020,
+    push_bytes: 16,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: Some(32),
+    needs_f16: true,
+    source_hash: 0x7f110575884b2b57,
 };
 
 #[cfg(feature = "vulkan")]
@@ -258,7 +309,7 @@ pub const CNN_COOP_IGEMM_64X64_W32_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: Some(32),
     needs_f16: true,
-    source_hash: 0xbfdf3be0be00cc7d,
+    source_hash: 0x14802127f5afbc06,
 };
 
 #[cfg(feature = "vulkan")]
@@ -284,7 +335,7 @@ pub const CNN_COOP_IGEMM_64X64_W64_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: Some(64),
     needs_f16: true,
-    source_hash: 0xd403068402733089,
+    source_hash: 0x120ff577d1b7927a,
 };
 
 #[cfg(feature = "vulkan")]
@@ -310,7 +361,7 @@ pub const CNN_COOP_IGEMM_W32_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: Some(32),
     needs_f16: true,
-    source_hash: 0x0e406ebdbd10c82b,
+    source_hash: 0x020529379f3dde26,
 };
 
 #[cfg(feature = "vulkan")]
@@ -336,7 +387,7 @@ pub const CNN_COOP_IGEMM_W64_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: Some(64),
     needs_f16: true,
-    source_hash: 0x9146c77652a3b439,
+    source_hash: 0xdc646eb4059920e6,
 };
 
 pub const CNN_DIRECT_3X3_F16: KernelEntry = KernelEntry {
@@ -661,7 +712,7 @@ pub const CNN_PADDED_LAST_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xd970a3db962805d6,
+    source_hash: 0x12bfafc4349389b4,
 };
 
 pub const CNN_PADDED_LAST_F32: KernelEntry = KernelEntry {
@@ -686,7 +737,7 @@ pub const CNN_PADDED_LAST_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x902e144aa5b892d2,
+    source_hash: 0x85ee29145c35139c,
 };
 
 pub const CNN_STRIDED_DOWN_F16: KernelEntry = KernelEntry {
@@ -789,58 +840,6 @@ pub const CNN_STRIDED_UP_F32: KernelEntry = KernelEntry {
     source_hash: 0x9873203051157725,
 };
 
-#[cfg(feature = "vulkan")]
-pub const CNN_WINOGRAD_COOP_W32_F16: KernelEntry = KernelEntry {
-    name: "cnn_winograd_coop_w32_f16",
-    #[cfg(feature = "vulkan")]
-    entry: "winograd_coop::cnn_winograd_coop_w32_f16",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/cnn/cnn_winograd_coop_w32_f16.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "",
-    #[cfg(feature = "metal")]
-    msl: &[],
-    #[cfg(feature = "metal")]
-    msl_dict: None,
-    spec_ids: &[],
-    bindings: &[0, 1, 2, 3, 4, 5],
-    writable_bindings: 0x00000020,
-    push_bytes: 24,
-    workgroup: [128, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: Some(32),
-    needs_f16: true,
-    source_hash: 0xd5c614030857f95d,
-};
-
-#[cfg(feature = "vulkan")]
-pub const CNN_WINOGRAD_COOP_W64_F16: KernelEntry = KernelEntry {
-    name: "cnn_winograd_coop_w64_f16",
-    #[cfg(feature = "vulkan")]
-    entry: "winograd_coop::cnn_winograd_coop_w64_f16",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/cnn/cnn_winograd_coop_w64_f16.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "",
-    #[cfg(feature = "metal")]
-    msl: &[],
-    #[cfg(feature = "metal")]
-    msl_dict: None,
-    spec_ids: &[],
-    bindings: &[0, 1, 2, 3, 4, 5],
-    writable_bindings: 0x00000020,
-    push_bytes: 24,
-    workgroup: [256, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: Some(64),
-    needs_f16: true,
-    source_hash: 0x699d156d16ad2ac1,
-};
-
 pub const CNN_WINOGRAD_FUSED_F16: KernelEntry = KernelEntry {
     name: "cnn_winograd_fused_f16",
     #[cfg(feature = "vulkan")]
@@ -866,6 +865,83 @@ pub const CNN_WINOGRAD_FUSED_F16: KernelEntry = KernelEntry {
     source_hash: 0x04861c77fcced5c0,
 };
 
+#[cfg(feature = "vulkan")]
+pub const CNN_WINOGRAD_GEMM_64X64_W32_F16: KernelEntry = KernelEntry {
+    name: "cnn_winograd_gemm_64x64_w32_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "winograd_coop::cnn_winograd_gemm_64x64_w32_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/cnn/cnn_winograd_gemm_64x64_w32_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "",
+    #[cfg(feature = "metal")]
+    msl: &[],
+    #[cfg(feature = "metal")]
+    msl_dict: None,
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 12,
+    workgroup: [128, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: Some(32),
+    needs_f16: true,
+    source_hash: 0x0841bfc17f310cfa,
+};
+
+#[cfg(feature = "vulkan")]
+pub const CNN_WINOGRAD_GEMM_64X64_W64_F16: KernelEntry = KernelEntry {
+    name: "cnn_winograd_gemm_64x64_w64_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "winograd_coop::cnn_winograd_gemm_64x64_w64_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/cnn/cnn_winograd_gemm_64x64_w64_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "",
+    #[cfg(feature = "metal")]
+    msl: &[],
+    #[cfg(feature = "metal")]
+    msl_dict: None,
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 12,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: Some(64),
+    needs_f16: true,
+    source_hash: 0xdeb42557b4d49996,
+};
+
+pub const CNN_WINOGRAD_IN_VEC4_F16: KernelEntry = KernelEntry {
+    name: "cnn_winograd_in_vec4_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "winograd_coop::cnn_winograd_in_vec4_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/cnn/cnn_winograd_in_vec4_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "winograd_coop_cnn_winograd_in_vec4_f16",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/cnn/cnn_winograd_in_vec4_f16.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 28,
+    workgroup: [128, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: true,
+    source_hash: 0x0bde7f4c9f9ee2ea,
+};
+
 pub const CNN_WINOGRAD_INPUT_TRANSFORM_F16: KernelEntry = KernelEntry {
     name: "cnn_winograd_input_transform_f16",
     #[cfg(feature = "vulkan")]
@@ -889,6 +965,31 @@ pub const CNN_WINOGRAD_INPUT_TRANSFORM_F16: KernelEntry = KernelEntry {
     subgroup_size: None,
     needs_f16: true,
     source_hash: 0x2d2f85fa03e3eca3,
+};
+
+pub const CNN_WINOGRAD_OUT_VEC4_F16: KernelEntry = KernelEntry {
+    name: "cnn_winograd_out_vec4_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "winograd_coop::cnn_winograd_out_vec4_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/cnn/cnn_winograd_out_vec4_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "winograd_coop_cnn_winograd_out_vec4_f16",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/cnn/cnn_winograd_out_vec4_f16.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4],
+    writable_bindings: 0x00000010,
+    push_bytes: 32,
+    workgroup: [32, 8, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: true,
+    source_hash: 0xff1859aaa64e091a,
 };
 
 pub const DPIR_GATHER_F16: KernelEntry = KernelEntry {
@@ -963,7 +1064,7 @@ pub const DPIR_HEAD_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x66af81de4d351b11,
+    source_hash: 0x3fffde962f3dde5b,
 };
 
 pub const DPIR_HEAD_F32: KernelEntry = KernelEntry {
@@ -988,7 +1089,7 @@ pub const DPIR_HEAD_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x5d57ded9afe9dbb2,
+    source_hash: 0xabdb188a63467bdd,
 };
 
 pub const DPIR_SCATTER_F16: KernelEntry = KernelEntry {
@@ -1071,6 +1172,7 @@ pub const ALL: &[&KernelEntry] = &[
     &ARTCNN_FIRST_LAYER_F32,
     &ARTCNN_LAST_LAYER_F16,
     &ARTCNN_LAST_LAYER_F32,
+    &ARTCNN_LAST_LAYER_VEC4_F16,
     &ARTCNN_SHUFFLE,
     &CNN_ADD_IN_PLACE_F16,
     &CNN_ADD_IN_PLACE_F32,
@@ -1078,6 +1180,8 @@ pub const ALL: &[&KernelEntry] = &[
     &CNN_COOP_GEMM_W32_F16,
     #[cfg(feature = "vulkan")]
     &CNN_COOP_GEMM_W64_F16,
+    #[cfg(feature = "vulkan")]
+    &CNN_COOP_IGEMM_128X64_W32_F16,
     #[cfg(feature = "vulkan")]
     &CNN_COOP_IGEMM_64X64_W32_F16,
     #[cfg(feature = "vulkan")]
@@ -1104,12 +1208,14 @@ pub const ALL: &[&KernelEntry] = &[
     &CNN_STRIDED_DOWN_F32,
     &CNN_STRIDED_UP_F16,
     &CNN_STRIDED_UP_F32,
-    #[cfg(feature = "vulkan")]
-    &CNN_WINOGRAD_COOP_W32_F16,
-    #[cfg(feature = "vulkan")]
-    &CNN_WINOGRAD_COOP_W64_F16,
     &CNN_WINOGRAD_FUSED_F16,
+    #[cfg(feature = "vulkan")]
+    &CNN_WINOGRAD_GEMM_64X64_W32_F16,
+    #[cfg(feature = "vulkan")]
+    &CNN_WINOGRAD_GEMM_64X64_W64_F16,
+    &CNN_WINOGRAD_IN_VEC4_F16,
     &CNN_WINOGRAD_INPUT_TRANSFORM_F16,
+    &CNN_WINOGRAD_OUT_VEC4_F16,
     &DPIR_GATHER_F16,
     &DPIR_GATHER_F32,
     &DPIR_HEAD_F16,
