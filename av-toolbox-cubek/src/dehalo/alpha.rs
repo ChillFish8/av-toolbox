@@ -1,9 +1,9 @@
 use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use super::LinearPush;
+use super::{LinearPush, PlanePush};
 use crate::DevicePlane;
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::shaders::dehalo as dehalo_shaders;
 
 /// Everything `dehalo/alpha` runs with, on one plane of `bits`-bit samples.
@@ -281,4 +281,125 @@ pub fn apply_strength(
     let bindings = [planes.clip.range(), planes.remove.range(), planes.output.range()];
 
     launch_groups(client, kernel, &[], &push, &bindings, groups)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct HaloMask2DPush {
+    width: u32,
+    height: u32,
+    full: f32,
+    low: f32,
+    offset: f32,
+    span: f32,
+    high: f32,
+    peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct RepairStrengthPush {
+    width: u32,
+    height: u32,
+    darkstr: f32,
+    brightstr: f32,
+    peak: f32,
+}
+
+/// The planes one fused 3x3 halo mask blend reads and writes, all f32 and one size.
+#[derive(Debug, Clone, Copy)]
+pub struct FusedHaloPlanes<'a> {
+    pub clip: DevicePlane<'a>,
+    pub halos: DevicePlane<'a>,
+    pub output: DevicePlane<'a>,
+}
+
+/// Computes local 3x3 extremes of `clip` and `halos` in shared memory and writes `lets` directly.
+pub fn blend_halo_mask_3x3(
+    client: &GpuClient,
+    planes: FusedHaloPlanes<'_>,
+    params: &AlphaParams,
+) -> Result<(), GpuError> {
+    let constants = HaloConstants::new(params);
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = HaloMask2DPush {
+        width,
+        height,
+        full: constants.full,
+        low: constants.low,
+        offset: constants.offset,
+        span: constants.span,
+        high: constants.high,
+        peak: constants.peak,
+    };
+    let bindings = [planes.clip.range(), planes.halos.range(), planes.output.range()];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::HALO_MASK_3X3,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// The planes one fused 3x3 dual extreme pass reads and writes, all f32 and one size.
+#[derive(Debug, Clone, Copy)]
+pub struct DualExtremePlanes<'a> {
+    pub input: DevicePlane<'a>,
+    pub maximum: DevicePlane<'a>,
+    pub minimum: DevicePlane<'a>,
+}
+
+/// Writes both the 3x3 square maximum and minimum of `input` in one pass.
+pub fn dual_extreme_3x3(client: &GpuClient, planes: DualExtremePlanes<'_>) -> Result<(), GpuError> {
+    let width = planes.input.width();
+    let height = planes.input.height();
+    let push = PlanePush { width, height };
+    let bindings = [
+        planes.input.range(),
+        planes.maximum.range(),
+        planes.minimum.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::DUAL_EXTREME_3X3,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Repairs `clip` against `reference` with Repair mode 1 and applies halo strength in one pass.
+pub fn repair1_apply_strength(
+    client: &GpuClient,
+    planes: StrengthPlanes<'_>,
+    params: &AlphaParams,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = RepairStrengthPush {
+        width,
+        height,
+        darkstr: params.darkstr,
+        brightstr: params.brightstr,
+        peak: params.peak(),
+    };
+    let bindings = [planes.clip.range(), planes.remove.range(), planes.output.range()];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::REPAIR1_STRENGTH,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
 }

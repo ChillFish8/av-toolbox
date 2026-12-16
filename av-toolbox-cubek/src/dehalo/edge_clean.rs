@@ -1,10 +1,11 @@
 use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use super::DifferencePlanes;
 use super::fine::RampPlanes;
+use super::{DifferencePlanes, MergePlanes};
+use crate::DevicePlane;
 use crate::depth::Element;
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::rgvs::RepairMode;
 use crate::shaders::dehalo as dehalo_shaders;
 use crate::warp::{BlurKind, WarpParams};
@@ -183,4 +184,136 @@ pub fn offset_difference(
     let bindings = [planes.first.range(), planes.second.range(), planes.output.range()];
 
     launch_groups(client, kernel, &[], &push, &bindings, groups)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PrewittThresholdMergePush {
+    width: u32,
+    height: u32,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct OffsetDiffLevelsPush {
+    samples: u32,
+    row_stride: u32,
+    offset: f32,
+    low: f32,
+    span: f32,
+    exponent: f32,
+    peak: f32,
+}
+
+/// The planes one fused Prewitt, threshold, box-smooth, and merge pass reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct PrewittBoxMergePlanes<'a> {
+    pub clip: DevicePlane<'a>,
+    pub filtered: DevicePlane<'a>,
+    pub output: DevicePlane<'a>,
+}
+
+/// Fuses `prewitt(clip)` + `threshold_mask` + 3x3 box smooth + `merge_masked` into one pass.
+pub fn prewitt_threshold_box_merge(
+    client: &GpuClient,
+    planes: PrewittBoxMergePlanes<'_>,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: bool,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PrewittThresholdMergePush {
+        width,
+        height,
+        low,
+        high,
+        peak,
+        invert: u32::from(invert),
+    };
+    let bindings = [
+        planes.clip.range(),
+        planes.filtered.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::PREWITT_THRESHOLD_BOX_MERGE,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Fuses `offset_difference` and `levels` into one pass.
+pub fn offset_diff_levels(
+    client: &GpuClient,
+    planes: DifferencePlanes<'_>,
+    offset: f32,
+    low: f32,
+    span: f32,
+    exponent: f32,
+    peak: f32,
+) -> Result<(), GpuError> {
+    let samples = planes.output.samples();
+    let kernel = &dehalo_shaders::OFFSET_DIFF_LEVELS;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = OffsetDiffLevelsPush {
+        samples: samples as u32,
+        row_stride,
+        offset,
+        low,
+        span,
+        exponent,
+        peak,
+    };
+    let bindings = [planes.first.range(), planes.second.range(), planes.output.range()];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
+}
+
+/// Fuses `prewitt(mask)` + `threshold_mask` + `merge_masked` into one pass.
+pub fn prewitt_threshold_merge(
+    client: &GpuClient,
+    planes: MergePlanes<'_>,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: bool,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PrewittThresholdMergePush {
+        width,
+        height,
+        low,
+        high,
+        peak,
+        invert: u32::from(invert),
+    };
+    let bindings = [
+        planes.mask.range(),
+        planes.clip.range(),
+        planes.filtered.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::PREWITT_THRESHOLD_MERGE,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
 }

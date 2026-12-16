@@ -30,7 +30,7 @@ pub const APPLY_STRENGTH: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xd50ede506e86d5e0,
+    source_hash: 0x8e4c82d823c45180,
 };
 
 pub const CLAMP_BETWEEN: KernelEntry = KernelEntry {
@@ -55,7 +55,7 @@ pub const CLAMP_BETWEEN: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x0c51a0c41d556a48,
+    source_hash: 0x54a05e0639e16528,
 };
 
 pub const CONTRA_LIMIT: KernelEntry = KernelEntry {
@@ -81,6 +81,31 @@ pub const CONTRA_LIMIT: KernelEntry = KernelEntry {
     subgroup_size: None,
     needs_f16: false,
     source_hash: 0xe64f5e3a10f2f08e,
+};
+
+pub const CONTRA_SHARPEN_FUSED: KernelEntry = KernelEntry {
+    name: "contra_sharpen_fused",
+    #[cfg(feature = "vulkan")]
+    entry: "dering::contra_sharpen_fused",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/contra_sharpen_fused.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "dering_contra_sharpen_fused",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/contra_sharpen_fused.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4],
+    writable_bindings: 0x00000010,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x9b51252315b787c5,
 };
 
 pub const CONTRASHARPEN: KernelEntry = KernelEntry {
@@ -133,6 +158,31 @@ pub const DIFFERENCE: KernelEntry = KernelEntry {
     source_hash: 0x44afeed8a8fea9f4,
 };
 
+pub const DUAL_EXTREME_3X3: KernelEntry = KernelEntry {
+    name: "dual_extreme_3x3",
+    #[cfg(feature = "vulkan")]
+    entry: "alpha::dual_extreme_3x3",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/dual_extreme_3x3.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "alpha_dual_extreme_3x3",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/dual_extreme_3x3.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000006,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x670031d08065e3d5,
+};
+
 pub const HALO_MASK: KernelEntry = KernelEntry {
     name: "halo_mask",
     #[cfg(feature = "vulkan")]
@@ -155,7 +205,32 @@ pub const HALO_MASK: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x6b1d5f8db31d5308,
+    source_hash: 0x15549a09d86233ac,
+};
+
+pub const HALO_MASK_3X3: KernelEntry = KernelEntry {
+    name: "halo_mask_3x3",
+    #[cfg(feature = "vulkan")]
+    entry: "alpha::halo_mask_3x3",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/halo_mask_3x3.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "alpha_halo_mask_3x3",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/halo_mask_3x3.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 32,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xd4cb619c14b0c5ca,
 };
 
 pub const LEVELS: KernelEntry = KernelEntry {
@@ -180,7 +255,7 @@ pub const LEVELS: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2e84d8c7bd812961,
+    source_hash: 0x9e42666b40ad1473,
 };
 
 pub const LIMIT_FILTER: KernelEntry = KernelEntry {
@@ -205,7 +280,32 @@ pub const LIMIT_FILTER: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x1306721842013374,
+    source_hash: 0x7974440b45c28694,
+};
+
+pub const LIMIT_RING_MERGE: KernelEntry = KernelEntry {
+    name: "limit_ring_merge",
+    #[cfg(feature = "vulkan")]
+    entry: "dering::limit_ring_merge",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/limit_ring_merge.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "dering_limit_ring_merge",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/limit_ring_merge.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4],
+    writable_bindings: 0x00000010,
+    push_bytes: 28,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x5f698c4951caef40,
 };
 
 pub const MERGE_MASKED: KernelEntry = KernelEntry {
@@ -233,6 +333,31 @@ pub const MERGE_MASKED: KernelEntry = KernelEntry {
     source_hash: 0x59f98497c11630e4,
 };
 
+pub const OFFSET_DIFF_LEVELS: KernelEntry = KernelEntry {
+    name: "offset_diff_levels",
+    #[cfg(feature = "vulkan")]
+    entry: "edge_clean::offset_diff_levels",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/offset_diff_levels.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "edge_clean_offset_diff_levels",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/offset_diff_levels.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 28,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xf5d481f0be76bca8,
+};
+
 pub const OFFSET_DIFFERENCE: KernelEntry = KernelEntry {
     name: "offset_difference",
     #[cfg(feature = "vulkan")]
@@ -258,6 +383,31 @@ pub const OFFSET_DIFFERENCE: KernelEntry = KernelEntry {
     source_hash: 0x1de23b5ff10e2252,
 };
 
+pub const OUTSIDE_BOX_SCALE_MERGE: KernelEntry = KernelEntry {
+    name: "outside_box_scale_merge",
+    #[cfg(feature = "vulkan")]
+    entry: "fine::outside_box_scale_merge",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/outside_box_scale_merge.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fine_outside_box_scale_merge",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/outside_box_scale_merge.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4, 5],
+    writable_bindings: 0x00000020,
+    push_bytes: 20,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x51e0525345a8868f,
+};
+
 pub const OUTSIDE_MASK: KernelEntry = KernelEntry {
     name: "outside_mask",
     #[cfg(feature = "vulkan")]
@@ -280,7 +430,107 @@ pub const OUTSIDE_MASK: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xc58e454a73bb500d,
+    source_hash: 0x7d497cb053d5f92d,
+};
+
+pub const PREWITT_DUAL_RAMP: KernelEntry = KernelEntry {
+    name: "prewitt_dual_ramp",
+    #[cfg(feature = "vulkan")]
+    entry: "fine::prewitt_dual_ramp",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/prewitt_dual_ramp.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fine_prewitt_dual_ramp",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/prewitt_dual_ramp.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000006,
+    push_bytes: 28,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x930dc2ea02a55188,
+};
+
+pub const PREWITT_THRESHOLD: KernelEntry = KernelEntry {
+    name: "prewitt_threshold",
+    #[cfg(feature = "vulkan")]
+    entry: "dering::prewitt_threshold",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/prewitt_threshold.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "dering_prewitt_threshold",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/prewitt_threshold.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xc7a12bf095a2c5ec,
+};
+
+pub const PREWITT_THRESHOLD_BOX_MERGE: KernelEntry = KernelEntry {
+    name: "prewitt_threshold_box_merge",
+    #[cfg(feature = "vulkan")]
+    entry: "edge_clean::prewitt_threshold_box_merge",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/prewitt_threshold_box_merge.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "edge_clean_prewitt_threshold_box_merge",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/prewitt_threshold_box_merge.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xc7e47b2d37a28782,
+};
+
+pub const PREWITT_THRESHOLD_MERGE: KernelEntry = KernelEntry {
+    name: "prewitt_threshold_merge",
+    #[cfg(feature = "vulkan")]
+    entry: "edge_clean::prewitt_threshold_merge",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/prewitt_threshold_merge.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "edge_clean_prewitt_threshold_merge",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/prewitt_threshold_merge.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x00000008,
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x9bca5d7eef9c7c95,
 };
 
 pub const RAMP: KernelEntry = KernelEntry {
@@ -305,7 +555,82 @@ pub const RAMP: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xcd7528e45b76d345,
+    source_hash: 0xc540cb6eecc9baf9,
+};
+
+pub const REPAIR13_YAHR_COMBINE: KernelEntry = KernelEntry {
+    name: "repair13_yahr_combine",
+    #[cfg(feature = "vulkan")]
+    entry: "yahr::repair13_yahr_combine",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/repair13_yahr_combine.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "yahr_repair13_yahr_combine",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/repair13_yahr_combine.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x00000008,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x6ee4ffe3ca44c24e,
+};
+
+pub const REPAIR1_CONTRASHARPEN: KernelEntry = KernelEntry {
+    name: "repair1_contrasharpen",
+    #[cfg(feature = "vulkan")]
+    entry: "fine::repair1_contrasharpen",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/repair1_contrasharpen.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fine_repair1_contrasharpen",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/repair1_contrasharpen.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4],
+    writable_bindings: 0x00000010,
+    push_bytes: 12,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x870fbb9af830746c,
+};
+
+pub const REPAIR1_STRENGTH: KernelEntry = KernelEntry {
+    name: "repair1_strength",
+    #[cfg(feature = "vulkan")]
+    entry: "alpha::repair1_strength",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/repair1_strength.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "alpha_repair1_strength",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/repair1_strength.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 20,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x1183cb84135c5749,
 };
 
 pub const RING_MASK: KernelEntry = KernelEntry {
@@ -358,6 +683,56 @@ pub const SCALE_VALUES: KernelEntry = KernelEntry {
     source_hash: 0x470081118ca21201,
 };
 
+pub const SCALED_EXTREME_3X3: KernelEntry = KernelEntry {
+    name: "scaled_extreme_3x3",
+    #[cfg(feature = "vulkan")]
+    entry: "fine::scaled_extreme_3x3",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/scaled_extreme_3x3.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fine_scaled_extreme_3x3",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/scaled_extreme_3x3.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[0, 1],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 16,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xf953eb0aa435b832,
+};
+
+pub const SMOOTH_BINOMIAL_DIFF: KernelEntry = KernelEntry {
+    name: "smooth_binomial_diff",
+    #[cfg(feature = "vulkan")]
+    entry: "yahr::smooth_binomial_diff",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/dehalo/smooth_binomial_diff.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "yahr_smooth_binomial_diff",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/dehalo/smooth_binomial_diff.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x64587a16a01e501e,
+};
+
 pub const THRESHOLD_MASK: KernelEntry = KernelEntry {
     name: "threshold_mask",
     #[cfg(feature = "vulkan")]
@@ -405,24 +780,39 @@ pub const YAHR_COMBINE: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xf8d882fa8a3c0588,
+    source_hash: 0x4a35761a309b1f78,
 };
 
 pub const ALL: &[&KernelEntry] = &[
     &APPLY_STRENGTH,
     &CLAMP_BETWEEN,
     &CONTRA_LIMIT,
+    &CONTRA_SHARPEN_FUSED,
     &CONTRASHARPEN,
     &DIFFERENCE,
+    &DUAL_EXTREME_3X3,
     &HALO_MASK,
+    &HALO_MASK_3X3,
     &LEVELS,
     &LIMIT_FILTER,
+    &LIMIT_RING_MERGE,
     &MERGE_MASKED,
+    &OFFSET_DIFF_LEVELS,
     &OFFSET_DIFFERENCE,
+    &OUTSIDE_BOX_SCALE_MERGE,
     &OUTSIDE_MASK,
+    &PREWITT_DUAL_RAMP,
+    &PREWITT_THRESHOLD,
+    &PREWITT_THRESHOLD_BOX_MERGE,
+    &PREWITT_THRESHOLD_MERGE,
     &RAMP,
+    &REPAIR13_YAHR_COMBINE,
+    &REPAIR1_CONTRASHARPEN,
+    &REPAIR1_STRENGTH,
     &RING_MASK,
     &SCALE_VALUES,
+    &SCALED_EXTREME_3X3,
+    &SMOOTH_BINOMIAL_DIFF,
     &THRESHOLD_MASK,
     &YAHR_COMBINE,
 ];

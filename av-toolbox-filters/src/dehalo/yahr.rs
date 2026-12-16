@@ -12,18 +12,10 @@ use av_toolbox_core::{
     StreamType,
 };
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_cubek::dehalo::yahr::{YahrParams, YahrPlanes, yahr_combine};
-use av_toolbox_cubek::dehalo::{DifferencePlanes, difference};
+use av_toolbox_cubek::dehalo::DifferencePlanes;
+use av_toolbox_cubek::dehalo::yahr::{YahrParams, YahrPlanes, repair13_yahr_combine, smooth_binomial_diff};
 use av_toolbox_cubek::depth::Element;
-use av_toolbox_cubek::neighbourhood::{
-    BinomialChain,
-    MinBlurPlanes,
-    NeighbourPlanes,
-    Smooth,
-    min_blur,
-    smooth,
-};
-use av_toolbox_cubek::rgvs::{RepairMode, RepairPlanes, repair};
+use av_toolbox_cubek::neighbourhood::{BinomialChain, MinBlurPlanes, min_blur};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
@@ -110,8 +102,9 @@ pub(crate) fn yahr_params(args: &YahrArgs, sample: SampleFormat) -> Result<YahrP
     })
 }
 
-/// Runs MinBlur radius 2 then a binomial smooth on `input`, into a fresh scratch plane.
-fn min_blur_then_smooth(
+/// Runs MinBlur radius 2 then a fused binomial smooth and difference against `input`, into a fresh
+/// scratch plane.
+fn min_blur_detail(
     client: &GpuClient,
     context: &FrameContext,
     min_blur_chain: &BinomialChain,
@@ -134,15 +127,16 @@ fn min_blur_then_smooth(
     };
     min_blur(client, min_blur_planes, min_blur_chain)?;
 
-    let blurred = Scratch::new::<f32>(context, width, height);
-    let blurred_plane = blurred.plane();
-    let smooth_planes = NeighbourPlanes {
-        input: picked_plane,
-        output: blurred_plane,
+    let detail = Scratch::new::<f32>(context, width, height);
+    let detail_plane = detail.plane();
+    let diff_planes = DifferencePlanes {
+        first: input,
+        second: picked_plane,
+        output: detail_plane,
     };
-    smooth(client, smooth_planes, Smooth::Binomial)?;
+    smooth_binomial_diff(client, diff_planes)?;
 
-    Ok(blurred)
+    Ok(detail)
 }
 
 /// Runs havsfunc's YAHR on one f32 plane, limiting its detail to the detail of its warped self.
@@ -157,49 +151,24 @@ fn yahr(
     let width = input.width();
     let height = input.height();
 
-    let blurred = min_blur_then_smooth(client, context, min_blur_chain, input)?;
-    let blurred_plane = blurred.plane();
-    let detail = Scratch::new::<f32>(context, width, height);
+    let detail = min_blur_detail(client, context, min_blur_chain, input)?;
     let detail_plane = detail.plane();
-    let detail_planes = DifferencePlanes {
-        first: input,
-        second: blurred_plane,
-        output: detail_plane,
-    };
-    difference(client, detail_planes)?;
 
     let warped = Scratch::new::<f32>(context, width, height);
     let warped_plane = warped.plane();
     let warp_params = params.warp_params();
     padded_warp(client, context, input, warped_plane, &warp_params)?;
 
-    let warped_blurred = min_blur_then_smooth(client, context, min_blur_chain, warped_plane)?;
-    let warped_blurred_plane = warped_blurred.plane();
-    let warped_detail = Scratch::new::<f32>(context, width, height);
+    let warped_detail = min_blur_detail(client, context, min_blur_chain, warped_plane)?;
     let warped_detail_plane = warped_detail.plane();
-    let warped_detail_planes = DifferencePlanes {
-        first: warped_plane,
-        second: warped_blurred_plane,
-        output: warped_detail_plane,
-    };
-    difference(client, warped_detail_planes)?;
-
-    let limited = Scratch::new::<f32>(context, width, height);
-    let limited_plane = limited.plane();
-    let limit_planes = RepairPlanes {
-        clip: detail_plane,
-        reference: warped_detail_plane,
-        output: limited_plane,
-    };
-    repair(client, limit_planes, RepairMode::Thirteen)?;
 
     let combine_planes = YahrPlanes {
         clip: input,
         detail: detail_plane,
-        limited: limited_plane,
+        limited: warped_detail_plane,
         output,
     };
-    yahr_combine(client, combine_planes)
+    repair13_yahr_combine(client, combine_planes)
 }
 
 fn not_frames() -> StageError {

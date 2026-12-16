@@ -1,9 +1,9 @@
 use av_toolbox_gpu::{GpuClient, GpuError};
 
-use super::LinearPush;
+use super::{DifferencePlanes, LinearPush, PlanePush};
 use crate::DevicePlane;
 use crate::depth::Element;
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::shaders::dehalo as dehalo_shaders;
 use crate::warp::{BlurKind, WarpParams};
 
@@ -61,4 +61,45 @@ pub fn yahr_combine(client: &GpuClient, planes: YahrPlanes<'_>) -> Result<(), Gp
     ];
 
     launch_groups(client, kernel, &[], &push, &bindings, groups)
+}
+
+/// Computes a 3x3 binomial smooth of `second` and writes `first - blurred` into `output`.
+pub fn smooth_binomial_diff(client: &GpuClient, planes: DifferencePlanes<'_>) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PlanePush { width, height };
+    let bindings = [planes.first.range(), planes.second.range(), planes.output.range()];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::SMOOTH_BINOMIAL_DIFF,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Fuses Repair mode 13 (`detail` against `limited` as warped detail) with `yahr_combine`.
+pub fn repair13_yahr_combine(client: &GpuClient, planes: YahrPlanes<'_>) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PlanePush { width, height };
+    let bindings = [
+        planes.clip.range(),
+        planes.detail.range(),
+        planes.limited.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::REPAIR13_YAHR_COMBINE,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
 }

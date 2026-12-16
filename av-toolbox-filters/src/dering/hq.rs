@@ -13,17 +13,14 @@ use av_toolbox_core::{
 };
 use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::dehalo::dering::{
-    ContraPlanes,
+    ContraSharpenFusedPlanes,
     DeringParams,
-    LimitPlanes,
-    RingPlanes,
-    contra_limit,
-    limit_filter,
-    ring_mask,
+    LimitRingMergePlanes,
+    contra_sharpen_fused,
+    limit_ring_merge,
+    prewitt_threshold,
 };
-use av_toolbox_cubek::dehalo::edge_clean::threshold_mask;
 use av_toolbox_cubek::dehalo::fine::RampPlanes;
-use av_toolbox_cubek::dehalo::{DifferencePlanes, MergePlanes, difference, merge_masked};
 use av_toolbox_cubek::hysteresis::{HysteresisPlanes, hysteresis};
 use av_toolbox_cubek::neighbourhood::{
     BinomialChain,
@@ -35,7 +32,6 @@ use av_toolbox_cubek::neighbourhood::{
     extreme,
     median,
     min_blur,
-    prewitt,
     spread,
 };
 use av_toolbox_cubek::rgvs::{RepairMode, RepairPlanes, repair};
@@ -313,40 +309,14 @@ fn contra_sharpen(
     };
     sharp_chain.apply(client, method_planes)?;
 
-    let sharpened = Scratch::new::<f32>(context, width, height);
-    let sharpened_plane = sharpened.plane();
-    let sharpened_diff_planes = DifferencePlanes {
-        first: pre_plane,
-        second: method_plane,
-        output: sharpened_plane,
-    };
-    difference(client, sharpened_diff_planes)?;
-
-    let removed = Scratch::new::<f32>(context, width, height);
-    let removed_plane = removed.plane();
-    let removed_diff_planes = DifferencePlanes {
-        first: input,
-        second: min_blurred,
-        output: removed_plane,
-    };
-    difference(client, removed_diff_planes)?;
-
-    let repaired = Scratch::new::<f32>(context, width, height);
-    let repaired_plane = repaired.plane();
-    let repair_planes = RepairPlanes {
-        clip: sharpened_plane,
-        reference: removed_plane,
-        output: repaired_plane,
-    };
-    repair(client, repair_planes, RepairMode::One)?;
-
-    let contra_planes = ContraPlanes {
-        smoothed: min_blurred,
-        sharpened: sharpened_plane,
-        repaired: repaired_plane,
+    let contra_planes = ContraSharpenFusedPlanes {
+        input,
+        min_blurred,
+        pre: pre_plane,
+        method: method_plane,
         output,
     };
-    contra_limit(client, contra_planes)
+    contra_sharpen_fused(client, contra_planes)
 }
 
 /// The seed-and-keep hysteresis pass that joins the ring mask's edges, `pm_median` seeding
@@ -438,33 +408,14 @@ fn hq_dering(
         None => smoothed_plane,
     };
 
-    let limited = Scratch::new::<f32>(context, width, height);
-    let limited_plane = limited.plane();
-    let limit_planes = LimitPlanes {
-        plane: input,
-        filtered: repaired_plane,
-        output: limited_plane,
-    };
-    let thr = params.scale(params.thr);
-    let darkthr = params.scale(params.darkthr);
-    limit_filter(client, limit_planes, thr, darkthr, params.elast)?;
-
-    let edges = Scratch::new::<f32>(context, width, height);
-    let edges_plane = edges.plane();
-    let edge_planes = NeighbourPlanes {
-        input,
-        output: edges_plane,
-    };
-    prewitt(client, edge_planes, peak)?;
-
     let pm = Scratch::new::<f32>(context, width, height);
     let pm_plane = pm.plane();
     let floor = params.scale(params.mthr);
     let pm_planes = RampPlanes {
-        input: edges_plane,
+        input,
         output: pm_plane,
     };
-    threshold_mask(client, pm_planes, floor, f32::MAX, peak, false)?;
+    prewitt_threshold(client, pm_planes, floor, f32::MAX, peak, false)?;
 
     let pm_median = Scratch::new::<f32>(context, width, height);
     let pm_median_plane = pm_median.plane();
@@ -510,22 +461,24 @@ fn hq_dering(
         None => fmask_plane,
     };
 
-    let ring_mask_scratch = Scratch::new::<f32>(context, width, height);
-    let ring_mask_plane = ring_mask_scratch.plane();
-    let ring_planes = RingPlanes {
+    let thr = params.scale(params.thr);
+    let darkthr = params.scale(params.darkthr);
+    let merge_planes = LimitRingMergePlanes {
+        input,
+        repaired: repaired_plane,
         outer: outer_plane,
         inner: inner_plane,
-        output: ring_mask_plane,
-    };
-    ring_mask(client, ring_planes, params.incedge, peak)?;
-
-    let merge_planes = MergePlanes {
-        clip: input,
-        filtered: limited_plane,
-        mask: ring_mask_plane,
         output,
     };
-    merge_masked(client, merge_planes, peak)
+    limit_ring_merge(
+        client,
+        merge_planes,
+        thr,
+        darkthr,
+        params.elast,
+        params.incedge,
+        peak,
+    )
 }
 
 fn not_frames() -> StageError {

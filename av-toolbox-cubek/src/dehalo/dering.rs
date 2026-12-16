@@ -1,9 +1,10 @@
 use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use super::LinearPush;
+use super::fine::RampPlanes;
+use super::{LinearPush, PlanePush};
 use crate::DevicePlane;
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::rgvs::RepairMode;
 use crate::shaders::dehalo as dehalo_shaders;
 
@@ -199,6 +200,142 @@ pub fn ring_mask(
         peak,
     };
     let bindings = [planes.outer.range(), planes.inner.range(), planes.output.range()];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct PrewittThresholdPush {
+    width: u32,
+    height: u32,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct LimitRingMergePush {
+    samples: u32,
+    row_stride: u32,
+    thr: f32,
+    darkthr: f32,
+    elast: f32,
+    incedge: u32,
+    peak: f32,
+}
+
+/// The planes one fused contra-sharpen step reads and writes, all f32 and one size.
+#[derive(Debug, Clone, Copy)]
+pub struct ContraSharpenFusedPlanes<'a> {
+    pub input: DevicePlane<'a>,
+    pub min_blurred: DevicePlane<'a>,
+    pub pre: DevicePlane<'a>,
+    pub method: DevicePlane<'a>,
+    pub output: DevicePlane<'a>,
+}
+
+/// Fuses the two differences, Repair mode 1, and `contra_limit` in `dering/hq` into one pass.
+pub fn contra_sharpen_fused(
+    client: &GpuClient,
+    planes: ContraSharpenFusedPlanes<'_>,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PlanePush { width, height };
+    let bindings = [
+        planes.input.range(),
+        planes.min_blurred.range(),
+        planes.pre.range(),
+        planes.method.range(),
+        planes.output.range(),
+    ];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::CONTRA_SHARPEN_FUSED,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// Fuses `prewitt` and `threshold_mask` into one pass.
+pub fn prewitt_threshold(
+    client: &GpuClient,
+    planes: RampPlanes<'_>,
+    low: f32,
+    high: f32,
+    peak: f32,
+    invert: bool,
+) -> Result<(), GpuError> {
+    let width = planes.output.width();
+    let height = planes.output.height();
+    let push = PrewittThresholdPush {
+        width,
+        height,
+        low,
+        high,
+        peak,
+        invert: u32::from(invert),
+    };
+    let bindings = [planes.input.range(), planes.output.range()];
+
+    launch_2d(
+        client,
+        &dehalo_shaders::PREWITT_THRESHOLD,
+        &[],
+        &push,
+        &bindings,
+        width,
+        height,
+    )
+}
+
+/// The planes one fused limit-filter, ring-mask, and merge step reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct LimitRingMergePlanes<'a> {
+    pub input: DevicePlane<'a>,
+    pub repaired: DevicePlane<'a>,
+    pub outer: DevicePlane<'a>,
+    pub inner: DevicePlane<'a>,
+    pub output: DevicePlane<'a>,
+}
+
+/// Fuses `limit_filter`, `ring_mask`, and `merge_masked` into one pass.
+pub fn limit_ring_merge(
+    client: &GpuClient,
+    planes: LimitRingMergePlanes<'_>,
+    thr: f32,
+    darkthr: f32,
+    elast: f32,
+    incedge: bool,
+    peak: f32,
+) -> Result<(), GpuError> {
+    let samples = planes.output.samples();
+    let kernel = &dehalo_shaders::LIMIT_RING_MERGE;
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
+    let push = LimitRingMergePush {
+        samples: samples as u32,
+        row_stride,
+        thr,
+        darkthr,
+        elast,
+        incedge: u32::from(incedge),
+        peak,
+    };
+    let bindings = [
+        planes.input.range(),
+        planes.repaired.range(),
+        planes.outer.range(),
+        planes.inner.range(),
+        planes.output.range(),
+    ];
 
     launch_groups(client, kernel, &[], &push, &bindings, groups)
 }

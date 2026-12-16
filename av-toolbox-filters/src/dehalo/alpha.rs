@@ -16,18 +16,19 @@ use av_toolbox_cubek::dehalo::alpha::{
     AlphaParams,
     AlphaSizes,
     ClampPlanes,
-    HaloPlanes,
+    DualExtremePlanes,
+    FusedHaloPlanes,
     MAX_SUPERSAMPLED,
     StrengthPlanes,
     alpha_sizes,
     apply_strength,
-    blend_halo_mask,
+    blend_halo_mask_3x3,
     clamp_between,
+    dual_extreme_3x3,
     m4,
+    repair1_apply_strength,
 };
-use av_toolbox_cubek::neighbourhood::{Extreme, NeighbourPlanes, Shape, extreme};
 use av_toolbox_cubek::resize::{Kernel, ResizePlanes, Weights, apply_float, centred_taps, upload};
-use av_toolbox_cubek::rgvs::{RepairMode, RepairPlanes, repair};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
@@ -222,18 +223,6 @@ fn resize_into(
     apply_float(client, planes, &tables.across, &tables.down)
 }
 
-/// Writes one plane's 3x3 maximum or minimum into `output`.
-fn extreme_into(
-    client: &GpuClient,
-    input: DevicePlane<'_>,
-    output: DevicePlane<'_>,
-    which: Extreme,
-) -> Result<(), GpuError> {
-    let planes = NeighbourPlanes { input, output };
-
-    extreme(client, planes, which, Shape::Square)
-}
-
 /// Runs `dehalo/alpha` on one f32 plane.
 pub(super) fn dehalo_alpha(
     client: &GpuClient,
@@ -254,52 +243,37 @@ pub(super) fn dehalo_alpha(
     resize_into(client, context, input, small_plane, &tables.down)?;
     resize_into(client, context, small_plane, halos_plane, &tables.up)?;
 
-    let clip_max = Scratch::new::<f32>(context, width, height);
-    let clip_min = Scratch::new::<f32>(context, width, height);
-    let halo_max = Scratch::new::<f32>(context, width, height);
-    let halo_min = Scratch::new::<f32>(context, width, height);
-    let clip_max_plane = clip_max.plane();
-    let clip_min_plane = clip_min.plane();
-    let halo_max_plane = halo_max.plane();
-    let halo_min_plane = halo_min.plane();
-    extreme_into(client, input, clip_max_plane, Extreme::Maximum)?;
-    extreme_into(client, input, clip_min_plane, Extreme::Minimum)?;
-    extreme_into(client, halos_plane, halo_max_plane, Extreme::Maximum)?;
-    extreme_into(client, halos_plane, halo_min_plane, Extreme::Minimum)?;
-
     let lets = Scratch::new::<f32>(context, width, height);
     let lets_plane = lets.plane();
-    let halo_planes = HaloPlanes {
+    let halo_planes = FusedHaloPlanes {
         clip: input,
         halos: halos_plane,
-        clip_max: clip_max_plane,
-        clip_min: clip_min_plane,
-        halo_max: halo_max_plane,
-        halo_min: halo_min_plane,
         output: lets_plane,
     };
-    blend_halo_mask(client, halo_planes, params)?;
+    blend_halo_mask_3x3(client, halo_planes, params)?;
 
-    let remove = Scratch::new::<f32>(context, width, height);
-    let remove_plane = remove.plane();
     match &tables.supersampled {
         None => {
-            let planes = RepairPlanes {
+            let strength_planes = StrengthPlanes {
                 clip: input,
-                reference: lets_plane,
-                output: remove_plane,
+                remove: lets_plane,
+                output,
             };
-            repair(client, planes, RepairMode::One)?;
+            repair1_apply_strength(client, strength_planes, params)
         },
-        Some(large) => supersampled_clamp(client, context, large, input, lets_plane, remove_plane)?,
-    }
+        Some(large) => {
+            let remove = Scratch::new::<f32>(context, width, height);
+            let remove_plane = remove.plane();
+            supersampled_clamp(client, context, large, input, lets_plane, remove_plane)?;
 
-    let strength_planes = StrengthPlanes {
-        clip: input,
-        remove: remove_plane,
-        output,
-    };
-    apply_strength(client, strength_planes, params)
+            let strength_planes = StrengthPlanes {
+                clip: input,
+                remove: remove_plane,
+                output,
+            };
+            apply_strength(client, strength_planes, params)
+        },
+    }
 }
 
 /// Clamps the upscaled clip between the upscaled local extremes of `lets`, then scales it back.
@@ -319,8 +293,12 @@ fn supersampled_clamp(
     let lets_min = Scratch::new::<f32>(context, width, height);
     let lets_max_plane = lets_max.plane();
     let lets_min_plane = lets_min.plane();
-    extreme_into(client, lets, lets_max_plane, Extreme::Maximum)?;
-    extreme_into(client, lets, lets_min_plane, Extreme::Minimum)?;
+    let extreme_planes = DualExtremePlanes {
+        input: lets,
+        maximum: lets_max_plane,
+        minimum: lets_min_plane,
+    };
+    dual_extreme_3x3(client, extreme_planes)?;
 
     let clip_up = Scratch::new::<f32>(context, large_width, large_height);
     let highest = Scratch::new::<f32>(context, large_width, large_height);

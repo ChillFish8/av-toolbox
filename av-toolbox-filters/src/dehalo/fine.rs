@@ -16,14 +16,14 @@ use av_toolbox_cubek::dehalo::alpha::AlphaParams;
 use av_toolbox_cubek::dehalo::fine::{
     ContrastPlanes,
     FineParams,
-    OutsidePlanes,
+    OutsideMergePlanes,
+    PrewittDualRampPlanes,
     RampPlanes,
-    contrasharpen,
-    outside_mask,
-    ramp,
-    scale_values,
+    outside_box_scale_merge,
+    prewitt_dual_ramp,
+    repair1_contrasharpen,
+    scaled_extreme_3x3,
 };
-use av_toolbox_cubek::dehalo::{MergePlanes, merge_masked};
 use av_toolbox_cubek::neighbourhood::{
     Expansion,
     Extreme,
@@ -33,7 +33,6 @@ use av_toolbox_cubek::neighbourhood::{
     expansion_passes,
     extreme,
     median,
-    prewitt,
     smooth,
 };
 use av_toolbox_cubek::rgvs::{RepairMode, RepairPlanes, repair};
@@ -281,25 +280,16 @@ fn fine_dehalo(
         };
         repair(client, first_repair_planes, RepairMode::One)?;
 
-        let repaired = Scratch::new::<f32>(context, width, height);
-        let repaired_plane = repaired.plane();
-        let second_repair_planes = RepairPlanes {
-            clip: blurred_plane,
-            reference: first_plane,
-            output: repaired_plane,
-        };
-        repair(client, second_repair_planes, RepairMode::One)?;
-
         let contrasharpened = Scratch::new::<f32>(context, width, height);
         let contrasharpened_plane = contrasharpened.plane();
         let contrast_planes = ContrastPlanes {
             dehaloed: dehaloed_plane,
             blurred: blurred_plane,
-            repaired: repaired_plane,
+            repaired: first_plane,
             clip: input,
             output: contrasharpened_plane,
         };
-        contrasharpen(client, contrast_planes, params.contra)?;
+        repair1_contrasharpen(client, contrast_planes, params.contra)?;
 
         contrasharpened_scratch = Some(contrasharpened);
     }
@@ -309,33 +299,28 @@ fn fine_dehalo(
         None => dehaloed_plane,
     };
 
-    let edges = Scratch::new::<f32>(context, width, height);
-    let edges_plane = edges.plane();
-    let edge_planes = NeighbourPlanes {
-        input,
-        output: edges_plane,
-    };
-    prewitt(client, edge_planes, peak)?;
-
     let strong = Scratch::new::<f32>(context, width, height);
+    let light = Scratch::new::<f32>(context, width, height);
     let strong_plane = strong.plane();
+    let light_plane = light.plane();
     let strong_low = params.alpha.scale(params.thmi);
     let strong_range = params.thma - params.thmi;
-    let strong_ramp_planes = RampPlanes {
-        input: edges_plane,
-        output: strong_plane,
-    };
-    ramp(client, strong_ramp_planes, strong_low, strong_range, peak)?;
-
-    let light = Scratch::new::<f32>(context, width, height);
-    let light_plane = light.plane();
     let light_low = params.alpha.scale(params.thlimi);
     let light_range = params.thlima - params.thlimi;
-    let light_ramp_planes = RampPlanes {
-        input: edges_plane,
-        output: light_plane,
+    let dual_ramp_planes = PrewittDualRampPlanes {
+        input,
+        strong: strong_plane,
+        light: light_plane,
     };
-    ramp(client, light_ramp_planes, light_low, light_range, peak)?;
+    prewitt_dual_ramp(
+        client,
+        dual_ramp_planes,
+        strong_low,
+        strong_range,
+        light_low,
+        light_range,
+        peak,
+    )?;
 
     let rectangle = expansion_passes(across, down, Expansion::Rectangle);
     let large = Scratch::new::<f32>(context, width, height);
@@ -361,24 +346,31 @@ fn fine_dehalo(
         Extreme::Maximum,
     )?;
 
-    let brightened = Scratch::new::<f32>(context, width, height);
-    let brightened_plane = brightened.plane();
-    let brighten_planes = RampPlanes {
-        input: grown_plane,
-        output: brightened_plane,
-    };
-    scale_values(client, brighten_planes, 4.0, peak)?;
-
     let thinned = Scratch::new::<f32>(context, width, height);
     let thinned_plane = thinned.plane();
-    expand_into(
-        client,
-        context,
-        brightened_plane,
-        thinned_plane,
-        &ellipse,
-        Extreme::Minimum,
-    )?;
+    if ellipse.len() == 1 {
+        let scaled_planes = RampPlanes {
+            input: grown_plane,
+            output: thinned_plane,
+        };
+        scaled_extreme_3x3(client, scaled_planes, 4.0, peak, Extreme::Minimum, ellipse[0])?;
+    } else {
+        let first_thinned = Scratch::new::<f32>(context, width, height);
+        let first_thinned_plane = first_thinned.plane();
+        let scaled_planes = RampPlanes {
+            input: grown_plane,
+            output: first_thinned_plane,
+        };
+        scaled_extreme_3x3(client, scaled_planes, 4.0, peak, Extreme::Minimum, ellipse[0])?;
+        expand_into(
+            client,
+            context,
+            first_thinned_plane,
+            thinned_plane,
+            &ellipse[1..],
+            Extreme::Minimum,
+        )?;
+    }
 
     let shrink = Scratch::new::<f32>(context, width, height);
     let shrink_plane = shrink.plane();
@@ -388,39 +380,15 @@ fn fine_dehalo(
     };
     shrink_blur.apply_as(client, shrink_planes, Edge::Reflect, Storage::F32)?;
 
-    let band = Scratch::new::<f32>(context, width, height);
-    let band_plane = band.plane();
-    let outside_planes = OutsidePlanes {
+    let outside_merge_planes = OutsideMergePlanes {
         large: large_plane,
         strong: strong_plane,
         shrink: shrink_plane,
-        output: band_plane,
-    };
-    outside_mask(client, outside_planes, params.excl, params.edgeproc, peak)?;
-
-    let blurred_band = Scratch::new::<f32>(context, width, height);
-    let blurred_band_plane = blurred_band.plane();
-    let blurred_band_planes = NeighbourPlanes {
-        input: band_plane,
-        output: blurred_band_plane,
-    };
-    smooth(client, blurred_band_planes, Smooth::Box)?;
-
-    let outside = Scratch::new::<f32>(context, width, height);
-    let outside_plane = outside.plane();
-    let outside_scale_planes = RampPlanes {
-        input: blurred_band_plane,
-        output: outside_plane,
-    };
-    scale_values(client, outside_scale_planes, 2.0, peak)?;
-
-    let merge_planes = MergePlanes {
         clip: input,
-        filtered: sharpened,
-        mask: outside_plane,
+        sharpened,
         output,
     };
-    merge_masked(client, merge_planes, peak)
+    outside_box_scale_merge(client, outside_merge_planes, params.excl, params.edgeproc, peak)
 }
 
 fn not_frames() -> StageError {

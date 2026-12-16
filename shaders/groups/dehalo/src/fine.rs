@@ -1,7 +1,10 @@
+use av_toolbox_shader_common::border::mirror_index;
 use av_toolbox_shader_common::coords::linear_id_2d;
-use spirv_std::arch::IndexUnchecked;
+use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::spirv;
+
+use super::common::{box_3x3_from_tile, load_tile_18x18, prewitt_4dir_from_tile, repair_mode1_from_tile};
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -153,5 +156,313 @@ pub fn outside_mask(
 
     unsafe {
         *output.index_unchecked_mut(slot) = band;
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PrewittDualRampPush {
+    pub width: u32,
+    pub height: u32,
+    pub strong_low: f32,
+    pub strong_range: f32,
+    pub light_low: f32,
+    pub light_range: f32,
+    pub peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ScaledExtremePush {
+    pub width: u32,
+    pub height: u32,
+    pub factor: f32,
+    pub peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct OutsideBoxScaleMergePush {
+    pub width: u32,
+    pub height: u32,
+    pub excl: u32,
+    pub edgeproc: f32,
+    pub peak: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RepairContrasharpenPush {
+    pub width: u32,
+    pub height: u32,
+    pub level: f32,
+}
+
+#[inline(always)]
+fn in_shape(shape: u32, offset_x: i32, offset_y: i32) -> bool {
+    let square = shape == 0;
+    let plus = shape == 1 && (offset_x == 0 || offset_y == 0);
+    let horizontal = shape == 2 && offset_y == 0;
+    let vertical = shape == 3 && offset_x == 0;
+    let corners = shape == 4 && offset_x != 0 && offset_y != 0;
+
+    square || plus || horizontal || vertical || corners
+}
+
+#[inline(always)]
+fn outside_sample(large: f32, edge: f32, shrink: f32, excl: u32, edgeproc: f32, peak: f32) -> f32 {
+    let inside = if excl == 1 { edge.max(shrink) } else { edge };
+    let doubled = (large - inside) * 2.0;
+    let mut band = doubled.clamp(0.0, peak);
+    if edgeproc > 0.0 {
+        let widened = band + edge * edgeproc * 0.66;
+        band = widened.clamp(0.0, peak);
+    }
+
+    band
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup tile and storage buffers explicitly"
+)]
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn prewitt_dual_ramp(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &PrewittDualRampPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] strong: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] light: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [f32; 18 * 18],
+) {
+    load_tile_18x18(input, push.width, push.height, wg_id, lid, shared_in);
+    workgroup_memory_barrier_with_group_sync();
+
+    if gid.x >= push.width || gid.y >= push.height {
+        return;
+    }
+
+    let edge = prewitt_4dir_from_tile::<18, { 18 * 18 }>(shared_in, lid.x + 1, lid.y + 1, push.peak);
+    let strong_value = ((edge - push.strong_low) / push.strong_range * 255.0).clamp(0.0, push.peak);
+    let light_value = ((edge - push.light_low) / push.light_range * 255.0).clamp(0.0, push.peak);
+    let slot = (gid.y * push.width + gid.x) as usize;
+
+    unsafe {
+        *strong.index_unchecked_mut(slot) = strong_value;
+        *light.index_unchecked_mut(slot) = light_value;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup tile, spec constants, and storage buffers explicitly"
+)]
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn scaled_extreme_3x3(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &ScaledExtremePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [f32; 18 * 18],
+    #[spirv(spec_constant(id = 0, default = 0))] shape: u32,
+    #[spirv(spec_constant(id = 1, default = 0))] maximum: u32,
+) {
+    let base_x = (wg_id.x * 16) as i32 - 1;
+    let base_y = (wg_id.y * 16) as i32 - 1;
+    let local_index = lid.y * 16 + lid.x;
+
+    let first_row = local_index / 18;
+    let first_col = local_index % 18;
+    let first_x = mirror_index(base_x + first_col as i32, push.width);
+    let first_y = mirror_index(base_y + first_row as i32, push.height);
+    let first_raw = unsafe { *input.index_unchecked((first_y * push.width + first_x) as usize) };
+    let first_scaled = (first_raw * push.factor).clamp(0.0, push.peak);
+    unsafe {
+        *shared_in.index_unchecked_mut(local_index as usize) = first_scaled;
+    }
+
+    let second = local_index + 256;
+    if second < 18 * 18 {
+        let second_row = second / 18;
+        let second_col = second % 18;
+        let second_x = mirror_index(base_x + second_col as i32, push.width);
+        let second_y = mirror_index(base_y + second_row as i32, push.height);
+        let second_raw = unsafe { *input.index_unchecked((second_y * push.width + second_x) as usize) };
+        let second_scaled = (second_raw * push.factor).clamp(0.0, push.peak);
+        unsafe {
+            *shared_in.index_unchecked_mut(second as usize) = second_scaled;
+        }
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    if gid.x >= push.width || gid.y >= push.height {
+        return;
+    }
+
+    let col = (lid.x + 1) as usize;
+    let row = (lid.y + 1) as usize;
+    let mut best = unsafe { *shared_in.index_unchecked(row * 18 + col) };
+
+    for step_y in 0..3u32 {
+        let offset_y = step_y as i32 - 1;
+        let row_base = (row + step_y as usize - 1) * 18;
+        for step_x in 0..3u32 {
+            let offset_x = step_x as i32 - 1;
+            if in_shape(shape, offset_x, offset_y) {
+                let value = unsafe { *shared_in.index_unchecked(row_base + col + step_x as usize - 1) };
+                best = if maximum != 0 {
+                    best.max(value)
+                } else {
+                    best.min(value)
+                };
+            }
+        }
+    }
+
+    let slot = (gid.y * push.width + gid.x) as usize;
+    unsafe {
+        *output.index_unchecked_mut(slot) = best;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup tile and storage buffers explicitly"
+)]
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn outside_box_scale_merge(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &OutsideBoxScaleMergePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] large: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] strong: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] shrink: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] clip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] sharpened: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
+    #[spirv(workgroup)] shared_band: &mut [f32; 18 * 18],
+) {
+    let base_x = (wg_id.x * 16) as i32 - 1;
+    let base_y = (wg_id.y * 16) as i32 - 1;
+    let local_index = lid.y * 16 + lid.x;
+
+    let first_row = local_index / 18;
+    let first_col = local_index % 18;
+    let first_x = mirror_index(base_x + first_col as i32, push.width);
+    let first_y = mirror_index(base_y + first_row as i32, push.height);
+    let first_src = (first_y * push.width + first_x) as usize;
+    let first_large = unsafe { *large.index_unchecked(first_src) };
+    let first_strong = unsafe { *strong.index_unchecked(first_src) };
+    let first_shrink = unsafe { *shrink.index_unchecked(first_src) };
+    let first_band = outside_sample(
+        first_large,
+        first_strong,
+        first_shrink,
+        push.excl,
+        push.edgeproc,
+        push.peak,
+    );
+    unsafe {
+        *shared_band.index_unchecked_mut(local_index as usize) = first_band;
+    }
+
+    let second = local_index + 256;
+    if second < 18 * 18 {
+        let second_row = second / 18;
+        let second_col = second % 18;
+        let second_x = mirror_index(base_x + second_col as i32, push.width);
+        let second_y = mirror_index(base_y + second_row as i32, push.height);
+        let second_src = (second_y * push.width + second_x) as usize;
+        let second_large = unsafe { *large.index_unchecked(second_src) };
+        let second_strong = unsafe { *strong.index_unchecked(second_src) };
+        let second_shrink = unsafe { *shrink.index_unchecked(second_src) };
+        let second_band = outside_sample(
+            second_large,
+            second_strong,
+            second_shrink,
+            push.excl,
+            push.edgeproc,
+            push.peak,
+        );
+        unsafe {
+            *shared_band.index_unchecked_mut(second as usize) = second_band;
+        }
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    if gid.x >= push.width || gid.y >= push.height {
+        return;
+    }
+
+    let blurred = box_3x3_from_tile(shared_band, lid.x + 1, lid.y + 1);
+    let mask = (blurred * 2.0).clamp(0.0, push.peak);
+    let slot = (gid.y * push.width + gid.x) as usize;
+    let clip_value = unsafe { *clip.index_unchecked(slot) };
+    let sharp_value = unsafe { *sharpened.index_unchecked(slot) };
+    let merged = clip_value + (sharp_value - clip_value) * mask / push.peak;
+
+    unsafe {
+        *output.index_unchecked_mut(slot) = merged;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup tile and storage buffers explicitly"
+)]
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn repair1_contrasharpen(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &RepairContrasharpenPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] dehaloed: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] blurred: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] first: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] clip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+    #[spirv(workgroup)] shared_first: &mut [f32; 18 * 18],
+) {
+    load_tile_18x18(first, push.width, push.height, wg_id, lid, shared_first);
+    workgroup_memory_barrier_with_group_sync();
+
+    if gid.x >= push.width || gid.y >= push.height {
+        return;
+    }
+
+    let slot = (gid.y * push.width + gid.x) as usize;
+    let smoothed = unsafe { *dehaloed.index_unchecked(slot) };
+    let blurred_value = unsafe { *blurred.index_unchecked(slot) };
+    let clip_value = unsafe { *clip.index_unchecked(slot) };
+    let repaired_value = repair_mode1_from_tile(
+        blurred_value,
+        shared_first,
+        lid.x + 1,
+        lid.y + 1,
+        gid.x,
+        gid.y,
+        push.width,
+        push.height,
+    );
+
+    let detail = (blurred_value - repaired_value) * 2.49 * push.level;
+    let removed = clip_value - smoothed;
+    let restored = if detail * removed < 0.0 {
+        0.0
+    } else if detail.abs() < removed.abs() {
+        detail
+    } else {
+        removed
+    };
+
+    unsafe {
+        *output.index_unchecked_mut(slot) = smoothed + restored;
     }
 }

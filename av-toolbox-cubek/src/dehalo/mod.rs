@@ -25,6 +25,13 @@ pub(crate) struct LinearPush {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
+pub(crate) struct PlanePush {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
 struct MergeMaskedPush {
     samples: u32,
     row_stride: u32,
