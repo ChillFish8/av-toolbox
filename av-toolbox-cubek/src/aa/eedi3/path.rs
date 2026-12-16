@@ -6,7 +6,12 @@ use crate::aa::row_groups;
 use crate::dispatch::launch_groups;
 use crate::shaders::aa::{EEDI3_PATH_BOTH_TILED_KERNEL, EEDI3_PATH_KERNEL, EEDI3_PATH_TILED_KERNEL};
 #[cfg(feature = "vulkan")]
-use crate::shaders::aa::{EEDI3_PATH_BOTH_W64_KERNEL, EEDI3_PATH_W64_KERNEL};
+use crate::shaders::aa::{
+    EEDI3_PATH_BOTH_W64_KERNEL,
+    EEDI3_PATH_BOTH_W64_U8_KERNEL,
+    EEDI3_PATH_W64_KERNEL,
+    EEDI3_PATH_W64_U8_KERNEL,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -89,7 +94,11 @@ pub(super) fn search_paths(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(
         #[cfg(feature = "vulkan")]
         {
             if supports_subgroup_size_64(client) {
-                &EEDI3_PATH_W64_KERNEL
+                if pass.settings.peak <= 255 {
+                    &EEDI3_PATH_W64_U8_KERNEL
+                } else {
+                    &EEDI3_PATH_W64_KERNEL
+                }
             } else {
                 &EEDI3_PATH_TILED_KERNEL
             }
@@ -152,7 +161,11 @@ pub(super) fn search_paths_both(
         #[cfg(feature = "vulkan")]
         {
             if supports_subgroup_size_64(client) {
-                &EEDI3_PATH_BOTH_W64_KERNEL
+                if pass.settings.peak <= 255 {
+                    &EEDI3_PATH_BOTH_W64_U8_KERNEL
+                } else {
+                    &EEDI3_PATH_BOTH_W64_KERNEL
+                }
             } else {
                 &EEDI3_PATH_BOTH_TILED_KERNEL
             }

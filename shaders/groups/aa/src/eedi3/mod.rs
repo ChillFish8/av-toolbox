@@ -1,4 +1,5 @@
 pub mod check;
+pub mod check_prep;
 pub mod exact;
 pub mod interpolate;
 pub mod mask;

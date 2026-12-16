@@ -492,21 +492,98 @@ fn rebuild(
     Rebuilt { value, direction }
 }
 
+trait LatticeCandidatesField {
+    fn read_direction(&self, index: usize) -> f32;
+    fn read_gap(&self, index: usize) -> f32;
+    fn write_outputs(&mut self, index: usize, value: f32, direction: f32);
+}
+
+struct SingleLatticeCandidates<'a> {
+    directions: &'a [f32],
+    gaps: &'a [f32],
+    values: &'a mut [f32],
+    candidate_directions: &'a mut [f32],
+}
+
+impl LatticeCandidatesField for SingleLatticeCandidates<'_> {
+    #[inline(always)]
+    fn read_direction(&self, index: usize) -> f32 {
+        unsafe { *self.directions.index_unchecked(index) }
+    }
+
+    #[inline(always)]
+    fn read_gap(&self, index: usize) -> f32 {
+        unsafe { *self.gaps.index_unchecked(index) }
+    }
+
+    #[inline(always)]
+    fn write_outputs(&mut self, index: usize, value: f32, direction: f32) {
+        unsafe {
+            *self.values.index_unchecked_mut(index) = value;
+            *self.candidate_directions.index_unchecked_mut(index) = direction;
+        }
+    }
+}
+
+struct BothLatticeCandidates<'a> {
+    even_directions: &'a [f32],
+    even_gaps: &'a [f32],
+    even_values: &'a mut [f32],
+    even_candidate_directions: &'a mut [f32],
+    odd_directions: &'a [f32],
+    odd_gaps: &'a [f32],
+    odd_values: &'a mut [f32],
+    odd_candidate_directions: &'a mut [f32],
+    is_odd: bool,
+}
+
+impl LatticeCandidatesField for BothLatticeCandidates<'_> {
+    #[inline(always)]
+    fn read_direction(&self, index: usize) -> f32 {
+        if self.is_odd {
+            unsafe { *self.odd_directions.index_unchecked(index) }
+        } else {
+            unsafe { *self.even_directions.index_unchecked(index) }
+        }
+    }
+
+    #[inline(always)]
+    fn read_gap(&self, index: usize) -> f32 {
+        if self.is_odd {
+            unsafe { *self.odd_gaps.index_unchecked(index) }
+        } else {
+            unsafe { *self.even_gaps.index_unchecked(index) }
+        }
+    }
+
+    #[inline(always)]
+    fn write_outputs(&mut self, index: usize, value: f32, direction: f32) {
+        if self.is_odd {
+            unsafe {
+                *self.odd_values.index_unchecked_mut(index) = value;
+                *self.odd_candidate_directions.index_unchecked_mut(index) = direction;
+            }
+        } else {
+            unsafe {
+                *self.even_values.index_unchecked_mut(index) = value;
+                *self.even_candidate_directions.index_unchecked_mut(index) = direction;
+            }
+        }
+    }
+}
+
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Shared EEDI2 LDS lattice candidates body"
 )]
-fn lattice_candidates_body(
+fn lattice_candidates_body<F: LatticeCandidatesField>(
     wg_id: UVec3,
     lid: UVec3,
     push: &LatticeCandidatesPush,
     offset: u32,
     input: &[f32],
-    directions: &[f32],
-    gaps: &[f32],
-    values: &mut [f32],
-    candidate_directions: &mut [f32],
+    field: &mut F,
     shared_up: &mut [f32; LATTICE_STRIP_LEN],
     shared_down: &mut [f32; LATTICE_STRIP_LEN],
     shared_up_dir: &mut [f32; LATTICE_STRIP_LEN],
@@ -528,8 +605,8 @@ fn lattice_candidates_body(
         let sample_col = clamp_index(gx, push.width);
         let up_sample = field_sample(input, push.width, offset, gap, sample_col);
         let down_sample = field_sample(input, push.width, offset, gap + 1, sample_col);
-        let up_dir = unsafe { *directions.index_unchecked((up_dir_row + sample_col) as usize) };
-        let down_dir = unsafe { *directions.index_unchecked((down_dir_row + sample_col) as usize) };
+        let up_dir = field.read_direction((up_dir_row + sample_col) as usize);
+        let down_dir = field.read_direction((down_dir_row + sample_col) as usize);
         let idx = lx as usize;
         unsafe {
             *shared_up.index_unchecked_mut(idx) = up_sample;
@@ -556,7 +633,7 @@ fn lattice_candidates_body(
         down_dir: shared_down_dir,
         width: push.width,
     };
-    let direction = unsafe { *gaps.index_unchecked(position as usize) };
+    let direction = field.read_gap(position as usize);
     let inside = column >= 1 && column + 1 < push.width;
     let mut value = rows.vertical(local_col);
     let mut new_direction = push.peak;
@@ -582,10 +659,7 @@ fn lattice_candidates_body(
         new_direction = rebuilt.direction;
     }
 
-    unsafe {
-        *values.index_unchecked_mut(position as usize) = value;
-        *candidate_directions.index_unchecked_mut(position as usize) = new_direction;
-    }
+    field.write_outputs(position as usize, value, new_direction);
 }
 
 #[spirv(compute(threads(128, 1, 1)))]
@@ -607,16 +681,19 @@ pub fn eedi2_lattice_candidates_kernel(
     #[spirv(workgroup)] shared_up_dir: &mut [f32; LATTICE_STRIP_LEN],
     #[spirv(workgroup)] shared_down_dir: &mut [f32; LATTICE_STRIP_LEN],
 ) {
+    let mut field = SingleLatticeCandidates {
+        directions,
+        gaps,
+        values,
+        candidate_directions,
+    };
     lattice_candidates_body(
         wg_id,
         lid,
         push,
         push.offset,
         input,
-        directions,
-        gaps,
-        values,
-        candidate_directions,
+        &mut field,
         shared_up,
         shared_down,
         shared_up_dir,
@@ -647,39 +724,30 @@ pub fn eedi2_lattice_candidates_both_kernel(
     #[spirv(workgroup)] shared_up_dir: &mut [f32; LATTICE_STRIP_LEN],
     #[spirv(workgroup)] shared_down_dir: &mut [f32; LATTICE_STRIP_LEN],
 ) {
-    if wg_id.z == 0 {
-        lattice_candidates_body(
-            wg_id,
-            lid,
-            push,
-            0,
-            input,
-            even_directions,
-            even_gaps,
-            even_values,
-            even_candidate_directions,
-            shared_up,
-            shared_down,
-            shared_up_dir,
-            shared_down_dir,
-        );
-    } else {
-        lattice_candidates_body(
-            wg_id,
-            lid,
-            push,
-            1,
-            input,
-            odd_directions,
-            odd_gaps,
-            odd_values,
-            odd_candidate_directions,
-            shared_up,
-            shared_down,
-            shared_up_dir,
-            shared_down_dir,
-        );
-    }
+    let offset = wg_id.z;
+    let mut field = BothLatticeCandidates {
+        even_directions,
+        even_gaps,
+        even_values,
+        even_candidate_directions,
+        odd_directions,
+        odd_gaps,
+        odd_values,
+        odd_candidate_directions,
+        is_odd: offset != 0,
+    };
+    lattice_candidates_body(
+        wg_id,
+        lid,
+        push,
+        offset,
+        input,
+        &mut field,
+        shared_up,
+        shared_down,
+        shared_up_dir,
+        shared_down_dir,
+    );
 }
 
 #[inline(always)]

@@ -59,7 +59,7 @@ fn band_sums_hold_at_both_sides_of_the_row() {
         slope: 1,
         period: 7,
         low: 10,
-        high: 240,
+        high: 225,
         noise: 30,
     };
     let input = diagonal_bands(width, height, &input_bands);

@@ -7,28 +7,37 @@ use crate::shaders::aa::{
     EEDI3_ASSEMBLE_KERNEL,
     EEDI3_CHECK_PREP_BOTH_KERNEL,
     EEDI3_CHECK_PREP_KERNEL,
+    EEDI3_CHECK_PREP_SPARSE_BOTH_KERNEL,
+    EEDI3_CHECK_PREP_SPARSE_KERNEL,
     EEDI3_CHECK_ROW_KERNEL,
     EEDI3_COPY_KEPT_BOTH_KERNEL,
     EEDI3_COPY_KEPT_KERNEL,
     EEDI3_PERSISTENT_CHECK_KERNEL,
+    EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W256_KERNEL,
+    EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W512_KERNEL,
     EEDI3_PERSISTENT_CHECK_PREP_W256_KERNEL,
     EEDI3_PERSISTENT_CHECK_PREP_W512_KERNEL,
     EEDI3_PERSISTENT_CHECK_W512_KERNEL,
     EEDI3_PERSISTENT_CHECKS_KERNEL,
+    EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W256_KERNEL,
+    EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W512_KERNEL,
     EEDI3_PERSISTENT_CHECKS_PREP_W256_KERNEL,
     EEDI3_PERSISTENT_CHECKS_PREP_W512_KERNEL,
     EEDI3_PERSISTENT_CHECKS_W512_KERNEL,
 };
 #[cfg(feature = "vulkan")]
 use crate::shaders::aa::{
+    EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W1024_KERNEL,
     EEDI3_PERSISTENT_CHECK_PREP_W1024_KERNEL,
     EEDI3_PERSISTENT_CHECK_W1024_KERNEL,
+    EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W1024_KERNEL,
     EEDI3_PERSISTENT_CHECKS_PREP_W1024_KERNEL,
     EEDI3_PERSISTENT_CHECKS_W1024_KERNEL,
 };
 
 const COMPACT_PREP_MAX_PEAK: u32 = 1023;
 const COMPACT_PREP_STRIDE_BYTES: usize = 16;
+const SPARSE_PREP_MIN_SAMPLES: usize = 1_500_000;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -196,6 +205,55 @@ fn persistent_check_one(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), 
     if pass.settings.peak <= COMPACT_PREP_MAX_PEAK {
         let prep_bytes = (pass.rebuilt_samples() * COMPACT_PREP_STRIDE_BYTES) as u64;
         let prep = client.alloc(prep_bytes)?;
+        let prep_groups = [pass.width.div_ceil(16), pass.rows.div_ceil(16), 1];
+
+        if pass.rebuilt_samples() > SPARSE_PREP_MIN_SAMPLES {
+            let status_bytes = (pass.rebuilt_samples() * 4) as u64;
+            let status = client.alloc(status_bytes)?;
+            let prep_bindings = [
+                pass.input.range(),
+                pass.scratch.rebuilt.whole(),
+                pass.scratch.directions.whole(),
+                sclip.range(),
+                pass.output.range(),
+                status.whole(),
+                prep.whole(),
+            ];
+            launch_groups(
+                client,
+                &EEDI3_CHECK_PREP_SPARSE_KERNEL,
+                &[has_sclip],
+                &push,
+                &prep_bindings,
+                prep_groups,
+            )?;
+
+            let kernel = {
+                #[cfg(feature = "vulkan")]
+                {
+                    if supports_workgroup_width(client, 1024) {
+                        &EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W1024_KERNEL
+                    } else if supports_workgroup_width(client, 512) {
+                        &EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W512_KERNEL
+                    } else {
+                        &EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W256_KERNEL
+                    }
+                }
+
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    if supports_workgroup_width(client, 512) {
+                        &EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W512_KERNEL
+                    } else {
+                        &EEDI3_PERSISTENT_CHECK_PREP_SPARSE_W256_KERNEL
+                    }
+                }
+            };
+            let bindings = [status.whole(), prep.whole(), pass.output.range()];
+
+            return launch_groups(client, kernel, &[], &push, &bindings, [1, 1, 1]);
+        }
+
         let prep_bindings = [
             pass.input.range(),
             pass.scratch.rebuilt.whole(),
@@ -204,7 +262,6 @@ fn persistent_check_one(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), 
             pass.output.range(),
             prep.whole(),
         ];
-        let prep_groups = [pass.width.div_ceil(16), pass.rows.div_ceil(16), 1];
         launch_groups(
             client,
             &EEDI3_CHECK_PREP_KERNEL,
@@ -306,6 +363,68 @@ fn persistent_check_two(
         let prep_bytes = (pass.rebuilt_samples() * COMPACT_PREP_STRIDE_BYTES) as u64;
         let prep = client.alloc(prep_bytes)?;
         let other_prep = client.alloc(prep_bytes)?;
+        let prep_groups = [pass.width.div_ceil(16), pass.rows.div_ceil(16), 2];
+
+        if pass.rebuilt_samples() > SPARSE_PREP_MIN_SAMPLES {
+            let status_bytes = (pass.rebuilt_samples() * 4) as u64;
+            let status = client.alloc(status_bytes)?;
+            let other_status = client.alloc(status_bytes)?;
+            let prep_bindings = [
+                pass.input.range(),
+                sclip.range(),
+                pass.scratch.rebuilt.whole(),
+                pass.scratch.directions.whole(),
+                pass.output.range(),
+                status.whole(),
+                prep.whole(),
+                other.scratch.rebuilt.whole(),
+                other.scratch.directions.whole(),
+                other.output.range(),
+                other_status.whole(),
+                other_prep.whole(),
+            ];
+            launch_groups(
+                client,
+                &EEDI3_CHECK_PREP_SPARSE_BOTH_KERNEL,
+                &[has_sclip],
+                &push,
+                &prep_bindings,
+                prep_groups,
+            )?;
+
+            let kernel = {
+                #[cfg(feature = "vulkan")]
+                {
+                    if supports_workgroup_width(client, 1024) {
+                        &EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W1024_KERNEL
+                    } else if supports_workgroup_width(client, 512) {
+                        &EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W512_KERNEL
+                    } else {
+                        &EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W256_KERNEL
+                    }
+                }
+
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    if supports_workgroup_width(client, 512) {
+                        &EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W512_KERNEL
+                    } else {
+                        &EEDI3_PERSISTENT_CHECKS_PREP_SPARSE_W256_KERNEL
+                    }
+                }
+            };
+            let bindings = [
+                status.whole(),
+                prep.whole(),
+                pass.output.range(),
+                other_status.whole(),
+                other_prep.whole(),
+                other.output.range(),
+            ];
+
+            return launch_groups(client, kernel, &[], &push, &bindings, [2, 1, 1]);
+        }
+
         let prep_bindings = [
             pass.input.range(),
             sclip.range(),
@@ -318,7 +437,6 @@ fn persistent_check_two(
             other.output.range(),
             other_prep.whole(),
         ];
-        let prep_groups = [pass.width.div_ceil(16), pass.rows.div_ceil(16), 2];
         launch_groups(
             client,
             &EEDI3_CHECK_PREP_BOTH_KERNEL,

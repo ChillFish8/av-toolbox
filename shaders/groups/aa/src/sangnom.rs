@@ -1,4 +1,5 @@
 use av_toolbox_shader_common::border::clamp_index;
+use av_toolbox_shader_common::subgroup::subgroup_shuffle_xor_f32;
 use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::spirv;
@@ -233,7 +234,7 @@ pub fn sangnom_smooth_strip_kernel(
     let origin = tile_start - HALO as i32;
     let vcol = origin + lane as i32;
     let min_lid = (-origin).max(0);
-    let max_lid = ((push.width as i32 - 1) - origin).min(255);
+    let max_lid = ((push.width as i32 - 1) - origin).min(STRIP_THREADS as i32 - 1);
     let clamped_col = clamp_index(vcol, push.width);
     let base_col = origin - 3;
 
@@ -338,7 +339,7 @@ pub fn sangnom_smooth_strip_both_kernel(
     let origin = tile_start - HALO as i32;
     let vcol = origin + lane as i32;
     let min_lid = (-origin).max(0);
-    let max_lid = ((push.width as i32 - 1) - origin).min(255);
+    let max_lid = ((push.width as i32 - 1) - origin).min(STRIP_THREADS as i32 - 1);
     let clamped_col = clamp_index(vcol, push.width);
     let base_col = origin - 3;
 
@@ -546,6 +547,387 @@ pub fn sangnom_choose_both_kernel(
             choose_direction(smoothed_even, index, samples, push.aaf)
         } else {
             choose_direction(smoothed_odd, index, samples, push.aaf)
+        };
+        let pair = direction_pair(input, push.width, offset, gap, column, direction, push.max);
+
+        average(pair.first, pair.second)
+    };
+
+    if offset == 0 {
+        unsafe {
+            *even_output.index_unchecked_mut(position) = value;
+        }
+    } else {
+        unsafe {
+            *odd_output.index_unchecked_mut(position) = value;
+        }
+    }
+}
+
+#[inline(always)]
+fn read_packed_u8(smoothed: &[u32], row_start: u32, col: u32) -> f32 {
+    let word = unsafe { *smoothed.index_unchecked((row_start + (col >> 2)) as usize) };
+    ((word >> ((col & 3) * 8)) & 0xff) as f32
+}
+
+#[inline(always)]
+fn choose_direction_u8(smoothed: &[u32], word_index: u32, shift: u32, samples: u32, aaf: f32) -> u32 {
+    let cost_0 = ((unsafe { *smoothed.index_unchecked(word_index as usize) } >> shift) & 0xff) as f32;
+    let cost_1 =
+        ((unsafe { *smoothed.index_unchecked((samples + word_index) as usize) } >> shift) & 0xff) as f32;
+    let cost_2 =
+        ((unsafe { *smoothed.index_unchecked((2 * samples + word_index) as usize) } >> shift) & 0xff) as f32;
+    let cost_3 =
+        ((unsafe { *smoothed.index_unchecked((3 * samples + word_index) as usize) } >> shift) & 0xff) as f32;
+    let cost_4 =
+        ((unsafe { *smoothed.index_unchecked((4 * samples + word_index) as usize) } >> shift) & 0xff) as f32;
+    let cost_5 =
+        ((unsafe { *smoothed.index_unchecked((5 * samples + word_index) as usize) } >> shift) & 0xff) as f32;
+    let cost_6 =
+        ((unsafe { *smoothed.index_unchecked((6 * samples + word_index) as usize) } >> shift) & 0xff) as f32;
+    let cost_7 =
+        ((unsafe { *smoothed.index_unchecked((7 * samples + word_index) as usize) } >> shift) & 0xff) as f32;
+    let cost_8 =
+        ((unsafe { *smoothed.index_unchecked((8 * samples + word_index) as usize) } >> shift) & 0xff) as f32;
+
+    let mut lowest = cost_0.min(cost_1);
+    lowest = lowest.min(cost_2);
+    lowest = lowest.min(cost_3);
+    lowest = lowest.min(cost_4);
+    lowest = lowest.min(cost_5);
+    lowest = lowest.min(cost_6);
+    lowest = lowest.min(cost_7);
+    lowest = lowest.min(cost_8);
+
+    if cost_4 == lowest || lowest > aaf {
+        4
+    } else if cost_5 == lowest {
+        5
+    } else if cost_3 == lowest {
+        3
+    } else if cost_6 == lowest {
+        6
+    } else if cost_2 == lowest {
+        2
+    } else if cost_7 == lowest {
+        7
+    } else if cost_1 == lowest {
+        1
+    } else if cost_8 == lowest {
+        8
+    } else {
+        0
+    }
+}
+
+#[spirv(compute(threads(256, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup scratch and buffers"
+)]
+pub fn sangnom_smooth_strip_u8_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &SangnomSmoothStripPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] smoothed: &mut [u32],
+    #[spirv(workgroup)] shared_line: &mut [f32; STRIP_THREADS as usize],
+    #[spirv(workgroup)] shared_a: &mut [f32; ROW_SHARED_LEN],
+    #[spirv(workgroup)] shared_b: &mut [f32; ROW_SHARED_LEN],
+) {
+    let lane = lid.x;
+    let direction = wg_id.y;
+    let tile_start = (wg_id.x * TILE_W) as i32;
+    let origin = tile_start - HALO as i32;
+    let vcol = origin + lane as i32;
+    let min_lid = (-origin).max(0);
+    let max_lid = ((push.width as i32 - 1) - origin).min(STRIP_THREADS as i32 - 1);
+    let clamped_col = clamp_index(vcol, push.width);
+    let base_col = origin - 3;
+    let quarter_width = (push.width + 3) >> 2;
+    let dir_base = direction * push.field_height;
+
+    load_kept_row(
+        input,
+        push.width,
+        push.offset,
+        push.gap_start - 1,
+        base_col,
+        lane,
+        shared_a,
+    );
+    load_kept_row(
+        input,
+        push.width,
+        push.offset,
+        push.gap_start,
+        base_col,
+        lane,
+        shared_b,
+    );
+    workgroup_memory_barrier_with_group_sync();
+
+    let mut raw_cur = raw_cost_from_lds(shared_a, shared_b, lane, direction, push.max);
+    let mut prev_smoothed = if push.gap_start > 1 {
+        let prev_row_start = (dir_base + push.gap_start - 1) * quarter_width;
+        read_packed_u8(smoothed, prev_row_start, clamped_col)
+    } else {
+        0.0
+    };
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let can_write_word =
+        (HALO..HALO + TILE_W).contains(&lane) && (lane & 3) == 0 && vcol >= 0 && (vcol as u32) < push.width;
+
+    let mut step = 0u32;
+    while step < push.strip_rows {
+        let gap = push.gap_start + step;
+        let has_next = gap + 1 < push.field_height;
+        let even_step = (step & 1) == 0;
+
+        if has_next {
+            if even_step {
+                load_kept_row(input, push.width, push.offset, gap + 1, base_col, lane, shared_a);
+            } else {
+                load_kept_row(input, push.width, push.offset, gap + 1, base_col, lane, shared_b);
+            }
+        }
+        workgroup_memory_barrier_with_group_sync();
+
+        let raw_next = if has_next {
+            if even_step {
+                raw_cost_from_lds(shared_b, shared_a, lane, direction, push.max)
+            } else {
+                raw_cost_from_lds(shared_a, shared_b, lane, direction, push.max)
+            }
+        } else {
+            0.0
+        };
+
+        unsafe {
+            *shared_line.index_unchecked_mut(lane as usize) = prev_smoothed + raw_cur + raw_next;
+        }
+        workgroup_memory_barrier_with_group_sync();
+
+        let cur_smoothed = box_smooth_7(shared_line, lane, min_lid, max_lid, push.max);
+        let s1 = subgroup_shuffle_xor_f32(cur_smoothed, 1);
+        let s2 = subgroup_shuffle_xor_f32(cur_smoothed, 2);
+        let s3 = subgroup_shuffle_xor_f32(cur_smoothed, 3);
+        if can_write_word {
+            let packed = (cur_smoothed as u32 & 0xff)
+                | ((s1 as u32 & 0xff) << 8)
+                | ((s2 as u32 & 0xff) << 16)
+                | ((s3 as u32 & 0xff) << 24);
+            let out_index = ((dir_base + gap) * quarter_width + (vcol as u32 >> 2)) as usize;
+            unsafe {
+                *smoothed.index_unchecked_mut(out_index) = packed;
+            }
+        }
+
+        prev_smoothed = cur_smoothed;
+        raw_cur = raw_next;
+        step += 1;
+    }
+}
+
+#[spirv(compute(threads(256, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup scratch and paired field buffers"
+)]
+pub fn sangnom_smooth_strip_both_u8_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &SangnomSmoothStripBothPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] smoothed_even: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] smoothed_odd: &mut [u32],
+    #[spirv(workgroup)] shared_line: &mut [f32; STRIP_THREADS as usize],
+    #[spirv(workgroup)] shared_a: &mut [f32; ROW_SHARED_LEN],
+    #[spirv(workgroup)] shared_b: &mut [f32; ROW_SHARED_LEN],
+) {
+    let lane = lid.x;
+    let direction = wg_id.y;
+    let offset = wg_id.z;
+    let tile_start = (wg_id.x * TILE_W) as i32;
+    let origin = tile_start - HALO as i32;
+    let vcol = origin + lane as i32;
+    let min_lid = (-origin).max(0);
+    let max_lid = ((push.width as i32 - 1) - origin).min(STRIP_THREADS as i32 - 1);
+    let clamped_col = clamp_index(vcol, push.width);
+    let base_col = origin - 3;
+    let quarter_width = (push.width + 3) >> 2;
+    let dir_base = direction * push.field_height;
+
+    load_kept_row(
+        input,
+        push.width,
+        offset,
+        push.gap_start - 1,
+        base_col,
+        lane,
+        shared_a,
+    );
+    load_kept_row(
+        input,
+        push.width,
+        offset,
+        push.gap_start,
+        base_col,
+        lane,
+        shared_b,
+    );
+    workgroup_memory_barrier_with_group_sync();
+
+    let mut raw_cur = raw_cost_from_lds(shared_a, shared_b, lane, direction, push.max);
+    let mut prev_smoothed = if push.gap_start > 1 {
+        let prev_row_start = (dir_base + push.gap_start - 1) * quarter_width;
+        if offset == 0 {
+            read_packed_u8(smoothed_even, prev_row_start, clamped_col)
+        } else {
+            read_packed_u8(smoothed_odd, prev_row_start, clamped_col)
+        }
+    } else {
+        0.0
+    };
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let can_write_word =
+        (HALO..HALO + TILE_W).contains(&lane) && (lane & 3) == 0 && vcol >= 0 && (vcol as u32) < push.width;
+
+    let mut step = 0u32;
+    while step < push.strip_rows {
+        let gap = push.gap_start + step;
+        let has_next = gap + 1 < push.field_height;
+        let even_step = (step & 1) == 0;
+
+        if has_next {
+            if even_step {
+                load_kept_row(input, push.width, offset, gap + 1, base_col, lane, shared_a);
+            } else {
+                load_kept_row(input, push.width, offset, gap + 1, base_col, lane, shared_b);
+            }
+        }
+        workgroup_memory_barrier_with_group_sync();
+
+        let raw_next = if has_next {
+            if even_step {
+                raw_cost_from_lds(shared_b, shared_a, lane, direction, push.max)
+            } else {
+                raw_cost_from_lds(shared_a, shared_b, lane, direction, push.max)
+            }
+        } else {
+            0.0
+        };
+
+        unsafe {
+            *shared_line.index_unchecked_mut(lane as usize) = prev_smoothed + raw_cur + raw_next;
+        }
+        workgroup_memory_barrier_with_group_sync();
+
+        let cur_smoothed = box_smooth_7(shared_line, lane, min_lid, max_lid, push.max);
+        let s1 = subgroup_shuffle_xor_f32(cur_smoothed, 1);
+        let s2 = subgroup_shuffle_xor_f32(cur_smoothed, 2);
+        let s3 = subgroup_shuffle_xor_f32(cur_smoothed, 3);
+        if can_write_word {
+            let packed = (cur_smoothed as u32 & 0xff)
+                | ((s1 as u32 & 0xff) << 8)
+                | ((s2 as u32 & 0xff) << 16)
+                | ((s3 as u32 & 0xff) << 24);
+            let out_index = ((dir_base + gap) * quarter_width + (vcol as u32 >> 2)) as usize;
+            if offset == 0 {
+                unsafe { *smoothed_even.index_unchecked_mut(out_index) = packed };
+            } else {
+                unsafe { *smoothed_odd.index_unchecked_mut(out_index) = packed };
+            }
+        }
+
+        prev_smoothed = cur_smoothed;
+        raw_cur = raw_next;
+        step += 1;
+    }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn sangnom_choose_u8_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &SangnomChoosePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] smoothed: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f32],
+) {
+    let column = gid.x;
+    let row = gid.y;
+    if column >= push.width || row >= push.height {
+        return;
+    }
+
+    let position = (row * push.width + column) as usize;
+    let top_edge = push.offset == 1 && row == 0;
+    let bottom_edge = push.offset == 0 && row == push.height - 1;
+
+    let value = if row % 2 == push.offset {
+        unsafe { *input.index_unchecked(position) }
+    } else if top_edge {
+        unsafe { *input.index_unchecked((push.width + column) as usize) }
+    } else if bottom_edge {
+        unsafe { *input.index_unchecked(((push.height - 2) * push.width + column) as usize) }
+    } else {
+        let gap = (row + 1 - push.offset) / 2;
+        let quarter_width = (push.width + 3) >> 2;
+        let samples = quarter_width * (push.height / 2);
+        let word_index = gap * quarter_width + (column >> 2);
+        let shift = (column & 3) * 8;
+        let direction = choose_direction_u8(smoothed, word_index, shift, samples, push.aaf);
+        let pair = direction_pair(input, push.width, push.offset, gap, column, direction, push.max);
+
+        average(pair.first, pair.second)
+    };
+
+    unsafe {
+        *output.index_unchecked_mut(position) = value;
+    }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn sangnom_choose_both_u8_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &SangnomChooseBothPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] smoothed_even: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] smoothed_odd: &[u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] even_output: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] odd_output: &mut [f32],
+) {
+    let column = gid.x;
+    let row = gid.y;
+    let offset = gid.z;
+    if column >= push.width || row >= push.height {
+        return;
+    }
+
+    let position = (row * push.width + column) as usize;
+    let top_edge = offset == 1 && row == 0;
+    let bottom_edge = offset == 0 && row == push.height - 1;
+
+    let value = if row % 2 == offset {
+        unsafe { *input.index_unchecked(position) }
+    } else if top_edge {
+        unsafe { *input.index_unchecked((push.width + column) as usize) }
+    } else if bottom_edge {
+        unsafe { *input.index_unchecked(((push.height - 2) * push.width + column) as usize) }
+    } else {
+        let gap = (row + 1 - offset) / 2;
+        let quarter_width = (push.width + 3) >> 2;
+        let samples = quarter_width * (push.height / 2);
+        let word_index = gap * quarter_width + (column >> 2);
+        let shift = (column & 3) * 8;
+        let direction = if offset == 0 {
+            choose_direction_u8(smoothed_even, word_index, shift, samples, push.aaf)
+        } else {
+            choose_direction_u8(smoothed_odd, word_index, shift, samples, push.aaf)
         };
         let pair = direction_pair(input, push.width, offset, gap, column, direction, push.max);
 

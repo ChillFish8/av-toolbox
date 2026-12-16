@@ -10,10 +10,27 @@ use crate::shaders::aa::{
     SANGNOM_SMOOTH_STRIP_BOTH_KERNEL,
     SANGNOM_SMOOTH_STRIP_KERNEL,
 };
+#[cfg(feature = "vulkan")]
+use crate::shaders::aa::{
+    SANGNOM_CHOOSE_BOTH_U8_KERNEL,
+    SANGNOM_CHOOSE_U8_KERNEL,
+    SANGNOM_SMOOTH_STRIP_BOTH_U8_KERNEL,
+    SANGNOM_SMOOTH_STRIP_U8_KERNEL,
+};
 
 const DIRECTIONS: u32 = 9;
 const STRIP_ROWS: u32 = 24;
 const TILE_W: u32 = 112;
+
+#[cfg(feature = "vulkan")]
+fn supports_subgroup_size_64(client: &GpuClient) -> bool {
+    let properties = client.properties();
+    if let Some(sizes) = properties.pinnable_subgroup_sizes {
+        return sizes.min <= 64 && sizes.max >= 64;
+    }
+
+    properties.subgroup_size == 64
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -147,6 +164,21 @@ pub fn sangnom_field(
     let field_height = height / 2;
     let strip_groups = [width.div_ceil(TILE_W), DIRECTIONS, 1];
     let smooth_bindings = [planes.input.range(), smoothed_range];
+    let (smooth_kernel, choose_kernel) = {
+        #[cfg(feature = "vulkan")]
+        {
+            if max <= 255.0 && supports_subgroup_size_64(client) {
+                (&SANGNOM_SMOOTH_STRIP_U8_KERNEL, &SANGNOM_CHOOSE_U8_KERNEL)
+            } else {
+                (&SANGNOM_SMOOTH_STRIP_KERNEL, &SANGNOM_CHOOSE_KERNEL)
+            }
+        }
+
+        #[cfg(not(feature = "vulkan"))]
+        {
+            (&SANGNOM_SMOOTH_STRIP_KERNEL, &SANGNOM_CHOOSE_KERNEL)
+        }
+    };
 
     let mut gap_start = 1;
     while gap_start < field_height {
@@ -159,14 +191,7 @@ pub fn sangnom_field(
             strip_rows,
             max,
         };
-        launch_groups(
-            client,
-            &SANGNOM_SMOOTH_STRIP_KERNEL,
-            &[],
-            &push,
-            &smooth_bindings,
-            strip_groups,
-        )?;
+        launch_groups(client, smooth_kernel, &[], &push, &smooth_bindings, strip_groups)?;
         gap_start += strip_rows;
     }
 
@@ -181,7 +206,7 @@ pub fn sangnom_field(
 
     launch_2d(
         client,
-        &SANGNOM_CHOOSE_KERNEL,
+        choose_kernel,
         &[],
         &choose_push,
         &choose_bindings,
@@ -217,6 +242,24 @@ pub fn sangnom_fields(
     let field_height = height / 2;
     let strip_groups = [width.div_ceil(TILE_W), DIRECTIONS, 2];
     let smooth_bindings = [planes.input.range(), even_smoothed, odd_smoothed];
+    let (smooth_kernel, choose_kernel) = {
+        #[cfg(feature = "vulkan")]
+        {
+            if max <= 255.0 && supports_subgroup_size_64(client) {
+                (
+                    &SANGNOM_SMOOTH_STRIP_BOTH_U8_KERNEL,
+                    &SANGNOM_CHOOSE_BOTH_U8_KERNEL,
+                )
+            } else {
+                (&SANGNOM_SMOOTH_STRIP_BOTH_KERNEL, &SANGNOM_CHOOSE_BOTH_KERNEL)
+            }
+        }
+
+        #[cfg(not(feature = "vulkan"))]
+        {
+            (&SANGNOM_SMOOTH_STRIP_BOTH_KERNEL, &SANGNOM_CHOOSE_BOTH_KERNEL)
+        }
+    };
 
     let mut gap_start = 1;
     while gap_start < field_height {
@@ -228,14 +271,7 @@ pub fn sangnom_fields(
             strip_rows,
             max,
         };
-        launch_groups(
-            client,
-            &SANGNOM_SMOOTH_STRIP_BOTH_KERNEL,
-            &[],
-            &push,
-            &smooth_bindings,
-            strip_groups,
-        )?;
+        launch_groups(client, smooth_kernel, &[], &push, &smooth_bindings, strip_groups)?;
         gap_start += strip_rows;
     }
 
@@ -255,7 +291,7 @@ pub fn sangnom_fields(
 
     launch_3d(
         client,
-        &SANGNOM_CHOOSE_BOTH_KERNEL,
+        choose_kernel,
         &[],
         &choose_push,
         &choose_bindings,

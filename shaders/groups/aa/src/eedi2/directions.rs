@@ -86,24 +86,29 @@ fn truncated_division(numerator: i32, denominator: u32) -> i32 {
 }
 
 #[inline(always)]
-fn window_difference_lds(
+fn load_center_triplet(shared_in: &[f32; RAW_IN_LEN], row_slot: u32, local_col: u32) -> [f32; 3] {
+    let base = (row_slot * RAW_STRIP_W + local_col) as usize;
+    [
+        unsafe { *shared_in.index_unchecked(base - 1) },
+        unsafe { *shared_in.index_unchecked(base) },
+        unsafe { *shared_in.index_unchecked(base + 1) },
+    ]
+}
+
+#[inline(always)]
+fn window_difference_hoisted(
+    own: [f32; 3],
     shared_in: &[f32; RAW_IN_LEN],
     local_col: u32,
-    own_slot: u32,
     other_slot: u32,
     shift: i32,
 ) -> f32 {
-    let own_base = own_slot * RAW_STRIP_W + local_col;
     let other_base = (other_slot * RAW_STRIP_W) as i32 + local_col as i32 + shift;
-
-    let own0 = unsafe { *shared_in.index_unchecked((own_base - 1) as usize) };
     let other0 = unsafe { *shared_in.index_unchecked((other_base - 1) as usize) };
-    let own1 = unsafe { *shared_in.index_unchecked(own_base as usize) };
     let other1 = unsafe { *shared_in.index_unchecked(other_base as usize) };
-    let own2 = unsafe { *shared_in.index_unchecked((own_base + 1) as usize) };
     let other2 = unsafe { *shared_in.index_unchecked((other_base + 1) as usize) };
 
-    (own0 - other0).abs() + (own1 - other1).abs() + (own2 - other2).abs()
+    (own[0] - other0).abs() + (own[1] - other1).abs() + (own[2] - other2).abs()
 }
 
 #[inline(always)]
@@ -215,10 +220,12 @@ fn raw_direction_lds(
     let reach_left = limits.maxd.min(column - 1);
     let reach = reach_left.min(width - 2 - column) as i32;
 
-    let centre = unsafe { *shared_in.index_unchecked((OWN * RAW_STRIP_W + local_col) as usize) };
-    let below = unsafe { *shared_in.index_unchecked((BELOW * RAW_STRIP_W + local_col) as usize) };
-    let above = unsafe { *shared_in.index_unchecked((ABOVE * RAW_STRIP_W + local_col) as usize) };
-    let vertical = (centre - below).abs() + (centre - above).abs();
+    let own_taps = load_center_triplet(shared_in, OWN, local_col);
+    let above_taps = load_center_triplet(shared_in, ABOVE, local_col);
+    let below_taps = load_center_triplet(shared_in, BELOW, local_col);
+    let two_above_taps = load_center_triplet(shared_in, TWO_ABOVE, local_col);
+    let two_below_taps = load_center_triplet(shared_in, TWO_BELOW, local_col);
+    let vertical = (own_taps[1] - below_taps[1]).abs() + (own_taps[1] - above_taps[1]).abs();
 
     let start_a = limits.nt19.min(9.0 * vertical);
     let start_b = limits.nt13.min(6.0 * vertical);
@@ -239,17 +246,18 @@ fn raw_direction_lds(
         let edge_below = !has_two_below || any_edge_lds(shared_edges, 2, signed_local - shift);
 
         if edge_above && edge_below {
-            let mut cost_d = window_difference_lds(shared_in, local_col, OWN, ABOVE, shift)
-                + window_difference_lds(shared_in, local_col, BELOW, OWN, shift);
-            let mut cost_e = window_difference_lds(shared_in, local_col, OWN, BELOW, -shift)
-                + window_difference_lds(shared_in, local_col, ABOVE, OWN, -shift);
+            let mut cost_d = window_difference_hoisted(own_taps, shared_in, local_col, ABOVE, shift)
+                + window_difference_hoisted(below_taps, shared_in, local_col, OWN, shift);
+            let mut cost_e = window_difference_hoisted(own_taps, shared_in, local_col, BELOW, -shift)
+                + window_difference_hoisted(above_taps, shared_in, local_col, OWN, -shift);
             let cost = cost_d + cost_e;
             best_b.offer(cost, shift);
 
             if has_two_above {
                 let two_above_to_above =
-                    window_difference_lds(shared_in, local_col, TWO_ABOVE, ABOVE, -shift);
-                let above_to_two_above = window_difference_lds(shared_in, local_col, ABOVE, TWO_ABOVE, shift);
+                    window_difference_hoisted(two_above_taps, shared_in, local_col, ABOVE, -shift);
+                let above_to_two_above =
+                    window_difference_hoisted(above_taps, shared_in, local_col, TWO_ABOVE, shift);
                 let cost_a = cost + two_above_to_above + above_to_two_above;
                 cost_d += above_to_two_above;
                 cost_e += two_above_to_above;
@@ -257,9 +265,10 @@ fn raw_direction_lds(
             }
 
             if has_two_below {
-                let two_below_to_below = window_difference_lds(shared_in, local_col, TWO_BELOW, BELOW, shift);
+                let two_below_to_below =
+                    window_difference_hoisted(two_below_taps, shared_in, local_col, BELOW, shift);
                 let below_to_two_below =
-                    window_difference_lds(shared_in, local_col, BELOW, TWO_BELOW, -shift);
+                    window_difference_hoisted(below_taps, shared_in, local_col, TWO_BELOW, -shift);
                 let cost_c = cost + two_below_to_below + below_to_two_below;
                 cost_d += two_below_to_below;
                 cost_e += below_to_two_below;
@@ -275,16 +284,65 @@ fn raw_direction_lds(
     agreed_direction(&best_a, &best_b, &best_c, &best_d, &best_e)
 }
 
+pub(super) trait RawDirectionField {
+    fn read_edge(&self, index: usize) -> f32;
+    fn write_direction(&mut self, index: usize, value: f32);
+}
+
+struct SingleRawDirectionField<'a> {
+    edges: &'a [f32],
+    directions: &'a mut [f32],
+}
+
+impl RawDirectionField for SingleRawDirectionField<'_> {
+    #[inline(always)]
+    fn read_edge(&self, index: usize) -> f32 {
+        unsafe { *self.edges.index_unchecked(index) }
+    }
+
+    #[inline(always)]
+    fn write_direction(&mut self, index: usize, value: f32) {
+        unsafe { *self.directions.index_unchecked_mut(index) = value };
+    }
+}
+
+pub(super) struct BothRawDirectionField<'a> {
+    pub(super) even_edges: &'a [f32],
+    pub(super) even_directions: &'a mut [f32],
+    pub(super) odd_edges: &'a [f32],
+    pub(super) odd_directions: &'a mut [f32],
+    pub(super) is_odd: bool,
+}
+
+impl RawDirectionField for BothRawDirectionField<'_> {
+    #[inline(always)]
+    fn read_edge(&self, index: usize) -> f32 {
+        if self.is_odd {
+            unsafe { *self.odd_edges.index_unchecked(index) }
+        } else {
+            unsafe { *self.even_edges.index_unchecked(index) }
+        }
+    }
+
+    #[inline(always)]
+    fn write_direction(&mut self, index: usize, value: f32) {
+        if self.is_odd {
+            unsafe { *self.odd_directions.index_unchecked_mut(index) = value };
+        } else {
+            unsafe { *self.even_directions.index_unchecked_mut(index) = value };
+        }
+    }
+}
+
 #[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "Shared EEDI2 raw direction body helper")]
-pub(super) fn raw_directions_body(
+pub(super) fn raw_directions_body<F: RawDirectionField>(
     wg_id: UVec3,
     lid: UVec3,
     push: &RawDirectionsPush,
     offset: u32,
     input: &[f32],
-    edges: &[f32],
-    directions: &mut [f32],
+    field: &mut F,
     shared_in: &mut [f32; RAW_IN_LEN],
     shared_edges: &mut [u32; RAW_EDGES_LEN],
     shared_active: &mut [u32; 1],
@@ -296,9 +354,7 @@ pub(super) fn raw_directions_body(
 
     if row == 0 || row + 1 >= push.rows {
         if row < push.rows && col < push.width {
-            unsafe {
-                *directions.index_unchecked_mut((edge_row_base + col) as usize) = push.peak;
-            }
+            field.write_direction((edge_row_base + col) as usize, push.peak);
         }
         return;
     }
@@ -315,7 +371,7 @@ pub(super) fn raw_directions_body(
     let first_edge_x = tile_x as i32 - 1 + lid.x as i32;
     let first_edge_val = if first_edge_x >= 0 && (first_edge_x as u32) < push.width {
         let index = (edge_row_base + first_edge_x as u32) as usize;
-        u32::from(unsafe { *edges.index_unchecked(index) } == 1.0)
+        u32::from(field.read_edge(index) == 1.0)
     } else {
         0u32
     };
@@ -327,7 +383,7 @@ pub(super) fn raw_directions_body(
         let extra_x = tile_x as i32 - 1 + RAW_TILE_W as i32 + lid.x as i32;
         let extra_val = if extra_x >= 0 && (extra_x as u32) < push.width {
             let index = (edge_row_base + extra_x as u32) as usize;
-            u32::from(unsafe { *edges.index_unchecked(index) } == 1.0)
+            u32::from(field.read_edge(index) == 1.0)
         } else {
             0u32
         };
@@ -359,9 +415,7 @@ pub(super) fn raw_directions_body(
 
     if any_active == 0 {
         if col < push.width {
-            unsafe {
-                *directions.index_unchecked_mut((edge_row_base + col) as usize) = push.peak;
-            }
+            field.write_direction((edge_row_base + col) as usize, push.peak);
         }
         return;
     }
@@ -390,12 +444,12 @@ pub(super) fn raw_directions_body(
         }
 
         let above_edge = if in_x {
-            u32::from(unsafe { *edges.index_unchecked((above_edge_base + sample_col) as usize) } == 1.0)
+            u32::from(field.read_edge((above_edge_base + sample_col) as usize) == 1.0)
         } else {
             0u32
         };
         let below_edge = if in_x {
-            u32::from(unsafe { *edges.index_unchecked((below_edge_base + sample_col) as usize) } == 1.0)
+            u32::from(field.read_edge((below_edge_base + sample_col) as usize) == 1.0)
         } else {
             0u32
         };
@@ -431,9 +485,7 @@ pub(super) fn raw_directions_body(
             value = push.neutral + pixels as f32 * push.four_unit;
         }
 
-        unsafe {
-            *directions.index_unchecked_mut((edge_row_base + col) as usize) = value;
-        }
+        field.write_direction((edge_row_base + col) as usize, value);
     }
 }
 
@@ -453,14 +505,14 @@ pub fn eedi2_raw_directions_kernel(
     #[spirv(workgroup)] shared_edges: &mut [u32; RAW_EDGES_LEN],
     #[spirv(workgroup)] shared_active: &mut [u32; 1],
 ) {
+    let mut field = SingleRawDirectionField { edges, directions };
     raw_directions_body(
         wg_id,
         lid,
         push,
         push.offset,
         input,
-        edges,
-        directions,
+        &mut field,
         shared_in,
         shared_edges,
         shared_active,

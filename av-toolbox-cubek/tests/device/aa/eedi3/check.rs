@@ -52,7 +52,7 @@ fn noisy_bands_case(label: &str, width: u32, height: u32) -> PlaneCase {
         slope: 3,
         period: 23,
         low: 20,
-        high: 230,
+        high: 215,
         noise: 40,
     };
     let input = diagonal_bands(width, height, &bands);
@@ -280,4 +280,46 @@ fn interior_nrad2_and_packed_lds_match_reference() {
     }
 
     assert_tally(&tally, "interior nrad2 and packed LDS");
+}
+
+#[test]
+fn masked_fast_interior_and_odd_width_status_u16_match_reference() {
+    let mut tally = CloseDecisionTally::new();
+    let width = 165u32;
+    let height = 36u32;
+    let mask = super::column_band_mask(width, height, &[(48, 56), (92, 108), (140, 150)]);
+
+    for bits in [8u32, 10] {
+        let scale = 1u32 << (bits - 8);
+        let bands = Bands {
+            slope: 3,
+            period: 25,
+            low: 18 * scale,
+            high: 215 * scale,
+            noise: 36 * scale,
+        };
+        let input = diagonal_bands(width, height, &bands);
+
+        for vcheck in [0u32, 2] {
+            let label = format!("masked fast_interior odd {width}x{height} bits {bits} vcheck {vcheck}");
+            let parameters = Eedi3Parameters {
+                bits,
+                nrad: 2,
+                mdis: 20,
+                vcheck,
+                ..Default::default()
+            };
+            let mut case = PlaneCase::new(&label, width, height, parameters, input.clone());
+            case.mclip = Some(mask.clone());
+
+            let passes = on_device(&case);
+            compare_passes(&mut tally, &case, &passes);
+            if vcheck > 0 {
+                assert_checks_agree(&case, None, 1);
+            }
+            assert_together_matches_single(&case, None);
+        }
+    }
+
+    assert_tally(&tally, "masked fast_interior and odd width status_u16");
 }

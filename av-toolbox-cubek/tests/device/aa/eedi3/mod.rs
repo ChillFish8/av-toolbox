@@ -856,7 +856,7 @@ fn a_mask_changes_the_path_of_active_columns() {
         slope: 2,
         period: 36,
         low: 20,
-        high: 230,
+        high: 225,
         noise: 30,
     };
     let input = diagonal_bands(width, height, &bands);

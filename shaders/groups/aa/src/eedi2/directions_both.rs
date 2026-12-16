@@ -2,6 +2,7 @@ use spirv_std::glam::UVec3;
 use spirv_std::spirv;
 
 use super::directions::{
+    BothRawDirectionField,
     CleanDirectionsPush,
     DirectionMapPush,
     GAP_DIR_TILE_LEN,
@@ -36,33 +37,25 @@ pub fn eedi2_raw_directions_both_kernel(
     #[spirv(workgroup)] shared_edges: &mut [u32; RAW_EDGES_LEN],
     #[spirv(workgroup)] shared_active: &mut [u32; 1],
 ) {
-    if wg_id.z == 0 {
-        raw_directions_body(
-            wg_id,
-            lid,
-            push,
-            0,
-            input,
-            even_edges,
-            even_directions,
-            shared_in,
-            shared_edges,
-            shared_active,
-        );
-    } else {
-        raw_directions_body(
-            wg_id,
-            lid,
-            push,
-            1,
-            input,
-            odd_edges,
-            odd_directions,
-            shared_in,
-            shared_edges,
-            shared_active,
-        );
-    }
+    let offset = wg_id.z;
+    let mut field = BothRawDirectionField {
+        even_edges,
+        even_directions,
+        odd_edges,
+        odd_directions,
+        is_odd: offset != 0,
+    };
+    raw_directions_body(
+        wg_id,
+        lid,
+        push,
+        offset,
+        input,
+        &mut field,
+        shared_in,
+        shared_edges,
+        shared_active,
+    );
 }
 
 #[spirv(compute(threads(16, 16, 1)))]
