@@ -28,7 +28,16 @@ use av_toolbox_cubek::dehalo::alpha::{
     m4,
     repair1_apply_strength,
 };
-use av_toolbox_cubek::resize::{Kernel, ResizePlanes, Weights, apply_float, centred_taps, upload};
+use av_toolbox_cubek::resize::{
+    Kernel,
+    ResizePairPlanes,
+    ResizePlanes,
+    Weights,
+    apply_float,
+    apply_float_pair,
+    centred_taps,
+    upload,
+};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
@@ -223,6 +232,30 @@ fn resize_into(
     apply_float(client, planes, &tables.across, &tables.down)
 }
 
+/// Resizes two same-sized planes together through `tables`.
+fn resize_pair_into(
+    client: &GpuClient,
+    context: &FrameContext,
+    input_a: DevicePlane<'_>,
+    input_b: DevicePlane<'_>,
+    output_a: DevicePlane<'_>,
+    output_b: DevicePlane<'_>,
+    tables: &ResizeTables,
+) -> Result<(), GpuError> {
+    let rows_a = Scratch::new::<f32>(context, output_a.width(), input_a.height());
+    let rows_b = Scratch::new::<f32>(context, output_b.width(), input_b.height());
+    let planes = ResizePairPlanes {
+        input_a,
+        input_b,
+        scratch_a: rows_a.plane(),
+        scratch_b: rows_b.plane(),
+        output_a,
+        output_b,
+    };
+
+    apply_float_pair(client, planes, &tables.across, &tables.down)
+}
+
 /// Runs `dehalo/alpha` on one f32 plane.
 pub(super) fn dehalo_alpha(
     client: &GpuClient,
@@ -307,8 +340,15 @@ fn supersampled_clamp(
     let highest_plane = highest.plane();
     let lowest_plane = lowest.plane();
     resize_into(client, context, input, clip_up_plane, &tables.clip_up)?;
-    resize_into(client, context, lets_max_plane, highest_plane, &tables.mask_up)?;
-    resize_into(client, context, lets_min_plane, lowest_plane, &tables.mask_up)?;
+    resize_pair_into(
+        client,
+        context,
+        lets_max_plane,
+        lets_min_plane,
+        highest_plane,
+        lowest_plane,
+        &tables.mask_up,
+    )?;
 
     let clamped = Scratch::new::<f32>(context, large_width, large_height);
     let clamped_plane = clamped.plane();

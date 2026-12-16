@@ -1,7 +1,7 @@
 use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::shaders::analysis as analysis_shaders;
 use crate::{DevicePlane, assert_plane_sized};
 
@@ -37,10 +37,9 @@ struct LabelsCountPush {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct LabelsMergePush {
-    samples: u32,
-    row_stride: u32,
+struct LabelsGridPush {
     width: u32,
+    height: u32,
 }
 
 #[repr(C)]
@@ -68,58 +67,69 @@ fn clear(client: &GpuClient, plane: DevicePlane<'_>) -> Result<(), GpuError> {
 
 /// Labels every 8-connected component of the set marks with the smallest index inside it.
 ///
-/// Unset pixels are labelled [UNSET]. It runs a fixed three launches whatever the marks hold.
+/// Unset pixels are labelled [UNSET].
 pub fn label(client: &GpuClient, planes: LabelPlanes<'_>) -> Result<(), GpuError> {
     let width = planes.labels.width();
     let height = planes.labels.height();
     assert_plane_sized(&planes.marks, width, height, 1, "label marks");
     assert_plane_sized(&planes.labels, width, height, 4, "label labels");
 
-    let samples = planes.labels.samples();
-    let max_workgroups = client.properties().max_workgroups;
+    let grid_push = LabelsGridPush { width, height };
+    let pair_bindings = [planes.marks.range(), planes.labels.range()];
 
-    let seed_kernel = &analysis_shaders::LABELS_SEED;
-    let (seed_groups, seed_stride) = row_stride_1d(samples, seed_kernel.workgroup[0], max_workgroups);
-    let seed_push = LabelsCountPush {
-        samples: samples as u32,
-        row_stride: seed_stride,
-    };
-    let seed_bindings = [planes.marks.range(), planes.labels.range()];
-    launch_groups(client, seed_kernel, &[], &seed_push, &seed_bindings, seed_groups)?;
-
-    let merge_kernel = &analysis_shaders::LABELS_MERGE;
-    let (merge_groups, merge_stride) = row_stride_1d(samples, merge_kernel.workgroup[0], max_workgroups);
-    let merge_push = LabelsMergePush {
-        samples: samples as u32,
-        row_stride: merge_stride,
-        width,
-    };
-    let merge_bindings = [planes.marks.range(), planes.labels.range()];
-    launch_groups(
+    let tile_kernel = &analysis_shaders::LABELS_TILE_LOCAL;
+    launch_2d(
         client,
-        merge_kernel,
+        tile_kernel,
         &[],
-        &merge_push,
-        &merge_bindings,
-        merge_groups,
+        &grid_push,
+        &pair_bindings,
+        width,
+        height,
     )?;
 
-    let compress_kernel = &analysis_shaders::LABELS_COMPRESS;
-    let (compress_groups, compress_stride) =
-        row_stride_1d(samples, compress_kernel.workgroup[0], max_workgroups);
-    let compress_push = LabelsCountPush {
-        samples: samples as u32,
-        row_stride: compress_stride,
-    };
-    let compress_bindings = [planes.labels.range()];
-    launch_groups(
-        client,
-        compress_kernel,
-        &[],
-        &compress_push,
-        &compress_bindings,
-        compress_groups,
-    )
+    if height > 16 {
+        let seam_kernel = &analysis_shaders::LABELS_MERGE_H_SEAMS;
+        let seam_groups = [
+            width.div_ceil(seam_kernel.workgroup[0]),
+            height.div_ceil(16) - 1,
+            1,
+        ];
+        launch_groups(client, seam_kernel, &[], &grid_push, &pair_bindings, seam_groups)?;
+    }
+
+    if width > 16 {
+        let seam_kernel = &analysis_shaders::LABELS_MERGE_V_SEAMS;
+        let seam_groups = [
+            height.div_ceil(seam_kernel.workgroup[0]),
+            width.div_ceil(16) - 1,
+            1,
+        ];
+        launch_groups(client, seam_kernel, &[], &grid_push, &pair_bindings, seam_groups)?;
+    }
+
+    if width > 16 || height > 16 {
+        let samples = planes.labels.samples();
+        let max_workgroups = client.properties().max_workgroups;
+        let compress_kernel = &analysis_shaders::LABELS_COMPRESS;
+        let (compress_groups, compress_stride) =
+            row_stride_1d(samples, compress_kernel.workgroup[0], max_workgroups);
+        let compress_push = LabelsCountPush {
+            samples: samples as u32,
+            row_stride: compress_stride,
+        };
+        let compress_bindings = [planes.labels.range()];
+        launch_groups(
+            client,
+            compress_kernel,
+            &[],
+            &compress_push,
+            &compress_bindings,
+            compress_groups,
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Counts, per label, the pixels whose mark is set.

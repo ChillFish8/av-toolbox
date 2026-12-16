@@ -25,12 +25,37 @@ pub const RESIZE_COLUMNS_FLOAT: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
-    push_bytes: 20,
-    workgroup: [256, 1, 1],
+    push_bytes: 16,
+    workgroup: [32, 8, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x9a9628e4b505b286,
+    source_hash: 0x06d7c459c358911a,
+};
+
+pub const RESIZE_COLUMNS_FLOAT_PAIR: KernelEntry = KernelEntry {
+    name: "resize_columns_float_pair",
+    #[cfg(feature = "vulkan")]
+    entry: "resize_columns_float_pair",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/resize/resize_columns_float_pair.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "resize_columns_float_pair",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/resize/resize_columns_float_pair.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4, 5],
+    writable_bindings: 0x00000030,
+    push_bytes: 16,
+    workgroup: [32, 8, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x862c22fb28072a19,
 };
 
 pub const RESIZE_COLUMNS_INT: KernelEntry = KernelEntry {
@@ -55,7 +80,7 @@ pub const RESIZE_COLUMNS_INT: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2b4cf318bfb45c22,
+    source_hash: 0x9c5aed0590e9e6a5,
 };
 
 pub const RESIZE_COLUMNS_TO_FLOAT: KernelEntry = KernelEntry {
@@ -75,12 +100,12 @@ pub const RESIZE_COLUMNS_TO_FLOAT: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
-    push_bytes: 28,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [32, 8, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x98a5308fe855f780,
+    source_hash: 0x1bf2fafdb8e6a289,
 };
 
 pub const RESIZE_ROWS_FLOAT: KernelEntry = KernelEntry {
@@ -100,12 +125,37 @@ pub const RESIZE_ROWS_FLOAT: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
-    push_bytes: 20,
-    workgroup: [256, 1, 1],
+    push_bytes: 16,
+    workgroup: [32, 8, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2085458bf0a6527f,
+    source_hash: 0xf9e4e116bb230b02,
+};
+
+pub const RESIZE_ROWS_FLOAT_PAIR: KernelEntry = KernelEntry {
+    name: "resize_rows_float_pair",
+    #[cfg(feature = "vulkan")]
+    entry: "resize_rows_float_pair",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/resize/resize_rows_float_pair.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "resize_rows_float_pair",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/resize/resize_rows_float_pair.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3, 4, 5],
+    writable_bindings: 0x00000030,
+    push_bytes: 16,
+    workgroup: [32, 8, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x41bcf554ed5d0f99,
 };
 
 pub const RESIZE_ROWS_INT: KernelEntry = KernelEntry {
@@ -125,18 +175,20 @@ pub const RESIZE_ROWS_INT: KernelEntry = KernelEntry {
     spec_ids: &[0],
     bindings: &[0, 1, 2, 3],
     writable_bindings: 0x00000008,
-    push_bytes: 20,
-    workgroup: [256, 1, 1],
+    push_bytes: 16,
+    workgroup: [32, 8, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xfe36d00b795b01a9,
+    source_hash: 0xf2c8e468b5df0872,
 };
 
 pub const ALL: &[&KernelEntry] = &[
     &RESIZE_COLUMNS_FLOAT,
+    &RESIZE_COLUMNS_FLOAT_PAIR,
     &RESIZE_COLUMNS_INT,
     &RESIZE_COLUMNS_TO_FLOAT,
     &RESIZE_ROWS_FLOAT,
+    &RESIZE_ROWS_FLOAT_PAIR,
     &RESIZE_ROWS_INT,
 ];

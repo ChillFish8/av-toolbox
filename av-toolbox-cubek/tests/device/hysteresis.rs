@@ -153,3 +153,42 @@ fn hysteresis_matches_the_reference_on_a_2x2_plane() {
     let expected = reference_hysteresis(&seeds_from, &region, 2, 2, peak);
     assert_eq!(hysteresised.output, expected);
 }
+
+#[test]
+fn hysteresis_matches_the_reference_on_a_65x49_snaking_plane() {
+    let width = 65u32;
+    let height = 49u32;
+    let peak = 255.0;
+    let samples = (width * height) as usize;
+    let mut region = vec![0.0f32; samples];
+    let mut seeds_from = vec![0.0f32; samples];
+
+    let mut row = 3u32;
+    let mut go_right = true;
+    while row < height - 1 {
+        for column in 1..width - 1 {
+            region[(row * width + column) as usize] = 1.0;
+        }
+
+        if row + 2 < height - 1 {
+            let turn_column = if go_right { width - 2 } else { 1 };
+            region[((row + 1) * width + turn_column) as usize] = 1.0;
+        }
+
+        row += 2;
+        go_right = !go_right;
+    }
+
+    seeds_from[(3 * width + 1) as usize] = 1.0;
+
+    let isolated = 32usize;
+    region[isolated] = 1.0;
+    seeds_from[33] = 1.0;
+
+    let hysteresised = run(seeds_from.clone(), region.clone(), width, height, peak);
+
+    let expected = reference_hysteresis(&seeds_from, &region, width, height, peak);
+    assert_eq!(hysteresised.output, expected);
+    assert_eq!(hysteresised.output[((height - 2) * width + 1) as usize], peak);
+    assert_eq!(hysteresised.output[isolated], 0.0);
+}

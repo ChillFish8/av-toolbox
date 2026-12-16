@@ -83,43 +83,18 @@ pub const EDGES_KERNEL: KernelEntry = KernelEntry {
     source_hash: 0xf1c093847c30418e,
 };
 
-pub const HYSTERESIS_MARK_REGION: KernelEntry = KernelEntry {
-    name: "hysteresis_mark_region",
+pub const HYSTERESIS_APPLY_KEPT: KernelEntry = KernelEntry {
+    name: "hysteresis_apply_kept",
     #[cfg(feature = "vulkan")]
-    entry: "hysteresis::hysteresis_mark_region",
+    entry: "hysteresis::hysteresis_apply_kept",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/analysis/hysteresis_mark_region.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "hysteresis_hysteresis_mark_region",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/analysis/hysteresis_mark_region.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
-    push_bytes: 12,
-    workgroup: [256, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0xe7d597e205bbbada,
-};
-
-pub const HYSTERESIS_MARK_SEEDS: KernelEntry = KernelEntry {
-    name: "hysteresis_mark_seeds",
-    #[cfg(feature = "vulkan")]
-    entry: "hysteresis::hysteresis_mark_seeds",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/analysis/hysteresis_mark_seeds.spv.zst"),
+    spirv: include_bytes!("../../shaders/analysis/hysteresis_apply_kept.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "hysteresis_hysteresis_mark_seeds",
+    msl_entry: "hysteresis_hysteresis_apply_kept",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/analysis/hysteresis_mark_seeds.msl.zst"),
+    msl: include_bytes!("../../shaders/analysis/hysteresis_apply_kept.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
@@ -130,32 +105,57 @@ pub const HYSTERESIS_MARK_SEEDS: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xb34abbd84907b742,
+    source_hash: 0x09117dec7401d4fc,
 };
 
-pub const HYSTERESIS_SPREAD_KEPT: KernelEntry = KernelEntry {
-    name: "hysteresis_spread_kept",
+pub const HYSTERESIS_MARK_REGION_AND_CLEAR: KernelEntry = KernelEntry {
+    name: "hysteresis_mark_region_and_clear",
     #[cfg(feature = "vulkan")]
-    entry: "hysteresis::hysteresis_spread_kept",
+    entry: "hysteresis::hysteresis_mark_region_and_clear",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/analysis/hysteresis_spread_kept.spv.zst"),
+    spirv: include_bytes!("../../shaders/analysis/hysteresis_mark_region_and_clear.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "hysteresis_hysteresis_spread_kept",
+    msl_entry: "hysteresis_hysteresis_mark_region_and_clear",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/analysis/hysteresis_spread_kept.msl.zst"),
+    msl: include_bytes!("../../shaders/analysis/hysteresis_mark_region_and_clear.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000006,
     push_bytes: 12,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x97eeb1f7645d73cc,
+    source_hash: 0x4ea16139122446be,
+};
+
+pub const HYSTERESIS_MARK_SEEDED_ROOTS: KernelEntry = KernelEntry {
+    name: "hysteresis_mark_seeded_roots",
+    #[cfg(feature = "vulkan")]
+    entry: "hysteresis::hysteresis_mark_seeded_roots",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/analysis/hysteresis_mark_seeded_roots.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "hysteresis_hysteresis_mark_seeded_roots",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/analysis/hysteresis_mark_seeded_roots.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x00000008,
+    push_bytes: 8,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xc7c56e1dd568188e,
 };
 
 pub const LABELS_CLEAR_U32: KernelEntry = KernelEntry {
@@ -205,7 +205,7 @@ pub const LABELS_COMPRESS: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x919f1bfb524e1aea,
+    source_hash: 0xd81a092576bcc8e8,
 };
 
 pub const LABELS_COUNT_MARKED: KernelEntry = KernelEntry {
@@ -230,7 +230,7 @@ pub const LABELS_COUNT_MARKED: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x1f40f1e0c08d75e5,
+    source_hash: 0xb009804cdcc7e081,
 };
 
 pub const LABELS_KEEP_COUNTED: KernelEntry = KernelEntry {
@@ -255,46 +255,21 @@ pub const LABELS_KEEP_COUNTED: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xd11bbcd3a0ae3466,
+    source_hash: 0x43a7787a4b49e559,
 };
 
-pub const LABELS_MERGE: KernelEntry = KernelEntry {
-    name: "labels_merge",
+pub const LABELS_MERGE_H_SEAMS: KernelEntry = KernelEntry {
+    name: "labels_merge_h_seams",
     #[cfg(feature = "vulkan")]
-    entry: "labels::labels_merge",
+    entry: "labels::labels_merge_h_seams",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/analysis/labels_merge.spv.zst"),
+    spirv: include_bytes!("../../shaders/analysis/labels_merge_h_seams.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "labels_labels_merge",
+    msl_entry: "labels_labels_merge_h_seams",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/analysis/labels_merge.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
-    push_bytes: 12,
-    workgroup: [256, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0xba0cc6c7e91d0a78,
-};
-
-pub const LABELS_SEED: KernelEntry = KernelEntry {
-    name: "labels_seed",
-    #[cfg(feature = "vulkan")]
-    entry: "labels::labels_seed",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/analysis/labels_seed.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "labels_labels_seed",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/analysis/labels_seed.msl.zst"),
+    msl: include_bytes!("../../shaders/analysis/labels_merge_h_seams.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
@@ -305,7 +280,57 @@ pub const LABELS_SEED: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xe37a7bae3a15415f,
+    source_hash: 0xcb5b5fe3e14dd720,
+};
+
+pub const LABELS_MERGE_V_SEAMS: KernelEntry = KernelEntry {
+    name: "labels_merge_v_seams",
+    #[cfg(feature = "vulkan")]
+    entry: "labels::labels_merge_v_seams",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/analysis/labels_merge_v_seams.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "labels_labels_merge_v_seams",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/analysis/labels_merge_v_seams.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 8,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x8e35508b347984c5,
+};
+
+pub const LABELS_TILE_LOCAL: KernelEntry = KernelEntry {
+    name: "labels_tile_local",
+    #[cfg(feature = "vulkan")]
+    entry: "labels::labels_tile_local",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/analysis/labels_tile_local.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "labels_labels_tile_local",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/analysis/labels_tile_local.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x339d131bf0ce6135,
 };
 
 pub const LINEART_CLAMPED_MERGE: KernelEntry = KernelEntry {
@@ -837,15 +862,16 @@ pub const ALL: &[&KernelEntry] = &[
     &ADD_CAPPED_KERNEL,
     &BINARIZE_KERNEL,
     &EDGES_KERNEL,
-    &HYSTERESIS_MARK_REGION,
-    &HYSTERESIS_MARK_SEEDS,
-    &HYSTERESIS_SPREAD_KEPT,
+    &HYSTERESIS_APPLY_KEPT,
+    &HYSTERESIS_MARK_REGION_AND_CLEAR,
+    &HYSTERESIS_MARK_SEEDED_ROOTS,
     &LABELS_CLEAR_U32,
     &LABELS_COMPRESS,
     &LABELS_COUNT_MARKED,
     &LABELS_KEEP_COUNTED,
-    &LABELS_MERGE,
-    &LABELS_SEED,
+    &LABELS_MERGE_H_SEAMS,
+    &LABELS_MERGE_V_SEAMS,
+    &LABELS_TILE_LOCAL,
     &LINEART_CLAMPED_MERGE,
     &LINEART_DARKEN,
     &LINEART_LIMIT,

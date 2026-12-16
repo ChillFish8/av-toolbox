@@ -2,7 +2,7 @@ use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use crate::dispatch::{launch_groups, row_stride_1d};
-use crate::labels::{CountPlanes, KeepPlanes, LabelPlanes, count, keep, label};
+use crate::labels::{LabelPlanes, label};
 use crate::shaders::analysis as analysis_shaders;
 use crate::{DevicePlane, assert_plane, assert_plane_sized};
 
@@ -29,7 +29,14 @@ struct HysteresisMarkPush {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct HysteresisSpreadPush {
+struct HysteresisSeedPush {
+    samples: u32,
+    row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct HysteresisApplyPush {
     samples: u32,
     row_stride: u32,
     peak: f32,
@@ -55,43 +62,15 @@ pub fn hysteresis(client: &GpuClient, planes: HysteresisPlanes<'_>, peak: f32) -
     let words = samples.div_ceil(4);
     let max_workgroups = client.properties().max_workgroups;
 
-    let region_kernel = &analysis_shaders::HYSTERESIS_MARK_REGION;
-    let (region_groups, region_stride) = row_stride_1d(words, region_kernel.workgroup[0], max_workgroups);
-    let region_push = HysteresisMarkPush {
+    let mark_kernel = &analysis_shaders::HYSTERESIS_MARK_REGION_AND_CLEAR;
+    let (mark_groups, mark_stride) = row_stride_1d(words, mark_kernel.workgroup[0], max_workgroups);
+    let mark_push = HysteresisMarkPush {
         samples: samples as u32,
         words: words as u32,
-        row_stride: region_stride,
+        row_stride: mark_stride,
     };
-    let region_bindings = [planes.region.range(), planes.marks.range()];
-    launch_groups(
-        client,
-        region_kernel,
-        &[],
-        &region_push,
-        &region_bindings,
-        region_groups,
-    )?;
-
-    let seeds_kernel = &analysis_shaders::HYSTERESIS_MARK_SEEDS;
-    let (seeds_groups, seeds_stride) = row_stride_1d(words, seeds_kernel.workgroup[0], max_workgroups);
-    let seeds_push = HysteresisMarkPush {
-        samples: samples as u32,
-        words: words as u32,
-        row_stride: seeds_stride,
-    };
-    let seeds_bindings = [
-        planes.seeds_from.range(),
-        planes.region.range(),
-        planes.seeds.range(),
-    ];
-    launch_groups(
-        client,
-        seeds_kernel,
-        &[],
-        &seeds_push,
-        &seeds_bindings,
-        seeds_groups,
-    )?;
+    let mark_bindings = [planes.region.range(), planes.marks.range(), planes.counts.range()];
+    launch_groups(client, mark_kernel, &[], &mark_push, &mark_bindings, mark_groups)?;
 
     let label_planes = LabelPlanes {
         marks: planes.marks,
@@ -99,34 +78,38 @@ pub fn hysteresis(client: &GpuClient, planes: HysteresisPlanes<'_>, peak: f32) -
     };
     label(client, label_planes)?;
 
-    let count_planes = CountPlanes {
-        labels: planes.labels,
-        marks: planes.seeds,
-        counts: planes.counts,
-    };
-    count(client, count_planes)?;
-
-    let keep_planes = KeepPlanes {
-        labels: planes.labels,
-        counts: planes.counts,
-        output: planes.kept,
-    };
-    keep(client, keep_planes, 1)?;
-
-    let spread_kernel = &analysis_shaders::HYSTERESIS_SPREAD_KEPT;
-    let (spread_groups, spread_stride) = row_stride_1d(samples, spread_kernel.workgroup[0], max_workgroups);
-    let spread_push = HysteresisSpreadPush {
+    let seed_kernel = &analysis_shaders::HYSTERESIS_MARK_SEEDED_ROOTS;
+    let (seed_groups, seed_stride) = row_stride_1d(samples, seed_kernel.workgroup[0], max_workgroups);
+    let seed_push = HysteresisSeedPush {
         samples: samples as u32,
-        row_stride: spread_stride,
+        row_stride: seed_stride,
+    };
+    let seed_bindings = [
+        planes.labels.range(),
+        planes.seeds_from.range(),
+        planes.region.range(),
+        planes.counts.range(),
+    ];
+    launch_groups(client, seed_kernel, &[], &seed_push, &seed_bindings, seed_groups)?;
+
+    let apply_kernel = &analysis_shaders::HYSTERESIS_APPLY_KEPT;
+    let (apply_groups, apply_stride) = row_stride_1d(samples, apply_kernel.workgroup[0], max_workgroups);
+    let apply_push = HysteresisApplyPush {
+        samples: samples as u32,
+        row_stride: apply_stride,
         peak,
     };
-    let spread_bindings = [planes.kept.range(), planes.output.range()];
+    let apply_bindings = [
+        planes.labels.range(),
+        planes.counts.range(),
+        planes.output.range(),
+    ];
     launch_groups(
         client,
-        spread_kernel,
+        apply_kernel,
         &[],
-        &spread_push,
-        &spread_bindings,
-        spread_groups,
+        &apply_push,
+        &apply_bindings,
+        apply_groups,
     )
 }

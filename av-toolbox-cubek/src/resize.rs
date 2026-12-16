@@ -2,7 +2,7 @@ use av_toolbox_gpu::{BufferRange, GpuBuffer, GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use crate::depth::Element;
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::shaders::resize as shader;
 use crate::values::FloatCodes;
 use crate::{DevicePlane, assert_plane, assert_plane_sized};
@@ -262,6 +262,17 @@ pub struct ResizePlanes<'a> {
     pub output: DevicePlane<'a>,
 }
 
+/// The planes one paired float resize reads, passes through and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct ResizePairPlanes<'a> {
+    pub input_a: DevicePlane<'a>,
+    pub input_b: DevicePlane<'a>,
+    pub scratch_a: DevicePlane<'a>,
+    pub scratch_b: DevicePlane<'a>,
+    pub output_a: DevicePlane<'a>,
+    pub output_b: DevicePlane<'a>,
+}
+
 /// How a plane's samples are stored.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Samples {
@@ -282,12 +293,11 @@ pub enum Samples {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct ResizeRowsPush {
-    samples: u32,
+struct ResizeRows2dPush {
     in_width: u32,
+    in_height: u32,
     out_width: u32,
     count: u32,
-    row_stride: u32,
 }
 
 #[repr(C)]
@@ -303,24 +313,22 @@ struct ResizeColsIntPush {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct ResizeColsToFloatPush {
-    samples: u32,
+struct ResizeColsToFloat2dPush {
     width: u32,
     in_height: u32,
+    out_height: u32,
     count: u32,
-    row_stride: u32,
     offset: f32,
     scale: f32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct ResizeColsFloatPush {
-    samples: u32,
+struct ResizeColsFloat2dPush {
     width: u32,
     in_height: u32,
+    out_height: u32,
     count: u32,
-    row_stride: u32,
 }
 
 fn element_spec(element: Element) -> u32 {
@@ -436,16 +444,12 @@ fn launch_to_float(
     launch_rows_int(client, planes, across, element)?;
 
     let in_height = planes.input.height();
-    let output_samples = planes.output.samples();
     let kernel = &shader::RESIZE_COLUMNS_TO_FLOAT;
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(output_samples, kernel.workgroup[0], max_workgroups);
-    let push = ResizeColsToFloatPush {
-        samples: output_samples as u32,
+    let push = ResizeColsToFloat2dPush {
         width: out_width,
         in_height,
+        out_height,
         count: down.count(),
-        row_stride,
         offset: codes.offset,
         scale: codes.scale,
     };
@@ -456,7 +460,7 @@ fn launch_to_float(
         planes.output.range(),
     ];
 
-    launch_groups(client, kernel, &[], &push, &bindings, groups)
+    launch_2d(client, kernel, &[], &push, &bindings, out_width, out_height)
 }
 
 /// The row pass over integer samples of `element`, writing f32 code values into the scratch.
@@ -479,16 +483,13 @@ fn launch_rows_int(
         across.outputs()
     );
 
-    let row_samples = planes.scratch.samples();
     let kernel = &shader::RESIZE_ROWS_INT;
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(row_samples, kernel.workgroup[0], max_workgroups);
-    let push = ResizeRowsPush {
-        samples: row_samples as u32,
+    let groups = [out_width.div_ceil(32), in_height.div_ceil(32), 1];
+    let push = ResizeRows2dPush {
         in_width,
+        in_height,
         out_width,
         count: across.count(),
-        row_stride,
     };
     let bindings = [
         planes.input.range(),
@@ -528,17 +529,13 @@ pub fn apply_float(
         down.outputs()
     );
 
-    let max_workgroups = client.properties().max_workgroups;
-
-    let row_samples = planes.scratch.samples();
     let row_kernel = &shader::RESIZE_ROWS_FLOAT;
-    let (row_groups, row_stride) = row_stride_1d(row_samples, row_kernel.workgroup[0], max_workgroups);
-    let row_push = ResizeRowsPush {
-        samples: row_samples as u32,
+    let row_groups = [out_width.div_ceil(32), in_height.div_ceil(32), 1];
+    let row_push = ResizeRows2dPush {
         in_width,
+        in_height,
         out_width,
         count: across.count(),
-        row_stride,
     };
     let row_bindings = [
         planes.input.range(),
@@ -548,15 +545,12 @@ pub fn apply_float(
     ];
     launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)?;
 
-    let output_samples = planes.output.samples();
     let col_kernel = &shader::RESIZE_COLUMNS_FLOAT;
-    let (col_groups, col_stride) = row_stride_1d(output_samples, col_kernel.workgroup[0], max_workgroups);
-    let col_push = ResizeColsFloatPush {
-        samples: output_samples as u32,
+    let col_push = ResizeColsFloat2dPush {
         width: out_width,
         in_height,
+        out_height,
         count: down.count(),
-        row_stride: col_stride,
     };
     let col_bindings = [
         planes.scratch.range(),
@@ -565,7 +559,90 @@ pub fn apply_float(
         planes.output.range(),
     ];
 
-    launch_groups(client, col_kernel, &[], &col_push, &col_bindings, col_groups)
+    launch_2d(
+        client,
+        col_kernel,
+        &[],
+        &col_push,
+        &col_bindings,
+        out_width,
+        out_height,
+    )
+}
+
+/// Resizes two same-sized f32 planes through one shared table per axis.
+pub fn apply_float_pair(
+    client: &GpuClient,
+    planes: ResizePairPlanes<'_>,
+    across: &Weights,
+    down: &Weights,
+) -> Result<(), GpuError> {
+    let in_width = planes.input_a.width();
+    let in_height = planes.input_a.height();
+    let out_width = planes.output_a.width();
+    let out_height = planes.output_a.height();
+    assert_plane(&planes.input_a, in_width, in_height, "input_a");
+    assert_plane(&planes.input_b, in_width, in_height, "input_b");
+    assert_plane(&planes.scratch_a, out_width, in_height, "scratch_a");
+    assert_plane(&planes.scratch_b, out_width, in_height, "scratch_b");
+    assert_plane(&planes.output_a, out_width, out_height, "output_a");
+    assert_plane(&planes.output_b, out_width, out_height, "output_b");
+    assert_eq!(
+        across.outputs(),
+        out_width,
+        "the across table has {} outputs, expected {out_width}",
+        across.outputs()
+    );
+    assert_eq!(
+        down.outputs(),
+        out_height,
+        "the down table has {} outputs, expected {out_height}",
+        down.outputs()
+    );
+
+    let row_kernel = &shader::RESIZE_ROWS_FLOAT_PAIR;
+    let row_groups = [out_width.div_ceil(32), in_height.div_ceil(32), 1];
+    let row_push = ResizeRows2dPush {
+        in_width,
+        in_height,
+        out_width,
+        count: across.count(),
+    };
+    let row_bindings = [
+        planes.input_a.range(),
+        planes.input_b.range(),
+        across.starts(),
+        across.weights(),
+        planes.scratch_a.range(),
+        planes.scratch_b.range(),
+    ];
+    launch_groups(client, row_kernel, &[], &row_push, &row_bindings, row_groups)?;
+
+    let col_kernel = &shader::RESIZE_COLUMNS_FLOAT_PAIR;
+    let col_push = ResizeColsFloat2dPush {
+        width: out_width,
+        in_height,
+        out_height,
+        count: down.count(),
+    };
+    let col_bindings = [
+        planes.scratch_a.range(),
+        planes.scratch_b.range(),
+        down.starts(),
+        down.weights(),
+        planes.output_a.range(),
+        planes.output_b.range(),
+    ];
+
+    launch_2d(
+        client,
+        col_kernel,
+        &[],
+        &col_push,
+        &col_bindings,
+        out_width,
+        out_height,
+    )
 }
 
 #[cfg(test)]

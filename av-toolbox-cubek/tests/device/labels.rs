@@ -327,3 +327,49 @@ fn a_random_mask_matches_the_reference() {
 
     check_against_reference(marks, width, height);
 }
+
+#[test]
+fn tile_corner_diagonal_bridges_join_across_seams() {
+    let width = 32;
+    let height = 32;
+
+    let mut down_right = vec![0u8; (width * height) as usize];
+    down_right[(15 * width + 15) as usize] = 255;
+    down_right[(16 * width + 16) as usize] = 255;
+    check_against_reference(down_right, width, height);
+
+    let mut down_left = vec![0u8; (width * height) as usize];
+    down_left[(15 * width + 16) as usize] = 255;
+    down_left[(16 * width + 15) as usize] = 255;
+    check_against_reference(down_left, width, height);
+
+    let mut cross_corners = vec![0u8; (width * height) as usize];
+    for index in [
+        (14, 14),
+        (15, 15),
+        (16, 16),
+        (17, 17),
+        (15, 16),
+        (16, 15),
+        (14, 17),
+        (17, 14),
+    ] {
+        cross_corners[(index.1 * width + index.0) as usize] = 255;
+    }
+    check_against_reference(cross_corners, width, height);
+}
+
+#[test]
+fn stale_labels_on_17x17_are_overwritten() {
+    let width = 17;
+    let height = 17;
+    let mut random = SplitMix(0x1717_57a1);
+    let marks: Vec<u8> = (0..width * height)
+        .map(|_| if random.below(100) < 45 { 255 } else { 0 })
+        .collect();
+    let expected = reference_labels(&marks, width, height);
+
+    let labelled = label_marks(marks, width, height, Some(12345));
+
+    assert_labels(&labelled.labels, &expected);
+}
