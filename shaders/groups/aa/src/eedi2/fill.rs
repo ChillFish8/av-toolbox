@@ -196,14 +196,8 @@ fn scan_backing(
     BackingSummary { supported, spread }
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_fill_gaps_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(push_constant)] push: &FillGapsPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
-) {
+#[inline(always)]
+fn fill_gaps_body(gid: UVec3, push: &FillGapsPush, source: &[f32], edges: &[f32], destination: &mut [f32]) {
     let column = gid.x;
     let gap = gid.y;
     if column >= push.width || gap >= push.gap_rows {
@@ -292,6 +286,40 @@ pub fn eedi2_fill_gaps_kernel(
 
     unsafe {
         *destination.index_unchecked_mut(index) = result;
+    }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn eedi2_fill_gaps_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &FillGapsPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
+) {
+    fill_gaps_body(gid, push, source, edges, destination);
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds both fields' buffers"
+)]
+pub fn eedi2_fill_gaps_both_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(push_constant)] push: &FillGapsPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] even_source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] even_edges: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] even_destination: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] odd_source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] odd_edges: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] odd_destination: &mut [f32],
+) {
+    if wg_id.z == 0 {
+        fill_gaps_body(gid, push, even_source, even_edges, even_destination);
+    } else {
+        fill_gaps_body(gid, push, odd_source, odd_edges, odd_destination);
     }
 }
 

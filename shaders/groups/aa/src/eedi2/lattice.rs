@@ -1,10 +1,16 @@
+use av_toolbox_shader_common::border::clamp_index;
 use av_toolbox_shader_common::coords::linear_id_2d;
-use spirv_std::arch::IndexUnchecked;
+use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::spirv;
 
 use super::field_sample;
 use super::votes::{MapScale, lim};
+
+const LATTICE_TILE_W: u32 = 128;
+const LATTICE_HALO: u32 = 35;
+const LATTICE_STRIP_W: u32 = LATTICE_TILE_W + 2 * LATTICE_HALO;
+const LATTICE_STRIP_LEN: usize = LATTICE_STRIP_W as usize;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -73,29 +79,47 @@ struct GapRows {
 
 impl GapRows {
     #[inline(always)]
-    fn up(&self, input: &[f32], column: u32) -> f32 {
-        field_sample(input, self.width, self.offset, self.gap, column)
-    }
-
-    #[inline(always)]
-    fn down(&self, input: &[f32], column: u32) -> f32 {
-        field_sample(input, self.width, self.offset, self.gap + 1, column)
-    }
-
-    #[inline(always)]
-    fn up_direction(&self, directions: &[f32], column: u32) -> f32 {
-        unsafe { *directions.index_unchecked((self.gap * self.width + column) as usize) }
-    }
-
-    #[inline(always)]
-    fn down_direction(&self, directions: &[f32], column: u32) -> f32 {
-        unsafe { *directions.index_unchecked(((self.gap + 1) * self.width + column) as usize) }
-    }
-
-    #[inline(always)]
     fn vertical(&self, input: &[f32], column: u32) -> f32 {
-        let up = self.up(input, column);
-        let down = self.down(input, column);
+        let up = field_sample(input, self.width, self.offset, self.gap, column);
+        let down = field_sample(input, self.width, self.offset, self.gap + 1, column);
+        ((up + down + 1.0) * 0.5).floor()
+    }
+}
+
+#[derive(Copy, Clone)]
+struct StripRows<'a> {
+    up: &'a [f32; LATTICE_STRIP_LEN],
+    down: &'a [f32; LATTICE_STRIP_LEN],
+    up_dir: &'a [f32; LATTICE_STRIP_LEN],
+    down_dir: &'a [f32; LATTICE_STRIP_LEN],
+    width: u32,
+}
+
+impl StripRows<'_> {
+    #[inline(always)]
+    fn up(&self, local_col: u32) -> f32 {
+        unsafe { *self.up.index_unchecked(local_col as usize) }
+    }
+
+    #[inline(always)]
+    fn down(&self, local_col: u32) -> f32 {
+        unsafe { *self.down.index_unchecked(local_col as usize) }
+    }
+
+    #[inline(always)]
+    fn up_direction(&self, local_col: u32) -> f32 {
+        unsafe { *self.up_dir.index_unchecked(local_col as usize) }
+    }
+
+    #[inline(always)]
+    fn down_direction(&self, local_col: u32) -> f32 {
+        unsafe { *self.down_dir.index_unchecked(local_col as usize) }
+    }
+
+    #[inline(always)]
+    fn vertical(&self, local_col: u32) -> f32 {
+        let up = self.up(local_col);
+        let down = self.down(local_col);
         ((up + down + 1.0) * 0.5).floor()
     }
 }
@@ -134,15 +158,15 @@ impl HalfPair {
 }
 
 #[inline(always)]
-fn has_low_variance(input: &[f32], rows: &GapRows, column: u32, reduce: f32) -> bool {
+fn has_low_variance(rows: &StripRows<'_>, local_col: u32, reduce: f32) -> bool {
     let mut sum = 0.0f32;
     let mut sum_of_squares = 0.0f32;
 
     let mut tap = 0u32;
     while tap < 3 {
-        let tap_column = column + tap - 1;
-        let up = rows.up(input, tap_column);
-        let down = rows.down(input, tap_column);
+        let tap_column = local_col + tap - 1;
+        let up = rows.up(tap_column);
+        let down = rows.down(tap_column);
         let reduced_up = (up * reduce).floor();
         let reduced_down = (down * reduce).floor();
         sum += up + down;
@@ -166,16 +190,13 @@ struct Neighbourhood {
 }
 
 #[inline(always)]
-fn neighbourhood(input: &[f32], rows: &GapRows, row: u32, column: u32) -> Neighbourhood {
-    let width = rows.width;
-    let offset = rows.offset;
-
+fn strip_neighbourhood(strip: &[f32; LATTICE_STRIP_LEN], local_col: u32) -> Neighbourhood {
     Neighbourhood {
-        two_before: field_sample(input, width, offset, row, column - 2),
-        one_before: field_sample(input, width, offset, row, column - 1),
-        centre: field_sample(input, width, offset, row, column),
-        one_after: field_sample(input, width, offset, row, column + 1),
-        two_after: field_sample(input, width, offset, row, column + 2),
+        two_before: unsafe { *strip.index_unchecked((local_col - 2) as usize) },
+        one_before: unsafe { *strip.index_unchecked((local_col - 1) as usize) },
+        centre: unsafe { *strip.index_unchecked(local_col as usize) },
+        one_after: unsafe { *strip.index_unchecked((local_col + 1) as usize) },
+        two_after: unsafe { *strip.index_unchecked((local_col + 2) as usize) },
     }
 }
 
@@ -196,9 +217,9 @@ fn is_ridge(samples: &Neighbourhood, three: f32) -> bool {
 }
 
 #[inline(always)]
-fn is_extremum(input: &[f32], rows: &GapRows, column: u32, three: f32) -> bool {
-    let up = neighbourhood(input, rows, rows.gap, column);
-    let down = neighbourhood(input, rows, rows.gap + 1, column);
+fn is_extremum(rows: &StripRows<'_>, local_col: u32, three: f32) -> bool {
+    let up = strip_neighbourhood(rows.up, local_col);
+    let down = strip_neighbourhood(rows.down, local_col);
     let valleys = is_valley(&up, three) && is_valley(&down, three);
     let ridges = is_ridge(&up, three) && is_ridge(&down, three);
 
@@ -206,18 +227,18 @@ fn is_extremum(input: &[f32], rows: &GapRows, column: u32, three: f32) -> bool {
 }
 
 #[inline(always)]
-fn crossing_cost(input: &[f32], rows: &GapRows, column: u32, shift: i32) -> f32 {
+fn crossing_cost(rows: &StripRows<'_>, local_col: u32, shift: i32) -> f32 {
     let mut total = 0.0f32;
 
     let mut tap = 0u32;
     while tap < 3 {
-        let own = column + tap - 1;
+        let own = local_col + tap - 1;
         let down_column = shifted(own, -shift);
         let up_column = shifted(own, shift);
-        let up_own = rows.up(input, own);
-        let down_shifted = rows.down(input, down_column);
-        let down_own = rows.down(input, own);
-        let up_shifted = rows.up(input, up_column);
+        let up_own = rows.up(own);
+        let down_shifted = rows.down(down_column);
+        let down_own = rows.down(own);
+        let up_shifted = rows.up(up_column);
         total += (up_own - down_shifted).abs() + (down_own - up_shifted).abs();
         tap += 1;
     }
@@ -243,15 +264,15 @@ fn is_near(value: f32, claim: &Claim) -> bool {
 }
 
 #[inline(always)]
-fn is_supported(directions: &[f32], rows: &GapRows, column: u32, shift: i32, claim: &Claim) -> bool {
+fn is_supported(rows: &StripRows<'_>, local_col: u32, shift: i32, claim: &Claim) -> bool {
     let mut near_above = false;
     let mut near_below = false;
 
     let mut tap = 0u32;
     while tap < 3 {
-        let own = column + tap - 1;
-        let above = rows.up_direction(directions, shifted(own, shift));
-        let below = rows.down_direction(directions, shifted(own, -shift));
+        let own = local_col + tap - 1;
+        let above = rows.up_direction(shifted(own, shift));
+        let below = rows.down_direction(shifted(own, -shift));
         near_above = near_above || is_near(above, claim);
         near_below = near_below || is_near(below, claim);
         tap += 1;
@@ -269,12 +290,12 @@ fn pairs_below(above: f32, below_down: f32, below_up: f32, claim: &Claim) -> boo
 }
 
 #[inline(always)]
-fn is_matched(directions: &[f32], rows: &GapRows, column: u32, shift: i32, claim: &Claim) -> bool {
-    let pair = HalfPair::of(column, shift);
-    let above_down = rows.up_direction(directions, pair.above_down);
-    let above_up = rows.up_direction(directions, pair.above_up);
-    let below_down = rows.down_direction(directions, pair.below_down);
-    let below_up = rows.down_direction(directions, pair.below_up);
+fn is_matched(rows: &StripRows<'_>, local_col: u32, shift: i32, claim: &Claim) -> bool {
+    let pair = HalfPair::of(local_col, shift);
+    let above_down = rows.up_direction(pair.above_down);
+    let above_up = rows.up_direction(pair.above_up);
+    let below_down = rows.down_direction(pair.below_down);
+    let below_up = rows.down_direction(pair.below_up);
 
     let pair_a = pairs_below(above_down, below_down, below_up, claim);
     let pair_b = pairs_below(above_up, below_down, below_up, claim);
@@ -287,15 +308,15 @@ fn is_matched(directions: &[f32], rows: &GapRows, column: u32, shift: i32, claim
 }
 
 #[inline(always)]
-fn half_cost(input: &[f32], rows: &GapRows, column: u32, shift: i32) -> f32 {
+fn half_cost(rows: &StripRows<'_>, local_col: u32, shift: i32) -> f32 {
     let half_down = half_toward_zero(shift);
     let mut total = 0.0f32;
 
     let mut tap = 0u32;
     while tap < 3 {
-        let own = column + tap - 1;
-        let up = rows.up(input, shifted(own, half_down));
-        let down = rows.down(input, shifted(own, -half_down));
+        let own = local_col + tap - 1;
+        let up = rows.up(shifted(own, half_down));
+        let down = rows.down(shifted(own, -half_down));
         total += (up - down).abs();
         tap += 1;
     }
@@ -310,12 +331,12 @@ struct PairSums {
 }
 
 #[inline(always)]
-fn pair_sums(input: &[f32], rows: &GapRows, column: u32, shift: i32) -> PairSums {
-    let pair = HalfPair::of(column, shift);
-    let above_down = rows.up(input, pair.above_down);
-    let above_up = rows.up(input, pair.above_up);
-    let below_down = rows.down(input, pair.below_down);
-    let below_up = rows.down(input, pair.below_up);
+fn pair_sums(rows: &StripRows<'_>, local_col: u32, shift: i32) -> PairSums {
+    let pair = HalfPair::of(local_col, shift);
+    let above_down = rows.up(pair.above_down);
+    let above_up = rows.up(pair.above_up);
+    let below_down = rows.down(pair.below_down);
+    let below_up = rows.down(pair.below_up);
 
     PairSums {
         above: above_down + above_up,
@@ -337,10 +358,9 @@ struct Pick {
 
 #[inline(always)]
 fn directional_pick(
-    input: &[f32],
-    directions: &[f32],
-    rows: &GapRows,
+    rows: &StripRows<'_>,
     column: u32,
+    local_col: u32,
     claim: &Claim,
     scale: &LatticeScale,
 ) -> Pick {
@@ -363,13 +383,13 @@ fn directional_pick(
     let mut step = 0u32;
     while step < span {
         let shift = first + step as i32;
-        let cost = crossing_cost(input, rows, column, shift);
+        let cost = crossing_cost(rows, local_col, shift);
 
-        if cost < best && is_supported(directions, rows, column, shift, claim) {
-            let half_difference = half_cost(input, rows, column, shift);
+        if cost < best && is_supported(rows, local_col, shift, claim) {
+            let half_difference = half_cost(rows, local_col, shift);
 
-            if half_difference < scale.nt4 && is_matched(directions, rows, column, shift, claim) {
-                let sums = pair_sums(input, rows, column, shift);
+            if half_difference < scale.nt4 && is_matched(rows, local_col, shift, claim) {
+                let sums = pair_sums(rows, local_col, shift);
                 pick.value = pair_average(&sums);
                 pick.shift = shift;
                 pick.found = true;
@@ -383,13 +403,13 @@ fn directional_pick(
 }
 
 #[inline(always)]
-fn fallback_pick(input: &[f32], rows: &GapRows, column: u32, scale: &LatticeScale) -> Pick {
+fn fallback_pick(rows: &StripRows<'_>, column: u32, local_col: u32, scale: &LatticeScale) -> Pick {
     let room_left = column - 1;
     let room_right = rows.width - 2 - column;
     let room = room_left.min(room_right);
     let reach = scale.dt.min(room) as i32;
-    let up = rows.up(input, column);
-    let down = rows.down(input, column);
+    let up = rows.up(local_col);
+    let down = rows.down(local_col);
     let lowest = up.min(down);
     let highest = up.max(down);
 
@@ -404,8 +424,8 @@ fn fallback_pick(input: &[f32], rows: &GapRows, column: u32, scale: &LatticeScal
     let mut step = 0u32;
     while step < span {
         let shift = step as i32 - reach;
-        let sums = pair_sums(input, rows, column, shift);
-        let crossing = crossing_cost(input, rows, column, shift);
+        let sums = pair_sums(rows, local_col, shift);
+        let crossing = crossing_cost(rows, local_col, shift);
         let cost = (sums.above - sums.below).abs() + crossing;
 
         if cost < best {
@@ -431,30 +451,29 @@ struct Rebuilt {
 
 #[inline(always)]
 fn rebuild(
-    input: &[f32],
-    directions: &[f32],
-    rows: &GapRows,
+    rows: &StripRows<'_>,
     column: u32,
+    local_col: u32,
     claim: &Claim,
     scale: &LatticeScale,
 ) -> Rebuilt {
     let four_unit = 4.0 * scale.map.unit;
-    let mut value = rows.vertical(input, column);
+    let mut value = rows.vertical(local_col);
     let mut direction = scale.map.neutral;
     let mut decided = false;
 
-    if claim.lim < scale.nine && has_low_variance(input, rows, column, scale.reduce) {
+    if claim.lim < scale.nine && has_low_variance(rows, local_col, scale.reduce) {
         direction = scale.map.peak;
         decided = true;
     }
 
     let far_from_sides = column > 1 && column + 2 < rows.width;
-    if !decided && far_from_sides && is_extremum(input, rows, column, scale.three) {
+    if !decided && far_from_sides && is_extremum(rows, local_col, scale.three) {
         decided = true;
     }
 
     if !decided {
-        let pick = directional_pick(input, directions, rows, column, claim, scale);
+        let pick = directional_pick(rows, column, local_col, claim, scale);
         if pick.found {
             value = pick.value;
             direction = scale.map.neutral + pick.shift as f32 * four_unit;
@@ -463,7 +482,7 @@ fn rebuild(
     }
 
     if !decided {
-        let pick = fallback_pick(input, rows, column, scale);
+        let pick = fallback_pick(rows, column, local_col, scale);
         if pick.found {
             value = pick.value;
             direction = scale.map.neutral + pick.shift as f32 * four_unit;
@@ -473,31 +492,73 @@ fn rebuild(
     Rebuilt { value, direction }
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_lattice_candidates_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(push_constant)] push: &LatticeCandidatesPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] directions: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] gaps: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] values: &mut [f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] candidate_directions: &mut [f32],
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared EEDI2 LDS lattice candidates body"
+)]
+fn lattice_candidates_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &LatticeCandidatesPush,
+    offset: u32,
+    input: &[f32],
+    directions: &[f32],
+    gaps: &[f32],
+    values: &mut [f32],
+    candidate_directions: &mut [f32],
+    shared_up: &mut [f32; LATTICE_STRIP_LEN],
+    shared_down: &mut [f32; LATTICE_STRIP_LEN],
+    shared_up_dir: &mut [f32; LATTICE_STRIP_LEN],
+    shared_down_dir: &mut [f32; LATTICE_STRIP_LEN],
 ) {
-    let column = gid.x;
-    let gap = gid.y;
-    if column >= push.width || gap >= push.rows {
+    let gap = wg_id.y;
+    if gap >= push.rows {
         return;
     }
 
+    let tile_x = wg_id.x * LATTICE_TILE_W;
+    let origin_x = tile_x as i32 - LATTICE_HALO as i32;
+    let up_dir_row = gap * push.width;
+    let down_dir_row = (gap + 1) * push.width;
+
+    let mut lx = lid.x;
+    while lx < LATTICE_STRIP_W {
+        let gx = origin_x + lx as i32;
+        let sample_col = clamp_index(gx, push.width);
+        let up_sample = field_sample(input, push.width, offset, gap, sample_col);
+        let down_sample = field_sample(input, push.width, offset, gap + 1, sample_col);
+        let up_dir = unsafe { *directions.index_unchecked((up_dir_row + sample_col) as usize) };
+        let down_dir = unsafe { *directions.index_unchecked((down_dir_row + sample_col) as usize) };
+        let idx = lx as usize;
+        unsafe {
+            *shared_up.index_unchecked_mut(idx) = up_sample;
+            *shared_down.index_unchecked_mut(idx) = down_sample;
+            *shared_up_dir.index_unchecked_mut(idx) = up_dir;
+            *shared_down_dir.index_unchecked_mut(idx) = down_dir;
+        }
+        lx += LATTICE_TILE_W;
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let column = tile_x + lid.x;
+    if column >= push.width {
+        return;
+    }
+
+    let local_col = lid.x + LATTICE_HALO;
     let position = gap * push.width + column;
-    let rows = GapRows {
+    let rows = StripRows {
+        up: shared_up,
+        down: shared_down,
+        up_dir: shared_up_dir,
+        down_dir: shared_down_dir,
         width: push.width,
-        offset: push.offset,
-        gap,
     };
     let direction = unsafe { *gaps.index_unchecked(position as usize) };
     let inside = column >= 1 && column + 1 < push.width;
-    let mut value = rows.vertical(input, column);
+    let mut value = rows.vertical(local_col);
     let mut new_direction = push.peak;
 
     if inside && direction != push.peak {
@@ -516,7 +577,7 @@ pub fn eedi2_lattice_candidates_kernel(
             lim: lim(direction, &scale.map),
             peak: push.peak,
         };
-        let rebuilt = rebuild(input, directions, &rows, column, &claim, &scale);
+        let rebuilt = rebuild(&rows, column, local_col, &claim, &scale);
         value = rebuilt.value;
         new_direction = rebuilt.direction;
     }
@@ -524,6 +585,100 @@ pub fn eedi2_lattice_candidates_kernel(
     unsafe {
         *values.index_unchecked_mut(position as usize) = value;
         *candidate_directions.index_unchecked_mut(position as usize) = new_direction;
+    }
+}
+
+#[spirv(compute(threads(128, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup scratch and buffers"
+)]
+pub fn eedi2_lattice_candidates_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &LatticeCandidatesPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] directions: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] gaps: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] values: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] candidate_directions: &mut [f32],
+    #[spirv(workgroup)] shared_up: &mut [f32; LATTICE_STRIP_LEN],
+    #[spirv(workgroup)] shared_down: &mut [f32; LATTICE_STRIP_LEN],
+    #[spirv(workgroup)] shared_up_dir: &mut [f32; LATTICE_STRIP_LEN],
+    #[spirv(workgroup)] shared_down_dir: &mut [f32; LATTICE_STRIP_LEN],
+) {
+    lattice_candidates_body(
+        wg_id,
+        lid,
+        push,
+        push.offset,
+        input,
+        directions,
+        gaps,
+        values,
+        candidate_directions,
+        shared_up,
+        shared_down,
+        shared_up_dir,
+        shared_down_dir,
+    );
+}
+
+#[spirv(compute(threads(128, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds both fields' buffers and workgroup scratch"
+)]
+pub fn eedi2_lattice_candidates_both_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &LatticeCandidatesPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] even_directions: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] even_gaps: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] even_values: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] even_candidate_directions: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] odd_directions: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] odd_gaps: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] odd_values: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] odd_candidate_directions: &mut [f32],
+    #[spirv(workgroup)] shared_up: &mut [f32; LATTICE_STRIP_LEN],
+    #[spirv(workgroup)] shared_down: &mut [f32; LATTICE_STRIP_LEN],
+    #[spirv(workgroup)] shared_up_dir: &mut [f32; LATTICE_STRIP_LEN],
+    #[spirv(workgroup)] shared_down_dir: &mut [f32; LATTICE_STRIP_LEN],
+) {
+    if wg_id.z == 0 {
+        lattice_candidates_body(
+            wg_id,
+            lid,
+            push,
+            0,
+            input,
+            even_directions,
+            even_gaps,
+            even_values,
+            even_candidate_directions,
+            shared_up,
+            shared_down,
+            shared_up_dir,
+            shared_down_dir,
+        );
+    } else {
+        lattice_candidates_body(
+            wg_id,
+            lid,
+            push,
+            1,
+            input,
+            odd_directions,
+            odd_gaps,
+            odd_values,
+            odd_candidate_directions,
+            shared_up,
+            shared_down,
+            shared_up_dir,
+            shared_down_dir,
+        );
     }
 }
 
@@ -540,17 +695,18 @@ fn needs_left_check(gaps: &[f32], row_start: u32, column: u32, scale: &MapScale)
     (direction - right).abs() > threshold
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-#[expect(clippy::too_many_arguments, reason = "SPIR-V entry point binds buffers")]
-pub fn eedi2_lattice_resolve_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(push_constant)] push: &LatticeResolvePush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] gaps: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] values: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] candidate_directions: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] used: &mut [f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "Shared EEDI2 lattice resolve body")]
+fn lattice_resolve_body(
+    gid: UVec3,
+    push: &LatticeResolvePush,
+    offset: u32,
+    input: &[f32],
+    gaps: &[f32],
+    values: &[f32],
+    candidate_directions: &[f32],
+    used: &mut [f32],
+    rebuilt: &mut [f32],
 ) {
     let column = gid.x;
     let gap = gid.y;
@@ -585,7 +741,7 @@ pub fn eedi2_lattice_resolve_kernel(
                     if step_col == column {
                         let rows = GapRows {
                             width: push.width,
-                            offset: push.offset,
+                            offset,
                             gap,
                         };
                         value = rows.vertical(input, column);
@@ -606,15 +762,90 @@ pub fn eedi2_lattice_resolve_kernel(
     }
 }
 
-#[spirv(compute(threads(256)))]
-pub fn eedi2_assemble_kernel(
+#[spirv(compute(threads(16, 16, 1)))]
+#[expect(clippy::too_many_arguments, reason = "SPIR-V entry point binds buffers")]
+pub fn eedi2_lattice_resolve_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(push_constant)] push: &Eedi2AssemblePush,
+    #[spirv(push_constant)] push: &LatticeResolvePush,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] used: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] refiltered: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] rebuilt: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] gaps: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] values: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] candidate_directions: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] used: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+) {
+    lattice_resolve_body(
+        gid,
+        push,
+        push.offset,
+        input,
+        gaps,
+        values,
+        candidate_directions,
+        used,
+        rebuilt,
+    );
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds both fields' buffers"
+)]
+pub fn eedi2_lattice_resolve_both_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(push_constant)] push: &LatticeResolvePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] even_gaps: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] even_values: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] even_candidate_directions: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] even_used: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] even_rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] odd_gaps: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] odd_values: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] odd_candidate_directions: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 9)] odd_used: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 10)] odd_rebuilt: &mut [f32],
+) {
+    if wg_id.z == 0 {
+        lattice_resolve_body(
+            gid,
+            push,
+            0,
+            input,
+            even_gaps,
+            even_values,
+            even_candidate_directions,
+            even_used,
+            even_rebuilt,
+        );
+    } else {
+        lattice_resolve_body(
+            gid,
+            push,
+            1,
+            input,
+            odd_gaps,
+            odd_values,
+            odd_candidate_directions,
+            odd_used,
+            odd_rebuilt,
+        );
+    }
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "Shared EEDI2 assemble body")]
+fn assemble_body(
+    gid: UVec3,
+    push: &Eedi2AssemblePush,
+    offset: u32,
+    input: &[f32],
+    used: &[f32],
+    refiltered: &[f32],
+    rebuilt: &[f32],
+    output: &mut [f32],
 ) {
     let position = linear_id_2d(gid.x, gid.y, push.row_stride);
     if position >= push.samples {
@@ -623,17 +854,17 @@ pub fn eedi2_assemble_kernel(
 
     let row = position / push.width;
     let column = position % push.width;
-    let top_edge = push.offset == 1 && row == 0;
-    let bottom_edge = push.offset == 0 && row == push.height - 1;
+    let top_edge = offset == 1 && row == 0;
+    let bottom_edge = offset == 0 && row == push.height - 1;
 
-    let value = if row % 2 == push.offset {
+    let value = if row % 2 == offset {
         unsafe { *input.index_unchecked(position as usize) }
     } else if top_edge {
         unsafe { *input.index_unchecked((push.width + column) as usize) }
     } else if bottom_edge {
         unsafe { *input.index_unchecked(((push.height - 2) * push.width + column) as usize) }
     } else {
-        let gap = (row - 1 - push.offset) / 2;
+        let gap = (row - 1 - offset) / 2;
         let index = (gap * push.width + column) as usize;
         let mut rebuilt_value = unsafe { *rebuilt.index_unchecked(index) };
 
@@ -657,5 +888,62 @@ pub fn eedi2_assemble_kernel(
 
     unsafe {
         *output.index_unchecked_mut(position as usize) = value;
+    }
+}
+
+#[spirv(compute(threads(256)))]
+pub fn eedi2_assemble_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &Eedi2AssemblePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] used: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] refiltered: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+) {
+    assemble_body(gid, push, push.offset, input, used, refiltered, rebuilt, output);
+}
+
+#[spirv(compute(threads(256)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds both fields' buffers"
+)]
+pub fn eedi2_assemble_both_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(push_constant)] push: &Eedi2AssemblePush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] even_used: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] even_refiltered: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] even_rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] even_output: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] odd_used: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] odd_refiltered: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] odd_rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 8)] odd_output: &mut [f32],
+) {
+    if wg_id.z == 0 {
+        assemble_body(
+            gid,
+            push,
+            0,
+            input,
+            even_used,
+            even_refiltered,
+            even_rebuilt,
+            even_output,
+        );
+    } else {
+        assemble_body(
+            gid,
+            push,
+            1,
+            input,
+            odd_used,
+            odd_refiltered,
+            odd_rebuilt,
+            odd_output,
+        );
     }
 }

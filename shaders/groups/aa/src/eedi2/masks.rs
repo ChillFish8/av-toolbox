@@ -122,14 +122,15 @@ fn is_edge_from_tile(tile: &[f32; MASK_TILE_LEN], lx: u32, ly: u32, settings: &M
     edge
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_edge_mask_kernel(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_id)] lid: UVec3,
-    #[spirv(push_constant)] push: &EdgeMaskPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] mask: &mut [f32],
-    #[spirv(workgroup)] tile: &mut [f32; MASK_TILE_LEN],
+#[inline(always)]
+fn edge_mask_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &EdgeMaskPush,
+    offset: u32,
+    input: &[f32],
+    mask: &mut [f32],
+    tile: &mut [f32; MASK_TILE_LEN],
 ) {
     let flat_id = lid.y * 16 + lid.x;
     let base_x = (wg_id.x * 16) as i32 - 1;
@@ -142,7 +143,7 @@ pub fn eedi2_edge_mask_kernel(
         let local_y = idx / MASK_TILE_DIM;
         let src_x = clamp_index(base_x + local_x as i32, push.width);
         let src_y = clamp_index(base_y + local_y as i32, push.rows);
-        let sample = field_sample(input, push.width, push.offset, src_y, src_x);
+        let sample = field_sample(input, push.width, offset, src_y, src_x);
         unsafe {
             *tile.index_unchecked_mut((local_y * MASK_TILE_STRIDE + local_x) as usize) = sample;
         }
@@ -175,6 +176,35 @@ pub fn eedi2_edge_mask_kernel(
     let position = (row * push.width + column) as usize;
     unsafe {
         *mask.index_unchecked_mut(position) = value;
+    }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn eedi2_edge_mask_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &EdgeMaskPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] mask: &mut [f32],
+    #[spirv(workgroup)] tile: &mut [f32; MASK_TILE_LEN],
+) {
+    edge_mask_body(wg_id, lid, push, push.offset, input, mask, tile);
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn eedi2_edge_mask_both_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &EdgeMaskPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] even_mask: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] odd_mask: &mut [f32],
+    #[spirv(workgroup)] tile: &mut [f32; MASK_TILE_LEN],
+) {
+    if wg_id.z == 0 {
+        edge_mask_body(wg_id, lid, push, 0, input, even_mask, tile);
+    } else {
+        edge_mask_body(wg_id, lid, push, 1, input, odd_mask, tile);
     }
 }
 
@@ -211,15 +241,15 @@ fn is_interior_2d(gx: i32, gy: i32, width: u32, rows: u32) -> bool {
     gx >= 1 && (gx as u32) + 1 < width && gy >= 1 && (gy as u32) + 1 < rows
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_refine_edges_kernel(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_id)] lid: UVec3,
-    #[spirv(push_constant)] push: &RefineEdgesPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] destination: &mut [f32],
-    #[spirv(workgroup)] buf_a: &mut [u32; REFINE_TILE_LEN],
-    #[spirv(workgroup)] buf_b: &mut [u32; REFINE_TILE_LEN],
+#[inline(always)]
+fn refine_edges_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &RefineEdgesPush,
+    source: &[f32],
+    destination: &mut [f32],
+    buf_a: &mut [u32; REFINE_TILE_LEN],
+    buf_b: &mut [u32; REFINE_TILE_LEN],
 ) {
     let flat_id = lid.y * 16 + lid.x;
     let base_x = (wg_id.x * 16) as i32 - 6;
@@ -358,5 +388,41 @@ pub fn eedi2_refine_edges_kernel(
     let out_pos = (row * push.width + column) as usize;
     unsafe {
         *destination.index_unchecked_mut(out_pos) = if value == 1 { 1.0 } else { 0.0 };
+    }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn eedi2_refine_edges_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &RefineEdgesPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] destination: &mut [f32],
+    #[spirv(workgroup)] buf_a: &mut [u32; REFINE_TILE_LEN],
+    #[spirv(workgroup)] buf_b: &mut [u32; REFINE_TILE_LEN],
+) {
+    refine_edges_body(wg_id, lid, push, source, destination, buf_a, buf_b);
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds both fields' buffers and scratch"
+)]
+pub fn eedi2_refine_edges_both_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &RefineEdgesPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] even_source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] even_destination: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] odd_source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] odd_destination: &mut [f32],
+    #[spirv(workgroup)] buf_a: &mut [u32; REFINE_TILE_LEN],
+    #[spirv(workgroup)] buf_b: &mut [u32; REFINE_TILE_LEN],
+) {
+    if wg_id.z == 0 {
+        refine_edges_body(wg_id, lid, push, even_source, even_destination, buf_a, buf_b);
+    } else {
+        refine_edges_body(wg_id, lid, push, odd_source, odd_destination, buf_a, buf_b);
     }
 }

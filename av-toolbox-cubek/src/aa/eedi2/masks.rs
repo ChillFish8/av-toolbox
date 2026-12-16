@@ -2,8 +2,13 @@ use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use super::{Eedi2Settings, FieldBuffer, FieldPass};
-use crate::dispatch::launch_2d;
-use crate::shaders::aa::{EEDI2_EDGE_MASK_KERNEL, EEDI2_REFINE_EDGES_KERNEL};
+use crate::dispatch::{launch_2d, launch_groups};
+use crate::shaders::aa::{
+    EEDI2_EDGE_MASK_BOTH_KERNEL,
+    EEDI2_EDGE_MASK_KERNEL,
+    EEDI2_REFINE_EDGES_BOTH_KERNEL,
+    EEDI2_REFINE_EDGES_KERNEL,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -80,5 +85,69 @@ pub(super) fn refine_edges(
         &bindings,
         pass.width,
         pass.rows,
+    )
+}
+
+pub(super) fn edge_mask_both(
+    client: &GpuClient,
+    even: &FieldPass<'_>,
+    odd: &FieldPass<'_>,
+    settings: &Eedi2Settings,
+    destination: FieldBuffer,
+) -> Result<(), GpuError> {
+    let push = EdgeMaskPush {
+        width: even.width,
+        rows: even.rows,
+        offset: 0,
+        reduce: settings.reduce,
+        ten: settings.ten,
+        mthresh_squared: settings.mthresh_squared,
+        lthresh: settings.lthresh,
+        vthresh_81: settings.vthresh_81,
+    };
+    let bindings = [
+        even.input.range(),
+        even.field_range(destination),
+        odd.field_range(destination),
+    ];
+    let groups = [even.width.div_ceil(16), even.rows.div_ceil(16), 2];
+
+    launch_groups(
+        client,
+        &EEDI2_EDGE_MASK_BOTH_KERNEL,
+        &[],
+        &push,
+        &bindings,
+        groups,
+    )
+}
+
+pub(super) fn refine_edges_both(
+    client: &GpuClient,
+    even: &FieldPass<'_>,
+    odd: &FieldPass<'_>,
+    settings: &Eedi2Settings,
+) -> Result<(), GpuError> {
+    let push = RefineEdgesPush {
+        width: even.width,
+        rows: even.rows,
+        estr: settings.estr,
+        dstr: settings.dstr,
+    };
+    let bindings = [
+        even.field_range(FieldBuffer::Working),
+        even.field_range(FieldBuffer::Edges),
+        odd.field_range(FieldBuffer::Working),
+        odd.field_range(FieldBuffer::Edges),
+    ];
+    let groups = [even.width.div_ceil(16), even.rows.div_ceil(16), 2];
+
+    launch_groups(
+        client,
+        &EEDI2_REFINE_EDGES_BOTH_KERNEL,
+        &[],
+        &push,
+        &bindings,
+        groups,
     )
 }

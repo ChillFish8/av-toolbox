@@ -4,6 +4,7 @@ use av_toolbox_cubek::aa::{
     Eedi2Settings,
     Eedi2Stage,
     eedi2_field,
+    eedi2_fields,
     eedi2_fill_round,
     eedi2_passes_through,
     eedi2_scratch,
@@ -687,6 +688,98 @@ fn non_tile_multiple_planes_and_maxd_29_match_reference() {
             let expected = reference_eedi2_field(&input, width, height, offset, &parameters);
             let label = format!("{width}x{height} maxd=29 offset {offset}");
             assert_same_plane(&actual, &expected, width, &label);
+        }
+    }
+}
+
+#[test]
+fn paired_eedi2_fields_match_single_field_passes_including_maxd_29() {
+    let backend = backend();
+    let client = backend.client();
+
+    for pp in [0u32, 1] {
+        let parameters = Eedi2Parameters {
+            bits: 8,
+            ssw: 0,
+            mthresh: 10,
+            lthresh: 20,
+            vthresh: 20,
+            estr: 2,
+            dstr: 4,
+            maxd: 29,
+            nt: 50,
+            pp,
+        };
+        let settings = settings_for(&parameters);
+
+        for (width, height) in [(17u32, 18u32), (129, 20), (257, 22)] {
+            let mut input = Vec::with_capacity((width * height) as usize);
+            for row in 0..height {
+                for column in 0..width {
+                    let diag = (column + 2 * row) / 6 % 2;
+                    let value = if diag == 0 { 24.0 } else { 228.0 };
+                    input.push(value);
+                }
+            }
+
+            let sizes = eedi2_scratch(width, height);
+            let input_buffer = upload_f32(client, &input);
+            let even_out = empty(client, size_of_val(input.as_slice()));
+            let odd_out = empty(client, size_of_val(input.as_slice()));
+
+            let even_edges = empty(client, sizes.edges);
+            let even_working = empty(client, sizes.working);
+            let even_directions = empty(client, sizes.directions);
+            let even_spare = empty(client, sizes.spare);
+            let even_candidates = empty(client, sizes.candidates);
+            let even_rebuilt = empty(client, sizes.rebuilt);
+            let even_scratch = Eedi2Scratch {
+                edges: &even_edges,
+                working: &even_working,
+                directions: &even_directions,
+                spare: &even_spare,
+                candidates: &even_candidates,
+                rebuilt: &even_rebuilt,
+            };
+
+            let odd_edges = empty(client, sizes.edges);
+            let odd_working = empty(client, sizes.working);
+            let odd_directions = empty(client, sizes.directions);
+            let odd_spare = empty(client, sizes.spare);
+            let odd_candidates = empty(client, sizes.candidates);
+            let odd_rebuilt = empty(client, sizes.rebuilt);
+            let odd_scratch = Eedi2Scratch {
+                edges: &odd_edges,
+                working: &odd_working,
+                directions: &odd_directions,
+                spare: &odd_spare,
+                candidates: &odd_candidates,
+                rebuilt: &odd_rebuilt,
+            };
+
+            let input_plane = plane(&input_buffer, width, height);
+            let even_plane = plane(&even_out, width, height);
+            let odd_plane = plane(&odd_out, width, height);
+            eedi2_fields(
+                client,
+                input_plane,
+                even_plane,
+                odd_plane,
+                even_scratch,
+                odd_scratch,
+                &settings,
+            )
+            .expect("eedi2_fields should succeed");
+
+            let even_actual = read_f32(client, &even_out);
+            let odd_actual = read_f32(client, &odd_out);
+            let even_expected = reference_eedi2_field(&input, width, height, 0, &parameters);
+            let odd_expected = reference_eedi2_field(&input, width, height, 1, &parameters);
+
+            let even_label = format!("paired {width}x{height} maxd=29 pp={pp} even");
+            let odd_label = format!("paired {width}x{height} maxd=29 pp={pp} odd");
+            assert_same_plane(&even_actual, &even_expected, width, &even_label);
+            assert_same_plane(&odd_actual, &odd_expected, width, &odd_label);
         }
     }
 }

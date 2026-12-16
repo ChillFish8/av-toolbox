@@ -193,3 +193,91 @@ fn max_tiled_window_and_vcheck_edges_match_reference() {
 
     assert_tally(&tally, "max tiled window and vcheck edges");
 }
+
+#[test]
+fn compact_prep_check_and_16bit_fallback_match_per_row() {
+    for bits in [8u32, 10, 16] {
+        let scale = 1u32 << (bits - 8);
+        let bands = Bands {
+            slope: 3,
+            period: 23,
+            low: 20 * scale,
+            high: 210 * scale,
+            noise: 40 * scale,
+        };
+        let input = diagonal_bands(192, 48, &bands);
+        let sclip_bands = Bands {
+            slope: 2,
+            period: 17,
+            low: 32 * scale,
+            high: 210 * scale,
+            noise: 24 * scale,
+        };
+        let sclip = diagonal_bands(192, 48, &sclip_bands);
+
+        for vcheck in [1u32, 2, 3] {
+            for with_sclip in [false, true] {
+                let label = format!("bits {bits} vcheck {vcheck} sclip {with_sclip}");
+                let parameters = Eedi3Parameters {
+                    bits,
+                    vcheck,
+                    ..Default::default()
+                };
+                let mut case = PlaneCase::new(&label, 192, 48, parameters, input.clone());
+                if with_sclip {
+                    case.sclip = Some(sclip.clone());
+                }
+
+                assert_checks_agree(&case, None, 1);
+                assert_together_matches_single(&case, None);
+            }
+        }
+    }
+
+    let narrow = noisy_bands_case("narrow 9x20", 9, 20);
+    assert_checks_agree(&narrow, None, 1);
+    assert_together_matches_single(&narrow, None);
+}
+
+#[test]
+fn interior_nrad2_and_packed_lds_match_reference() {
+    let mut tally = CloseDecisionTally::new();
+
+    for bits in [8u32, 10] {
+        let scale = 1u32 << (bits - 8);
+        let bands = Bands {
+            slope: 4,
+            period: 29,
+            low: 16 * scale,
+            high: 215 * scale,
+            noise: 32 * scale,
+        };
+        let input = diagonal_bands(256, 36, &bands);
+
+        for nrad in [0u32, 1, 2, 3] {
+            let label = format!("bits {bits} nrad {nrad} mdis 20");
+            let parameters = Eedi3Parameters {
+                bits,
+                nrad,
+                mdis: 20,
+                ..Default::default()
+            };
+            let case = PlaneCase::new(&label, 256, 36, parameters, input.clone());
+            let passes = on_device(&case);
+            compare_passes(&mut tally, &case, &passes);
+            assert_checks_agree(&case, None, 1);
+            assert_together_matches_single(&case, None);
+        }
+    }
+
+    for width in [5u32, 9, 33] {
+        let label = format!("narrow {width}x16 nrad 2");
+        let case = noisy_bands_case(&label, width, 16);
+        let passes = on_device(&case);
+        compare_passes(&mut tally, &case, &passes);
+        assert_checks_agree(&case, None, 1);
+        assert_together_matches_single(&case, None);
+    }
+
+    assert_tally(&tally, "interior nrad2 and packed LDS");
+}

@@ -1,4 +1,5 @@
 pub mod directions;
+pub mod directions_both;
 pub mod fill;
 pub mod lattice;
 pub mod masks;

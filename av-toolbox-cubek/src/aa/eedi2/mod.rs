@@ -308,6 +308,87 @@ pub fn eedi2_field(
     lattice::assemble(client, &pass, output, settings)
 }
 
+/// Runs both the even (offset 0) and odd (offset 1) EEDI2 field passes over `input` in paired dispatches.
+///
+/// The planes hold integer code values and must be distinct buffers of the same size.
+pub fn eedi2_fields(
+    client: &GpuClient,
+    input: DevicePlane<'_>,
+    even_output: DevicePlane<'_>,
+    odd_output: DevicePlane<'_>,
+    even_scratch: Eedi2Scratch<'_>,
+    odd_scratch: Eedi2Scratch<'_>,
+    settings: &Eedi2Settings,
+) -> Result<(), GpuError> {
+    let even = FieldPass::new(input, even_scratch, 0);
+    let odd = FieldPass::new(input, odd_scratch, 1);
+    assert_plane(&even_output, input.width(), input.height(), "even_output");
+    assert_plane(&odd_output, input.width(), input.height(), "odd_output");
+
+    masks::edge_mask_both(client, &even, &odd, settings, FieldBuffer::Working)?;
+    masks::refine_edges_both(client, &even, &odd, settings)?;
+    directions::raw_directions_both(client, &even, &odd, settings)?;
+    directions::filter_directions_both(client, &even, &odd, settings)?;
+    directions::expand_directions_both(client, &even, &odd, settings)?;
+    directions::clean_directions_both(client, &even, &odd, settings)?;
+    directions::gap_directions_both(client, &even, &odd, settings)?;
+    directions::filter_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Working,
+        GapBuffer::Spare,
+    )?;
+    directions::expand_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Spare,
+        GapBuffer::Working,
+    )?;
+    fill::fill_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Working,
+        GapBuffer::Spare,
+    )?;
+    fill::fill_gaps_both(
+        client,
+        &even,
+        &odd,
+        settings,
+        GapBuffer::Spare,
+        GapBuffer::Working,
+    )?;
+    lattice::lattice_candidates_both(client, &even, &odd, settings)?;
+    lattice::lattice_resolve_both(client, &even, &odd, settings)?;
+
+    if settings.pp == 1 {
+        directions::filter_gaps_both(
+            client,
+            &even,
+            &odd,
+            settings,
+            GapBuffer::Directions,
+            GapBuffer::Spare,
+        )?;
+        directions::expand_gaps_both(
+            client,
+            &even,
+            &odd,
+            settings,
+            GapBuffer::Spare,
+            GapBuffer::Working,
+        )?;
+    }
+
+    lattice::assemble_both(client, &even, &odd, even_output, odd_output, settings)
+}
+
 /// An intermediate of EEDI2's scratch passes that a test can read.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

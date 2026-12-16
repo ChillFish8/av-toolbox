@@ -5,16 +5,30 @@ use super::{FieldPass, PERSISTENT_CAPACITY, same_optional_plane, same_plane};
 use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::shaders::aa::{
     EEDI3_ASSEMBLE_KERNEL,
+    EEDI3_CHECK_PREP_BOTH_KERNEL,
+    EEDI3_CHECK_PREP_KERNEL,
     EEDI3_CHECK_ROW_KERNEL,
     EEDI3_COPY_KEPT_BOTH_KERNEL,
     EEDI3_COPY_KEPT_KERNEL,
     EEDI3_PERSISTENT_CHECK_KERNEL,
+    EEDI3_PERSISTENT_CHECK_PREP_W256_KERNEL,
+    EEDI3_PERSISTENT_CHECK_PREP_W512_KERNEL,
     EEDI3_PERSISTENT_CHECK_W512_KERNEL,
     EEDI3_PERSISTENT_CHECKS_KERNEL,
+    EEDI3_PERSISTENT_CHECKS_PREP_W256_KERNEL,
+    EEDI3_PERSISTENT_CHECKS_PREP_W512_KERNEL,
     EEDI3_PERSISTENT_CHECKS_W512_KERNEL,
 };
 #[cfg(feature = "vulkan")]
-use crate::shaders::aa::{EEDI3_PERSISTENT_CHECK_W1024_KERNEL, EEDI3_PERSISTENT_CHECKS_W1024_KERNEL};
+use crate::shaders::aa::{
+    EEDI3_PERSISTENT_CHECK_PREP_W1024_KERNEL,
+    EEDI3_PERSISTENT_CHECK_W1024_KERNEL,
+    EEDI3_PERSISTENT_CHECKS_PREP_W1024_KERNEL,
+    EEDI3_PERSISTENT_CHECKS_W1024_KERNEL,
+};
+
+const COMPACT_PREP_MAX_PEAK: u32 = 1023;
+const COMPACT_PREP_STRIDE_BYTES: usize = 16;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -162,8 +176,6 @@ pub(super) fn persistent_check(
 }
 
 fn persistent_check_one(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuError> {
-    copy_kept(client, pass)?;
-
     let weights = pass.settings.weights;
     let has_sclip = u32::from(pass.sclip.is_some());
     let sclip = pass.sclip.unwrap_or(pass.input);
@@ -180,6 +192,56 @@ fn persistent_check_one(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), 
         reciprocal2: weights.reciprocal2,
         vthresh2: weights.vthresh2,
     };
+
+    if pass.settings.peak <= COMPACT_PREP_MAX_PEAK {
+        let prep_bytes = (pass.rebuilt_samples() * COMPACT_PREP_STRIDE_BYTES) as u64;
+        let prep = client.alloc(prep_bytes)?;
+        let prep_bindings = [
+            pass.input.range(),
+            pass.scratch.rebuilt.whole(),
+            pass.scratch.directions.whole(),
+            sclip.range(),
+            pass.output.range(),
+            prep.whole(),
+        ];
+        let prep_groups = [pass.width.div_ceil(16), pass.rows.div_ceil(16), 1];
+        launch_groups(
+            client,
+            &EEDI3_CHECK_PREP_KERNEL,
+            &[has_sclip],
+            &push,
+            &prep_bindings,
+            prep_groups,
+        )?;
+
+        let kernel = {
+            #[cfg(feature = "vulkan")]
+            {
+                if supports_workgroup_width(client, 1024) {
+                    &EEDI3_PERSISTENT_CHECK_PREP_W1024_KERNEL
+                } else if supports_workgroup_width(client, 512) {
+                    &EEDI3_PERSISTENT_CHECK_PREP_W512_KERNEL
+                } else {
+                    &EEDI3_PERSISTENT_CHECK_PREP_W256_KERNEL
+                }
+            }
+
+            #[cfg(not(feature = "vulkan"))]
+            {
+                if supports_workgroup_width(client, 512) {
+                    &EEDI3_PERSISTENT_CHECK_PREP_W512_KERNEL
+                } else {
+                    &EEDI3_PERSISTENT_CHECK_PREP_W256_KERNEL
+                }
+            }
+        };
+        let bindings = [prep.whole(), pass.output.range()];
+
+        return launch_groups(client, kernel, &[], &push, &bindings, [1, 1, 1]);
+    }
+
+    copy_kept(client, pass)?;
+
     let bindings = [
         pass.input.range(),
         pass.scratch.rebuilt.whole(),
@@ -223,8 +285,6 @@ fn persistent_check_two(
         "the two passes of one persistent check read different sources"
     );
 
-    copy_kept_both(client, pass, other)?;
-
     let weights = pass.settings.weights;
     let has_sclip = u32::from(pass.sclip.is_some());
     let sclip = pass.sclip.unwrap_or(pass.input);
@@ -241,6 +301,66 @@ fn persistent_check_two(
         reciprocal2: weights.reciprocal2,
         vthresh2: weights.vthresh2,
     };
+
+    if pass.settings.peak <= COMPACT_PREP_MAX_PEAK {
+        let prep_bytes = (pass.rebuilt_samples() * COMPACT_PREP_STRIDE_BYTES) as u64;
+        let prep = client.alloc(prep_bytes)?;
+        let other_prep = client.alloc(prep_bytes)?;
+        let prep_bindings = [
+            pass.input.range(),
+            sclip.range(),
+            pass.scratch.rebuilt.whole(),
+            pass.scratch.directions.whole(),
+            pass.output.range(),
+            prep.whole(),
+            other.scratch.rebuilt.whole(),
+            other.scratch.directions.whole(),
+            other.output.range(),
+            other_prep.whole(),
+        ];
+        let prep_groups = [pass.width.div_ceil(16), pass.rows.div_ceil(16), 2];
+        launch_groups(
+            client,
+            &EEDI3_CHECK_PREP_BOTH_KERNEL,
+            &[has_sclip],
+            &push,
+            &prep_bindings,
+            prep_groups,
+        )?;
+
+        let kernel = {
+            #[cfg(feature = "vulkan")]
+            {
+                if supports_workgroup_width(client, 1024) {
+                    &EEDI3_PERSISTENT_CHECKS_PREP_W1024_KERNEL
+                } else if supports_workgroup_width(client, 512) {
+                    &EEDI3_PERSISTENT_CHECKS_PREP_W512_KERNEL
+                } else {
+                    &EEDI3_PERSISTENT_CHECKS_PREP_W256_KERNEL
+                }
+            }
+
+            #[cfg(not(feature = "vulkan"))]
+            {
+                if supports_workgroup_width(client, 512) {
+                    &EEDI3_PERSISTENT_CHECKS_PREP_W512_KERNEL
+                } else {
+                    &EEDI3_PERSISTENT_CHECKS_PREP_W256_KERNEL
+                }
+            }
+        };
+        let bindings = [
+            prep.whole(),
+            pass.output.range(),
+            other_prep.whole(),
+            other.output.range(),
+        ];
+
+        return launch_groups(client, kernel, &[], &push, &bindings, [2, 1, 1]);
+    }
+
+    copy_kept_both(client, pass, other)?;
+
     let bindings = [
         pass.input.range(),
         sclip.range(),

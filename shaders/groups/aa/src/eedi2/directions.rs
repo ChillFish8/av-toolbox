@@ -30,17 +30,17 @@ const TWO_BELOW: u32 = 4;
 const RAW_TILE_W: u32 = 128;
 const RAW_MAX_HALO: u32 = 30;
 const RAW_STRIP_W: u32 = RAW_TILE_W + 2 * RAW_MAX_HALO;
-const RAW_IN_LEN: usize = (5 * RAW_STRIP_W) as usize;
-const RAW_EDGES_LEN: usize = (3 * RAW_STRIP_W) as usize;
+pub(super) const RAW_IN_LEN: usize = (5 * RAW_STRIP_W) as usize;
+pub(super) const RAW_EDGES_LEN: usize = (3 * RAW_STRIP_W) as usize;
 
 const VOTE_TILE_DIM: u32 = 18;
 const VOTE_TILE_STRIDE: u32 = 19;
-const VOTE_TILE_LEN: usize = (VOTE_TILE_DIM * VOTE_TILE_STRIDE) as usize;
+pub(super) const VOTE_TILE_LEN: usize = (VOTE_TILE_DIM * VOTE_TILE_STRIDE) as usize;
 
 const GAP_DIR_TILE_ROWS: u32 = 17;
 const GAP_DIR_TILE_COLS: u32 = 18;
 const GAP_DIR_TILE_STRIDE: u32 = 19;
-const GAP_DIR_TILE_LEN: usize = (GAP_DIR_TILE_ROWS * GAP_DIR_TILE_STRIDE) as usize;
+pub(super) const GAP_DIR_TILE_LEN: usize = (GAP_DIR_TILE_ROWS * GAP_DIR_TILE_STRIDE) as usize;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -120,7 +120,6 @@ fn any_edge_lds(shared_edges: &[u32; RAW_EDGES_LEN], row_slot: u32, local_col: i
 struct Best {
     cost: f32,
     direction: f32,
-    found: bool,
 }
 
 impl Best {
@@ -128,8 +127,7 @@ impl Best {
     fn starting_at(cost: f32) -> Self {
         Self {
             cost,
-            direction: 0.0,
-            found: false,
+            direction: MISSING_SENTINEL,
         }
     }
 
@@ -138,18 +136,13 @@ impl Best {
         if cost < self.cost {
             self.cost = cost;
             self.direction = direction as f32;
-            self.found = true;
         }
     }
 }
 
 #[inline(always)]
 fn found_or_sentinel(best: &Best) -> (f32, u32) {
-    if best.found {
-        (best.direction, 1)
-    } else {
-        (MISSING_SENTINEL, 0)
-    }
+    (best.direction, u32::from(best.direction != MISSING_SENTINEL))
 }
 
 #[inline(always)]
@@ -235,25 +228,25 @@ fn raw_direction_lds(
     let mut best_d = Best::starting_at(start_b);
     let mut best_e = Best::starting_at(start_b);
 
+    let has_two_above = row > 1;
+    let has_two_below = row + 2 < rows;
     let span = (2 * reach + 1) as u32;
     let signed_local = local_col as i32;
     let mut step = 0u32;
     while step < span {
         let shift = step as i32 - reach;
-        let edge_above = row == 1 || any_edge_lds(shared_edges, 0, signed_local + shift);
-        let edge_below = row + 2 == rows || any_edge_lds(shared_edges, 2, signed_local - shift);
+        let edge_above = !has_two_above || any_edge_lds(shared_edges, 0, signed_local + shift);
+        let edge_below = !has_two_below || any_edge_lds(shared_edges, 2, signed_local - shift);
 
         if edge_above && edge_below {
-            let own_to_below = window_difference_lds(shared_in, local_col, OWN, BELOW, -shift);
-            let own_to_above = window_difference_lds(shared_in, local_col, OWN, ABOVE, shift);
-            let above_to_own = window_difference_lds(shared_in, local_col, ABOVE, OWN, -shift);
-            let below_to_own = window_difference_lds(shared_in, local_col, BELOW, OWN, shift);
-            let cost = own_to_below + own_to_above + above_to_own + below_to_own;
-            let mut cost_d = own_to_above + below_to_own;
-            let mut cost_e = own_to_below + above_to_own;
+            let mut cost_d = window_difference_lds(shared_in, local_col, OWN, ABOVE, shift)
+                + window_difference_lds(shared_in, local_col, BELOW, OWN, shift);
+            let mut cost_e = window_difference_lds(shared_in, local_col, OWN, BELOW, -shift)
+                + window_difference_lds(shared_in, local_col, ABOVE, OWN, -shift);
+            let cost = cost_d + cost_e;
             best_b.offer(cost, shift);
 
-            if row > 1 {
+            if has_two_above {
                 let two_above_to_above =
                     window_difference_lds(shared_in, local_col, TWO_ABOVE, ABOVE, -shift);
                 let above_to_two_above = window_difference_lds(shared_in, local_col, ABOVE, TWO_ABOVE, shift);
@@ -263,7 +256,7 @@ fn raw_direction_lds(
                 best_a.offer(cost_a, shift);
             }
 
-            if row + 2 < rows {
+            if has_two_below {
                 let two_below_to_below = window_difference_lds(shared_in, local_col, TWO_BELOW, BELOW, shift);
                 let below_to_two_below =
                     window_difference_lds(shared_in, local_col, BELOW, TWO_BELOW, -shift);
@@ -282,26 +275,35 @@ fn raw_direction_lds(
     agreed_direction(&best_a, &best_b, &best_c, &best_d, &best_e)
 }
 
-#[spirv(compute(threads(128, 1, 1)))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "SPIR-V entry point binds workgroup scratch and buffers"
-)]
-pub fn eedi2_raw_directions_kernel(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_id)] lid: UVec3,
-    #[spirv(push_constant)] push: &RawDirectionsPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] directions: &mut [f32],
-    #[spirv(workgroup)] shared_in: &mut [f32; RAW_IN_LEN],
-    #[spirv(workgroup)] shared_edges: &mut [u32; RAW_EDGES_LEN],
-    #[spirv(workgroup)] shared_active: &mut [u32; 1],
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "Shared EEDI2 raw direction body helper")]
+pub(super) fn raw_directions_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &RawDirectionsPush,
+    offset: u32,
+    input: &[f32],
+    edges: &[f32],
+    directions: &mut [f32],
+    shared_in: &mut [f32; RAW_IN_LEN],
+    shared_edges: &mut [u32; RAW_EDGES_LEN],
+    shared_active: &mut [u32; 1],
 ) {
     let row = wg_id.y;
     let tile_x = wg_id.x * RAW_TILE_W;
     let col = tile_x + lid.x;
-    let interior = row >= 1 && row + 1 < push.rows && col >= 1 && col + 1 < push.width;
+    let edge_row_base = row * push.width;
+
+    if row == 0 || row + 1 >= push.rows {
+        if row < push.rows && col < push.width {
+            unsafe {
+                *directions.index_unchecked_mut((edge_row_base + col) as usize) = push.peak;
+            }
+        }
+        return;
+    }
+
+    let interior = col >= 1 && col + 1 < push.width;
     let active_slot = unsafe { shared_active.index_unchecked_mut(0) };
 
     if lid.x == 0 {
@@ -310,9 +312,8 @@ pub fn eedi2_raw_directions_kernel(
         }
     }
 
-    let edge_row_base = row * push.width;
     let first_edge_x = tile_x as i32 - 1 + lid.x as i32;
-    let first_edge_val = if row < push.rows && first_edge_x >= 0 && (first_edge_x as u32) < push.width {
+    let first_edge_val = if first_edge_x >= 0 && (first_edge_x as u32) < push.width {
         let index = (edge_row_base + first_edge_x as u32) as usize;
         u32::from(unsafe { *edges.index_unchecked(index) } == 1.0)
     } else {
@@ -324,7 +325,7 @@ pub fn eedi2_raw_directions_kernel(
 
     if lid.x < 2 {
         let extra_x = tile_x as i32 - 1 + RAW_TILE_W as i32 + lid.x as i32;
-        let extra_val = if row < push.rows && extra_x >= 0 && (extra_x as u32) < push.width {
+        let extra_val = if extra_x >= 0 && (extra_x as u32) < push.width {
             let index = (edge_row_base + extra_x as u32) as usize;
             u32::from(unsafe { *edges.index_unchecked(index) } == 1.0)
         } else {
@@ -357,7 +358,7 @@ pub fn eedi2_raw_directions_kernel(
         unsafe { atomic_load::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(active_slot) };
 
     if any_active == 0 {
-        if row < push.rows && col < push.width {
+        if col < push.width {
             unsafe {
                 *directions.index_unchecked_mut((edge_row_base + col) as usize) = push.peak;
             }
@@ -378,7 +379,7 @@ pub fn eedi2_raw_directions_kernel(
         while slot < 5 {
             let exists = in_x && row + slot >= 2 && row + slot < push.rows + 2;
             let sample = if exists {
-                field_sample(input, push.width, push.offset, row + slot - 2, sample_col)
+                field_sample(input, push.width, offset, row + slot - 2, sample_col)
             } else {
                 0.0
             };
@@ -408,7 +409,7 @@ pub fn eedi2_raw_directions_kernel(
 
     workgroup_memory_barrier_with_group_sync();
 
-    if row < push.rows && col < push.width {
+    if col < push.width {
         let mut value = push.peak;
 
         if active {
@@ -434,6 +435,36 @@ pub fn eedi2_raw_directions_kernel(
             *directions.index_unchecked_mut((edge_row_base + col) as usize) = value;
         }
     }
+}
+
+#[spirv(compute(threads(128, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup scratch and buffers"
+)]
+pub fn eedi2_raw_directions_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &RawDirectionsPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] directions: &mut [f32],
+    #[spirv(workgroup)] shared_in: &mut [f32; RAW_IN_LEN],
+    #[spirv(workgroup)] shared_edges: &mut [u32; RAW_EDGES_LEN],
+    #[spirv(workgroup)] shared_active: &mut [u32; 1],
+) {
+    raw_directions_body(
+        wg_id,
+        lid,
+        push,
+        push.offset,
+        input,
+        edges,
+        directions,
+        shared_in,
+        shared_edges,
+        shared_active,
+    );
 }
 
 #[inline(always)]
@@ -520,15 +551,15 @@ fn read_tile_3x3(
     (v0, v1, v2, v3, v4, v5, v6, v7, v8)
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_filter_directions_kernel(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_id)] lid: UVec3,
-    #[spirv(push_constant)] push: &DirectionMapPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
-    #[spirv(workgroup)] tile: &mut [f32; VOTE_TILE_LEN],
+#[inline(always)]
+pub(super) fn filter_directions_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &DirectionMapPush,
+    source: &[f32],
+    edges: &[f32],
+    destination: &mut [f32],
+    tile: &mut [f32; VOTE_TILE_LEN],
 ) {
     load_clamped_tile(source, tile, wg_id, lid, push.width, push.rows);
     workgroup_memory_barrier_with_group_sync();
@@ -556,7 +587,7 @@ pub fn eedi2_filter_directions_kernel(
 }
 
 #[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_expand_directions_kernel(
+pub fn eedi2_filter_directions_kernel(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] push: &DirectionMapPush,
@@ -564,6 +595,19 @@ pub fn eedi2_expand_directions_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
     #[spirv(workgroup)] tile: &mut [f32; VOTE_TILE_LEN],
+) {
+    filter_directions_body(wg_id, lid, push, source, edges, destination, tile);
+}
+
+#[inline(always)]
+pub(super) fn expand_directions_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &DirectionMapPush,
+    source: &[f32],
+    edges: &[f32],
+    destination: &mut [f32],
+    tile: &mut [f32; VOTE_TILE_LEN],
 ) {
     load_clamped_tile(source, tile, wg_id, lid, push.width, push.rows);
     workgroup_memory_barrier_with_group_sync();
@@ -588,6 +632,19 @@ pub fn eedi2_expand_directions_kernel(
     unsafe {
         *destination.index_unchecked_mut(position) = value;
     }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn eedi2_expand_directions_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &DirectionMapPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
+    #[spirv(workgroup)] tile: &mut [f32; VOTE_TILE_LEN],
+) {
+    expand_directions_body(wg_id, lid, push, source, edges, destination, tile);
 }
 
 #[derive(Copy, Clone)]
@@ -633,13 +690,13 @@ fn any_broken(
     broken
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_clean_directions_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(push_constant)] push: &CleanDirectionsPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
+#[inline(always)]
+pub(super) fn clean_directions_body(
+    gid: UVec3,
+    push: &CleanDirectionsPush,
+    source: &[f32],
+    edges: &[f32],
+    destination: &mut [f32],
 ) {
     let column = gid.x;
     let row = gid.y;
@@ -705,6 +762,17 @@ pub fn eedi2_clean_directions_kernel(
     }
 }
 
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn eedi2_clean_directions_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &CleanDirectionsPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
+) {
+    clean_directions_body(gid, push, source, edges, destination);
+}
+
 #[inline(always)]
 pub(crate) fn touches_edge(edges: &[f32], width: u32, gap: u32, column: u32) -> bool {
     let above = gap * width + column;
@@ -763,15 +831,15 @@ fn gap_direction_from_samples(
     result
 }
 
-#[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_gap_directions_kernel(
-    #[spirv(workgroup_id)] wg_id: UVec3,
-    #[spirv(local_invocation_id)] lid: UVec3,
-    #[spirv(push_constant)] push: &DirectionMapPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] directions: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] gaps: &mut [f32],
-    #[spirv(workgroup)] tile: &mut [f32; GAP_DIR_TILE_LEN],
+#[inline(always)]
+pub(super) fn gap_directions_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &DirectionMapPush,
+    directions: &[f32],
+    edges: &[f32],
+    gaps: &mut [f32],
+    tile: &mut [f32; GAP_DIR_TILE_LEN],
 ) {
     let flat_id = lid.y * 16 + lid.x;
     let base_x = (wg_id.x * 16) as i32 - 1;
@@ -831,14 +899,27 @@ pub fn eedi2_gap_directions_kernel(
 }
 
 #[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_filter_gaps_kernel(
+pub fn eedi2_gap_directions_kernel(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] push: &DirectionMapPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] directions: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
-    #[spirv(workgroup)] tile: &mut [f32; VOTE_TILE_LEN],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] gaps: &mut [f32],
+    #[spirv(workgroup)] tile: &mut [f32; GAP_DIR_TILE_LEN],
+) {
+    gap_directions_body(wg_id, lid, push, directions, edges, gaps, tile);
+}
+
+#[inline(always)]
+pub(super) fn filter_gaps_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &DirectionMapPush,
+    source: &[f32],
+    edges: &[f32],
+    destination: &mut [f32],
+    tile: &mut [f32; VOTE_TILE_LEN],
 ) {
     load_gap_tile(source, tile, wg_id, lid, push.width, push.rows, push.peak);
     workgroup_memory_barrier_with_group_sync();
@@ -866,7 +947,7 @@ pub fn eedi2_filter_gaps_kernel(
 }
 
 #[spirv(compute(threads(16, 16, 1)))]
-pub fn eedi2_expand_gaps_kernel(
+pub fn eedi2_filter_gaps_kernel(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] push: &DirectionMapPush,
@@ -874,6 +955,19 @@ pub fn eedi2_expand_gaps_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
     #[spirv(workgroup)] tile: &mut [f32; VOTE_TILE_LEN],
+) {
+    filter_gaps_body(wg_id, lid, push, source, edges, destination, tile);
+}
+
+#[inline(always)]
+pub(super) fn expand_gaps_body(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &DirectionMapPush,
+    source: &[f32],
+    edges: &[f32],
+    destination: &mut [f32],
+    tile: &mut [f32; VOTE_TILE_LEN],
 ) {
     load_gap_tile(source, tile, wg_id, lid, push.width, push.rows, push.peak);
     workgroup_memory_barrier_with_group_sync();
@@ -898,4 +992,17 @@ pub fn eedi2_expand_gaps_kernel(
     unsafe {
         *destination.index_unchecked_mut(position) = value;
     }
+}
+
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn eedi2_expand_gaps_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &DirectionMapPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] source: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] edges: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] destination: &mut [f32],
+    #[spirv(workgroup)] tile: &mut [f32; VOTE_TILE_LEN],
+) {
+    expand_gaps_body(wg_id, lid, push, source, edges, destination, tile);
 }

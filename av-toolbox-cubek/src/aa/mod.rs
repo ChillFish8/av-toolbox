@@ -13,6 +13,7 @@ pub use self::eedi2::{
     Eedi2ScratchSizes,
     Eedi2Settings,
     eedi2_field,
+    eedi2_fields,
     eedi2_scratch,
 };
 #[cfg(any(test, feature = "test-support"))]

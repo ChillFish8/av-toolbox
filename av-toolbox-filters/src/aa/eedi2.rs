@@ -16,6 +16,7 @@ use av_toolbox_cubek::aa::{
     Eedi2Scratch,
     Eedi2Settings,
     eedi2_field,
+    eedi2_fields,
     eedi2_scratch,
 };
 use av_toolbox_gpu::{
@@ -471,6 +472,55 @@ impl FieldPass for Eedi2Pass<'_> {
         };
 
         eedi2_field(self.client, input, output, scratch, offset, &self.settings)
+    }
+
+    fn run_both(
+        &self,
+        context: &FrameContext,
+        input: DevicePlane<'_>,
+        even_output: DevicePlane<'_>,
+        odd_output: DevicePlane<'_>,
+    ) -> Result<(), GpuError> {
+        let sizes = eedi2_scratch(input.width(), input.height());
+        let even_edges = context.scratch(sizes.edges);
+        let even_working = context.scratch(sizes.working);
+        let even_directions = context.scratch(sizes.directions);
+        let even_spare = context.scratch(sizes.spare);
+        let even_candidates = context.scratch(sizes.candidates);
+        let even_rebuilt = context.scratch(sizes.rebuilt);
+        let even_scratch = Eedi2Scratch {
+            edges: even_edges.gpu_buffer(),
+            working: even_working.gpu_buffer(),
+            directions: even_directions.gpu_buffer(),
+            spare: even_spare.gpu_buffer(),
+            candidates: even_candidates.gpu_buffer(),
+            rebuilt: even_rebuilt.gpu_buffer(),
+        };
+
+        let odd_edges = context.scratch(sizes.edges);
+        let odd_working = context.scratch(sizes.working);
+        let odd_directions = context.scratch(sizes.directions);
+        let odd_spare = context.scratch(sizes.spare);
+        let odd_candidates = context.scratch(sizes.candidates);
+        let odd_rebuilt = context.scratch(sizes.rebuilt);
+        let odd_scratch = Eedi2Scratch {
+            edges: odd_edges.gpu_buffer(),
+            working: odd_working.gpu_buffer(),
+            directions: odd_directions.gpu_buffer(),
+            spare: odd_spare.gpu_buffer(),
+            candidates: odd_candidates.gpu_buffer(),
+            rebuilt: odd_rebuilt.gpu_buffer(),
+        };
+
+        eedi2_fields(
+            self.client,
+            input,
+            even_output,
+            odd_output,
+            even_scratch,
+            odd_scratch,
+            &self.settings,
+        )
     }
 }
 

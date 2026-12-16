@@ -129,7 +129,7 @@ pub fn eedi3_backtrack_kernel(
     );
 }
 
-#[spirv(compute(threads(16)))]
+#[spirv(compute(threads(32)))]
 #[expect(
     clippy::too_many_arguments,
     reason = "SPIR-V entry point binds both fields' buffers and constants"
