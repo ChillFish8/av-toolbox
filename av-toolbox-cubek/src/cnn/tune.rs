@@ -25,7 +25,13 @@ use av_toolbox_gpu::tune::{
 };
 use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError, KernelEntry, Retune, Tuning, cnn_tune_dir};
 
-use super::kernels::{BodyConvolution, Candidate, WinogradScratch, run_candidate_with_scratch};
+use super::kernels::{
+    BodyConvolution,
+    Candidate,
+    WinogradScratch,
+    epilogue_flags,
+    run_candidate_with_scratch,
+};
 use crate::cnn::{CnnError, Precision};
 
 /// The epilogue shape a body convolution site tunes under.
@@ -231,10 +237,21 @@ fn is_legal_for_site(client: &GpuClient, convolution: &BodyConvolution<'_>, cand
 
     if matches!(
         candidate,
-        Candidate::CoopMat64x64 | Candidate::CoopMat128x64 | Candidate::CoopMatHalo128x64
+        Candidate::CoopMat64x64
+            | Candidate::CoopMat128x64
+            | Candidate::CoopMatHalo128x64
+            | Candidate::CoopMatHalo256x64
     ) && (convolution.precision != Precision::F16
         || convolution.features == 0
         || !convolution.features.is_multiple_of(16))
+    {
+        return false;
+    }
+
+    if matches!(
+        candidate,
+        Candidate::CoopMatHalo128x64 | Candidate::CoopMatHalo256x64
+    ) && convolution.packed_weights.is_none()
     {
         return false;
     }
@@ -286,8 +303,21 @@ impl<'a> VariantSite for CnnBodySite<'a> {
             })
     }
 
-    fn spec(&self, _candidate: Self::Candidate) -> Vec<u32> {
-        Vec::new()
+    fn spec(&self, candidate: Self::Candidate) -> Vec<u32> {
+        if matches!(
+            candidate,
+            Candidate::CoopMatHalo128x64 | Candidate::CoopMatHalo256x64
+        ) {
+            let flags = epilogue_flags(
+                self.convolution.bias.is_some(),
+                self.convolution.activation,
+                self.convolution.residual.is_some(),
+                self.convolution.skip.is_some(),
+            );
+            vec![flags]
+        } else {
+            Vec::new()
+        }
     }
 
     fn legal(&self, candidate: Self::Candidate, _limits: &DeviceLimits, _legality: &Legality) -> bool {
@@ -393,7 +423,7 @@ fn tune_and_store(
         Retune::No | Retune::Families => SearchMode::Families,
     };
     let mut limits = DecideLimits {
-        hard_cap: Duration::from_secs(30),
+        hard_cap: Duration::from_secs(45),
         ..DecideLimits::default()
     };
     if u64::from(convolution.width) * u64::from(convolution.height) <= 4096 {

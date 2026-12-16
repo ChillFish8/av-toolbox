@@ -156,6 +156,19 @@ pub(crate) fn coop_halo_128x64_entry(client: &GpuClient) -> Option<&'static Kern
     }
 }
 
+/// Selects the Halo-LDS cooperative-matrix 256x64 convolution shader entry for `client`, if supported.
+#[cfg(feature = "vulkan")]
+pub(crate) fn coop_halo_256x64_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
+    if !supports_coop_mat_16(client) {
+        return None;
+    }
+
+    match coop_mat_subgroup_width(client) {
+        Some(32) => Some(&shaders::CNN_COOP_HALO_256X64_W32_F16),
+        _ => None,
+    }
+}
+
 /// Selects the cooperative-matrix Winograd batched GEMM shader entry for `client`, if supported.
 #[cfg(feature = "vulkan")]
 pub(crate) fn winograd_coop_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
@@ -217,6 +230,45 @@ pub(crate) fn dispatch_body_conv(
     skip: Option<&GpuBuffer>,
     output: &GpuBuffer,
 ) -> Result<(), CnnError> {
+    dispatch_body_conv_spec(
+        client,
+        kernel,
+        &[],
+        groups,
+        width,
+        height,
+        features,
+        activation,
+        input,
+        weights,
+        bias,
+        residual,
+        skip,
+        output,
+    )
+}
+
+/// Dispatches a 3x3 body convolution kernel with specialization constants.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "body convolution dispatch takes distinct buffer bindings and tile dimensions"
+)]
+pub(crate) fn dispatch_body_conv_spec(
+    client: &GpuClient,
+    kernel: &'static KernelEntry,
+    spec: &[u32],
+    groups: [u32; 3],
+    width: u32,
+    height: u32,
+    features: u32,
+    activation: Activation,
+    input: &GpuBuffer,
+    weights: &GpuBuffer,
+    bias: Option<&GpuBuffer>,
+    residual: Option<&GpuBuffer>,
+    skip: Option<&GpuBuffer>,
+    output: &GpuBuffer,
+) -> Result<(), CnnError> {
     let flags = epilogue_flags(bias.is_some(), activation, residual.is_some(), skip.is_some());
     let push = ConvPush {
         width,
@@ -235,7 +287,7 @@ pub(crate) fn dispatch_body_conv(
         output.whole(),
     ];
 
-    launch_groups(client, kernel, &[], &push, &bindings, groups).map_err(CnnError::from)
+    launch_groups(client, kernel, spec, &push, &bindings, groups).map_err(CnnError::from)
 }
 
 /// Multiplies `lhs` (`rows x depth`) by `rhs` (`depth x columns`) into `output` (`rows x columns`).

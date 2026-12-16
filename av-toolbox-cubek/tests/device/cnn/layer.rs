@@ -189,6 +189,7 @@ fn every_f16_candidate_matches_reference_including_winograd_and_coop_mat() {
         (Candidate::CoopMat64x64, false, 3e-3),
         (Candidate::CoopMat128x64, false, 3e-3),
         (Candidate::CoopMatHalo128x64, false, 3e-3),
+        (Candidate::CoopMatHalo256x64, false, 3e-3),
     ];
 
     for (candidate, winograd, bound) in candidates {
@@ -307,32 +308,50 @@ fn cnn_plan_tunes_persists_and_reloads() {
 
 #[test]
 fn coop_mat_halo_matches_reference_across_shapes_features_and_epilogues() {
-    for (width, height, features) in [(17, 9, 16), (31, 15, 32), (128, 64, 64), (145, 17, 96)] {
-        for (activation, with_bias, with_residual, with_skip) in [
-            (Activation::None, false, false, false),
-            (Activation::Silu, true, false, false),
-            (Activation::Relu, true, false, false),
-            (Activation::None, true, true, false),
-            (Activation::None, true, true, true),
-            (Activation::Silu, false, true, true),
-        ] {
-            let task = CandidateTask {
-                features,
-                width,
-                height,
-                precision: Precision::F16,
-                with_bias,
-                activation,
-                with_residual,
-                with_skip,
-                candidate: Candidate::CoopMatHalo128x64,
-                winograd: false,
-            };
-            if let Some(error) = backend().build(task) {
-                assert!(
-                    error <= 5e-3,
-                    "CoopMatHalo128x64 {width}x{height} f={features} ({activation:?}, bias={with_bias}, res={with_residual}, skip={with_skip}): error {error:e}"
-                );
+    let shapes = [
+        (1, 1, 16),
+        (15, 7, 32),
+        (17, 17, 48),
+        (37, 29, 64),
+        (135, 73, 64),
+        (145, 17, 96),
+    ];
+    let epilogues = [
+        (Activation::None, false, false, false),
+        (Activation::None, true, false, false),
+        (Activation::Silu, false, false, false),
+        (Activation::Silu, true, false, false),
+        (Activation::Relu, false, false, false),
+        (Activation::Relu, true, false, false),
+        (Activation::None, false, true, false),
+        (Activation::None, true, true, false),
+        (Activation::None, false, true, true),
+        (Activation::None, true, true, true),
+        (Activation::Silu, false, true, true),
+        (Activation::Relu, true, true, false),
+    ];
+
+    for candidate in [Candidate::CoopMatHalo128x64, Candidate::CoopMatHalo256x64] {
+        for (width, height, features) in shapes {
+            for (activation, with_bias, with_residual, with_skip) in epilogues {
+                let task = CandidateTask {
+                    features,
+                    width,
+                    height,
+                    precision: Precision::F16,
+                    with_bias,
+                    activation,
+                    with_residual,
+                    with_skip,
+                    candidate,
+                    winograd: false,
+                };
+                if let Some(error) = backend().build(task) {
+                    assert!(
+                        error <= 5e-3,
+                        "{candidate:?} {width}x{height} f={features} ({activation:?}, bias={with_bias}, res={with_residual}, skip={with_skip}): error {error:e}"
+                    );
+                }
             }
         }
     }
@@ -340,16 +359,16 @@ fn coop_mat_halo_matches_reference_across_shapes_features_and_epilogues() {
 
 #[test]
 fn coop_mat_halo_rejects_unaligned_features() {
-    struct RejectTask;
+    struct RejectTask(u32);
 
     impl BuildTask for RejectTask {
         type Output = ();
 
         fn run(self, build: &BuildContext) {
             let client = build.client();
-            let features = 12u32;
+            let features = self.0;
             let width = 16u32;
-            let height = 8u32;
+            let height = 16u32;
             let synthetic = synthetic_layer(features, true, 17);
             let layer = ConvLayer::upload(
                 client,
@@ -375,10 +394,14 @@ fn coop_mat_halo_rejects_unaligned_features() {
                 skip: None,
             };
             let conv = BodyConvolution::of_conv(&layer, &input, &output, region, finish);
-            let result = run_candidate(client, Candidate::CoopMatHalo128x64, &conv);
-            assert!(result.is_err(), "features=12 should be rejected");
+            for candidate in [Candidate::CoopMatHalo128x64, Candidate::CoopMatHalo256x64] {
+                let result = run_candidate(client, candidate, &conv);
+                assert!(result.is_err(), "{candidate:?} should reject features={features}");
+            }
         }
     }
 
-    backend().build(RejectTask);
+    for features in [12u32, 24u32] {
+        backend().build(RejectTask(features));
+    }
 }

@@ -163,15 +163,11 @@ pub fn last_layer(
         && features.is_multiple_of(16)
         && supports_coop_mat_16(client)
         && coop_mat_subgroup_width(client) == Some(32)
+        && let Some(packed) = network.padded_last_layer().packed_weights.as_ref()
     {
         let padded = network.padded_last_layer();
         let groups = [core.width.div_ceil(16), core.height.div_ceil(8), 1];
-        let bindings = [
-            input.whole(),
-            padded.weights.whole(),
-            padded.bias.whole(),
-            output.range(),
-        ];
+        let bindings = [input.whole(), packed.whole(), padded.bias.whole(), output.range()];
 
         return launch_groups(
             client,

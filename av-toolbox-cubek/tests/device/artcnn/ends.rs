@@ -365,7 +365,7 @@ fn last_layer_subregion_core_and_rounding_match_reference() {
         }
     }
 
-    for features in [16u32, 64u32, 96u32] {
+    for features in [16u32, 32u32, 64u32, 96u32] {
         for rounded in [false, true] {
             let err = backend().build(Task { features, rounded });
             let bound = if rounded { 1.0 } else { 2e-1 };

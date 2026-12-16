@@ -10,18 +10,17 @@ use av_toolbox_gpu::tune::{ErrorBound, Families, FamilyId, Fidelity, FlatFamily,
 use av_toolbox_gpu::{GpuBuffer, GpuClient, KernelEntry};
 
 pub use self::add::add_in_place;
-pub(crate) use self::direct::dispatch_body_conv;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use self::direct::epilogue_flags;
 #[cfg(feature = "vulkan")]
 pub(crate) use self::direct::{
     coop_halo_128x64_entry,
+    coop_halo_256x64_entry,
     coop_igemm_64x64_entry,
     coop_igemm_128x64_entry,
     coop_igemm_entry,
     coop_mat_subgroup_width,
     winograd_coop_entry,
 };
+pub(crate) use self::direct::{dispatch_body_conv, dispatch_body_conv_spec, epilogue_flags};
 pub use self::direct::{run_gemm, supports_coop_mat_16};
 pub use self::strided::{Stride, StridedLayer, run_strided};
 #[cfg(any(test, feature = "test-support"))]
@@ -37,6 +36,7 @@ pub struct BodyConvolution<'a> {
     pub input: &'a GpuBuffer,
     pub weights: &'a GpuBuffer,
     pub transformed: Option<&'a GpuBuffer>,
+    pub packed_weights: Option<&'a GpuBuffer>,
     pub winograd: bool,
     pub bias: Option<&'a GpuBuffer>,
     pub residual: Option<&'a GpuBuffer>,
@@ -62,6 +62,7 @@ impl<'a> BodyConvolution<'a> {
             input,
             weights: &layer.weights,
             transformed: layer.transformed.as_ref(),
+            packed_weights: layer.packed_weights.as_ref(),
             winograd: layer.winograd,
             bias: layer.bias.as_ref(),
             residual: finish.residual,
@@ -113,6 +114,17 @@ impl<'a> BodyConvolution<'a> {
             );
         }
 
+        if let Some(packed) = self.packed_weights {
+            let half = size_of::<half::f16>() as u64;
+            let k_chunks = u64::from(self.features.div_ceil(16));
+            let oc_tiles = u64::from(self.features.div_ceil(64) * 4);
+            let required_packed_bytes = k_chunks * 9 * oc_tiles * 16 * 16 * half;
+            assert!(
+                packed.bytes() >= required_packed_bytes,
+                "the packed weights are smaller than the layer's"
+            );
+        }
+
         if let Some(residual) = self.residual {
             assert!(
                 residual.bytes() >= map_bytes,
@@ -151,6 +163,8 @@ pub enum Candidate {
     CoopMat128x64,
     /// Vulkan `CooperativeMatrixKHR` 8-wave 128x64 f16 Halo-LDS direct 3x3 convolution.
     CoopMatHalo128x64,
+    /// Vulkan `CooperativeMatrixKHR` 8-wave 256x64 f16 Halo-LDS direct 3x3 convolution.
+    CoopMatHalo256x64,
 }
 
 impl Candidate {
@@ -167,6 +181,7 @@ impl Candidate {
             Self::CoopMat64x64 => "coop-mat-64x64",
             Self::CoopMat128x64 => "coop-mat-128x64",
             Self::CoopMatHalo128x64 => "coop-mat-halo-128x64",
+            Self::CoopMatHalo256x64 => "coop-mat-halo-256x64",
         }
     }
 
@@ -228,6 +243,14 @@ impl Candidate {
                 None
             },
             (Self::CoopMatHalo128x64, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMatHalo256x64, Precision::F16) => coop_halo_256x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMatHalo256x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMatHalo256x64, Precision::F32) => None,
         }
     }
 
@@ -245,9 +268,8 @@ impl Candidate {
             Self::CoopMat128x64 => {
                 (2 * 128 * 10 + 2 * 64 * 10) * size_of::<u32>() + 8 * 256 * size_of::<f32>()
             },
-            Self::CoopMatHalo128x64 => {
-                (180 * 10 + 2 * 64 * 10) * size_of::<u32>() + 2 * 256 * size_of::<f32>()
-            },
+            Self::CoopMatHalo128x64 => 180 * 12 * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
+            Self::CoopMatHalo256x64 => 324 * 8 * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
         }
     }
 }
@@ -265,6 +287,7 @@ impl SiteCandidate for Candidate {
         Self::CoopMat64x64,
         Self::CoopMat128x64,
         Self::CoopMatHalo128x64,
+        Self::CoopMatHalo256x64,
     ];
 
     fn name(self) -> &'static str {
@@ -288,14 +311,16 @@ impl SiteCandidate for Candidate {
                 },
                 rationale: "Winograd F(2x2, 3x3) f16 transform rounding",
             },
-            Self::CoopMat16x16 | Self::CoopMat64x64 | Self::CoopMat128x64 | Self::CoopMatHalo128x64 => {
-                Fidelity::Approximate {
-                    bound: ErrorBound {
-                        min_psnr: 50.0,
-                        max_abs: 2e-2,
-                    },
-                    rationale: "hardware cooperative-matrix f16 dot-product rounding",
-                }
+            Self::CoopMat16x16
+            | Self::CoopMat64x64
+            | Self::CoopMat128x64
+            | Self::CoopMatHalo128x64
+            | Self::CoopMatHalo256x64 => Fidelity::Approximate {
+                bound: ErrorBound {
+                    min_psnr: 50.0,
+                    max_abs: 2e-2,
+                },
+                rationale: "hardware cooperative-matrix f16 dot-product rounding",
             },
         }
     }
@@ -343,9 +368,9 @@ impl SiteCandidate for Candidate {
                 members: &[Self::CoopMat128x64],
             },
             FlatFamily {
-                id: FamilyId("coop-mat-halo-128x64"),
-                representative: Self::CoopMatHalo128x64,
-                members: &[Self::CoopMatHalo128x64],
+                id: FamilyId("coop-mat-halo"),
+                representative: Self::CoopMatHalo256x64,
+                members: &[Self::CoopMatHalo256x64, Self::CoopMatHalo128x64],
             },
         ])
     }
@@ -389,7 +414,10 @@ pub(crate) fn run_candidate_with_scratch(
 
     if matches!(
         candidate,
-        Candidate::CoopMat64x64 | Candidate::CoopMat128x64 | Candidate::CoopMatHalo128x64
+        Candidate::CoopMat64x64
+            | Candidate::CoopMat128x64
+            | Candidate::CoopMatHalo128x64
+            | Candidate::CoopMatHalo256x64
     ) && (convolution.precision != Precision::F16
         || convolution.features == 0
         || !convolution.features.is_multiple_of(16))
@@ -430,8 +458,47 @@ pub(crate) fn run_candidate_with_scratch(
             convolution.height.div_ceil(8),
             features.div_ceil(64),
         ],
+        Candidate::CoopMatHalo256x64 => [
+            convolution.width.div_ceil(16),
+            convolution.height.div_ceil(16),
+            features.div_ceil(64),
+        ],
         Candidate::Winograd | Candidate::WinogradCoop => unreachable!("Winograd handled above"),
     };
+
+    if matches!(
+        candidate,
+        Candidate::CoopMatHalo128x64 | Candidate::CoopMatHalo256x64
+    ) {
+        let Some(packed) = convolution.packed_weights else {
+            return Err(CnnError::Unsupported(format!(
+                "candidate {} requires pre-packed f16 weights",
+                candidate.name(),
+            )));
+        };
+        let flags = epilogue_flags(
+            convolution.bias.is_some(),
+            convolution.activation,
+            convolution.residual.is_some(),
+            convolution.skip.is_some(),
+        );
+        return dispatch_body_conv_spec(
+            client,
+            kernel,
+            &[flags],
+            groups,
+            convolution.width,
+            convolution.height,
+            features,
+            convolution.activation,
+            convolution.input,
+            packed,
+            convolution.bias,
+            convolution.residual,
+            convolution.skip,
+            convolution.output,
+        );
+    }
 
     dispatch_body_conv(
         client,

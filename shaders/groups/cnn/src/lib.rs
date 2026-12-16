@@ -15,6 +15,8 @@ pub mod coop_mat;
 pub mod coop_mat_128x64;
 #[cfg(feature = "coop-mat")]
 pub mod coop_mat_halo;
+#[cfg(feature = "coop-mat")]
+pub mod coop_mat_halo_256;
 #[cfg(feature = "direct")]
 pub mod direct;
 #[cfg(feature = "ops")]

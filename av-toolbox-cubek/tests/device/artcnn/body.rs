@@ -144,6 +144,8 @@ fn r8f64_matches_onnx_golden_in_f16_across_candidates() {
         (Candidate::CoopMat16x16, 2e-3),
         (Candidate::CoopMat64x64, 2e-3),
         (Candidate::CoopMat128x64, 2e-3),
+        (Candidate::CoopMatHalo128x64, 2e-3),
+        (Candidate::CoopMatHalo256x64, 2e-3),
     ] {
         let maybe_error = backend().build(GoldenTask {
             precision: Precision::F16,
@@ -225,6 +227,7 @@ impl BuildTask for NonMultipleGridTask {
             input: &input_buf,
             weights: &layer.weights,
             transformed: layer.transformed.as_ref(),
+            packed_weights: layer.packed_weights.as_ref(),
             winograd: layer.winograd,
             bias: layer.bias.as_ref(),
             residual: None,
@@ -247,6 +250,8 @@ impl BuildTask for NonMultipleGridTask {
             (Candidate::CoopMat16x16, 5e-3),
             (Candidate::CoopMat64x64, 5e-3),
             (Candidate::CoopMat128x64, 5e-3),
+            (Candidate::CoopMatHalo128x64, 5e-3),
+            (Candidate::CoopMatHalo256x64, 5e-3),
             (Candidate::WinogradCoop, 2e-2),
         ];
 
