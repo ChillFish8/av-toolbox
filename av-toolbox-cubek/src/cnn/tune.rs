@@ -229,10 +229,12 @@ fn is_legal_for_site(client: &GpuClient, convolution: &BodyConvolution<'_>, cand
         return false;
     }
 
-    if matches!(candidate, Candidate::CoopMat64x64 | Candidate::CoopMat128x64)
-        && (convolution.precision != Precision::F16
-            || convolution.features == 0
-            || !convolution.features.is_multiple_of(16))
+    if matches!(
+        candidate,
+        Candidate::CoopMat64x64 | Candidate::CoopMat128x64 | Candidate::CoopMatHalo128x64
+    ) && (convolution.precision != Precision::F16
+        || convolution.features == 0
+        || !convolution.features.is_multiple_of(16))
     {
         return false;
     }

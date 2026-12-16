@@ -143,6 +143,19 @@ pub(crate) fn coop_igemm_128x64_entry(client: &GpuClient) -> Option<&'static Ker
     }
 }
 
+/// Selects the Halo-LDS cooperative-matrix 128x64 convolution shader entry for `client`, if supported.
+#[cfg(feature = "vulkan")]
+pub(crate) fn coop_halo_128x64_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
+    if !supports_coop_mat_16(client) {
+        return None;
+    }
+
+    match coop_mat_subgroup_width(client) {
+        Some(32) => Some(&shaders::CNN_COOP_HALO_128X64_W32_F16),
+        _ => None,
+    }
+}
+
 /// Selects the cooperative-matrix Winograd batched GEMM shader entry for `client`, if supported.
 #[cfg(feature = "vulkan")]
 pub(crate) fn winograd_coop_entry(client: &GpuClient) -> Option<&'static KernelEntry> {

@@ -15,9 +15,11 @@ pub(crate) use self::direct::dispatch_body_conv;
 pub(crate) use self::direct::epilogue_flags;
 #[cfg(feature = "vulkan")]
 pub(crate) use self::direct::{
+    coop_halo_128x64_entry,
     coop_igemm_64x64_entry,
     coop_igemm_128x64_entry,
     coop_igemm_entry,
+    coop_mat_subgroup_width,
     winograd_coop_entry,
 };
 pub use self::direct::{run_gemm, supports_coop_mat_16};
@@ -147,6 +149,8 @@ pub enum Candidate {
     CoopMat64x64,
     /// Vulkan `CooperativeMatrixKHR` 8-wave 128x64 f16 implicit-GEMM.
     CoopMat128x64,
+    /// Vulkan `CooperativeMatrixKHR` 8-wave 128x64 f16 Halo-LDS direct 3x3 convolution.
+    CoopMatHalo128x64,
 }
 
 impl Candidate {
@@ -162,6 +166,7 @@ impl Candidate {
             Self::CoopMat16x16 => "coop-mat-16x16",
             Self::CoopMat64x64 => "coop-mat-64x64",
             Self::CoopMat128x64 => "coop-mat-128x64",
+            Self::CoopMatHalo128x64 => "coop-mat-halo-128x64",
         }
     }
 
@@ -215,6 +220,14 @@ impl Candidate {
                 None
             },
             (Self::CoopMat128x64, Precision::F32) => None,
+            #[cfg(feature = "vulkan")]
+            (Self::CoopMatHalo128x64, Precision::F16) => coop_halo_128x64_entry(client),
+            #[cfg(not(feature = "vulkan"))]
+            (Self::CoopMatHalo128x64, Precision::F16) => {
+                let _ = client;
+                None
+            },
+            (Self::CoopMatHalo128x64, Precision::F32) => None,
         }
     }
 
@@ -232,6 +245,9 @@ impl Candidate {
             Self::CoopMat128x64 => {
                 (2 * 128 * 10 + 2 * 64 * 10) * size_of::<u32>() + 8 * 256 * size_of::<f32>()
             },
+            Self::CoopMatHalo128x64 => {
+                (180 * 10 + 2 * 64 * 10) * size_of::<u32>() + 2 * 256 * size_of::<f32>()
+            },
         }
     }
 }
@@ -248,6 +264,7 @@ impl SiteCandidate for Candidate {
         Self::CoopMat16x16,
         Self::CoopMat64x64,
         Self::CoopMat128x64,
+        Self::CoopMatHalo128x64,
     ];
 
     fn name(self) -> &'static str {
@@ -271,12 +288,14 @@ impl SiteCandidate for Candidate {
                 },
                 rationale: "Winograd F(2x2, 3x3) f16 transform rounding",
             },
-            Self::CoopMat16x16 | Self::CoopMat64x64 | Self::CoopMat128x64 => Fidelity::Approximate {
-                bound: ErrorBound {
-                    min_psnr: 50.0,
-                    max_abs: 2e-2,
-                },
-                rationale: "hardware cooperative-matrix f16 dot-product rounding",
+            Self::CoopMat16x16 | Self::CoopMat64x64 | Self::CoopMat128x64 | Self::CoopMatHalo128x64 => {
+                Fidelity::Approximate {
+                    bound: ErrorBound {
+                        min_psnr: 50.0,
+                        max_abs: 2e-2,
+                    },
+                    rationale: "hardware cooperative-matrix f16 dot-product rounding",
+                }
             },
         }
     }
@@ -323,6 +342,11 @@ impl SiteCandidate for Candidate {
                 representative: Self::CoopMat128x64,
                 members: &[Self::CoopMat128x64],
             },
+            FlatFamily {
+                id: FamilyId("coop-mat-halo-128x64"),
+                representative: Self::CoopMatHalo128x64,
+                members: &[Self::CoopMatHalo128x64],
+            },
         ])
     }
 }
@@ -363,10 +387,12 @@ pub(crate) fn run_candidate_with_scratch(
         return run_winograd_coop(client, convolution, winograd_scratch);
     }
 
-    if matches!(candidate, Candidate::CoopMat64x64 | Candidate::CoopMat128x64)
-        && (convolution.precision != Precision::F16
-            || convolution.features == 0
-            || !convolution.features.is_multiple_of(16))
+    if matches!(
+        candidate,
+        Candidate::CoopMat64x64 | Candidate::CoopMat128x64 | Candidate::CoopMatHalo128x64
+    ) && (convolution.precision != Precision::F16
+        || convolution.features == 0
+        || !convolution.features.is_multiple_of(16))
     {
         return Err(CnnError::Unsupported(format!(
             "candidate {} requires f16 precision and features divisible by 16",
@@ -399,7 +425,7 @@ pub(crate) fn run_candidate_with_scratch(
             convolution.height.div_ceil(4),
             features.div_ceil(64),
         ],
-        Candidate::CoopMat128x64 => [
+        Candidate::CoopMat128x64 | Candidate::CoopMatHalo128x64 => [
             convolution.width.div_ceil(16),
             convolution.height.div_ceil(8),
             features.div_ceil(64),

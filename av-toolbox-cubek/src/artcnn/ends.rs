@@ -3,6 +3,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::DevicePlane;
 use crate::artcnn::Network;
+#[cfg(feature = "vulkan")]
+use crate::cnn::kernels::coop_mat_subgroup_width;
+#[cfg(feature = "vulkan")]
+use crate::cnn::supports_coop_mat_16;
 use crate::cnn::{CnnError, PADDED_CHANNELS, Precision, Region, run_padded_layer};
 use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::shaders::cnn as shaders;
@@ -139,12 +143,6 @@ pub fn last_layer(
         "the input is smaller than the region's maps"
     );
 
-    let kernel = match network.precision() {
-        Precision::F16 if features.is_multiple_of(8) => &shaders::ARTCNN_LAST_LAYER_VEC4_F16,
-        Precision::F16 => &shaders::ARTCNN_LAST_LAYER_F16,
-        Precision::F32 => &shaders::ARTCNN_LAST_LAYER_F32,
-    };
-    let groups = [core.width.div_ceil(8), core.height.div_ceil(8), 1];
     let push = LastLayerPush {
         output_width: output.width(),
         region_x: region.x,
@@ -159,6 +157,39 @@ pub fn last_layer(
         rounded: u32::from(rounded),
         peak,
     };
+
+    #[cfg(feature = "vulkan")]
+    if network.precision() == Precision::F16
+        && features.is_multiple_of(16)
+        && supports_coop_mat_16(client)
+        && coop_mat_subgroup_width(client) == Some(32)
+    {
+        let padded = network.padded_last_layer();
+        let groups = [core.width.div_ceil(16), core.height.div_ceil(8), 1];
+        let bindings = [
+            input.whole(),
+            padded.weights.whole(),
+            padded.bias.whole(),
+            output.range(),
+        ];
+
+        return launch_groups(
+            client,
+            &shaders::ARTCNN_LAST_LAYER_WMMA_F16,
+            &[],
+            &push,
+            &bindings,
+            groups,
+        )
+        .map_err(CnnError::from);
+    }
+
+    let kernel = match network.precision() {
+        Precision::F16 if features.is_multiple_of(8) => &shaders::ARTCNN_LAST_LAYER_VEC4_F16,
+        Precision::F16 => &shaders::ARTCNN_LAST_LAYER_F16,
+        Precision::F32 => &shaders::ARTCNN_LAST_LAYER_F32,
+    };
+    let groups = [core.width.div_ceil(8), core.height.div_ceil(8), 1];
     let bindings = [
         input.whole(),
         layer.weights.whole(),

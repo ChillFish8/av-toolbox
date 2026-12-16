@@ -188,6 +188,7 @@ fn every_f16_candidate_matches_reference_including_winograd_and_coop_mat() {
         (Candidate::CoopMat16x16, false, 3e-3),
         (Candidate::CoopMat64x64, false, 3e-3),
         (Candidate::CoopMat128x64, false, 3e-3),
+        (Candidate::CoopMatHalo128x64, false, 3e-3),
     ];
 
     for (candidate, winograd, bound) in candidates {
@@ -302,4 +303,82 @@ fn cnn_plan_tunes_persists_and_reloads() {
     }
 
     backend().build(TuneTask);
+}
+
+#[test]
+fn coop_mat_halo_matches_reference_across_shapes_features_and_epilogues() {
+    for (width, height, features) in [(17, 9, 16), (31, 15, 32), (128, 64, 64), (145, 17, 96)] {
+        for (activation, with_bias, with_residual, with_skip) in [
+            (Activation::None, false, false, false),
+            (Activation::Silu, true, false, false),
+            (Activation::Relu, true, false, false),
+            (Activation::None, true, true, false),
+            (Activation::None, true, true, true),
+            (Activation::Silu, false, true, true),
+        ] {
+            let task = CandidateTask {
+                features,
+                width,
+                height,
+                precision: Precision::F16,
+                with_bias,
+                activation,
+                with_residual,
+                with_skip,
+                candidate: Candidate::CoopMatHalo128x64,
+                winograd: false,
+            };
+            if let Some(error) = backend().build(task) {
+                assert!(
+                    error <= 5e-3,
+                    "CoopMatHalo128x64 {width}x{height} f={features} ({activation:?}, bias={with_bias}, res={with_residual}, skip={with_skip}): error {error:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn coop_mat_halo_rejects_unaligned_features() {
+    struct RejectTask;
+
+    impl BuildTask for RejectTask {
+        type Output = ();
+
+        fn run(self, build: &BuildContext) {
+            let client = build.client();
+            let features = 12u32;
+            let width = 16u32;
+            let height = 8u32;
+            let synthetic = synthetic_layer(features, true, 17);
+            let layer = ConvLayer::upload(
+                client,
+                &synthetic.weights,
+                synthetic.bias.as_deref(),
+                features,
+                Precision::F16,
+                false,
+            )
+            .expect("conv layer upload succeeds");
+            let count = (width * height * features) as usize;
+            let input = upload_maps(client, &seeded_maps(count, 23), Precision::F16);
+            let output = empty(client, count * Precision::F16.bytes());
+            let region = Region {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let finish = Finish {
+                activation: Activation::None,
+                residual: None,
+                skip: None,
+            };
+            let conv = BodyConvolution::of_conv(&layer, &input, &output, region, finish);
+            let result = run_candidate(client, Candidate::CoopMatHalo128x64, &conv);
+            assert!(result.is_err(), "features=12 should be rejected");
+        }
+    }
+
+    backend().build(RejectTask);
 }
