@@ -157,6 +157,19 @@ pub(crate) fn winograd_coop_entry(client: &GpuClient) -> Option<&'static KernelE
     }
 }
 
+/// Selects the resident-weight `features == 64` Winograd GEMM shader entry for `client`, if supported.
+#[cfg(feature = "vulkan")]
+pub(crate) fn winograd_coop_f64_entry(client: &GpuClient) -> Option<&'static KernelEntry> {
+    if !supports_coop_mat_16(client) {
+        return None;
+    }
+
+    match coop_mat_subgroup_width(client) {
+        Some(32) => Some(&shaders::CNN_WINOGRAD_GEMM_F64_W32_F16),
+        _ => None,
+    }
+}
+
 /// Selects the cooperative-matrix general GEMM shader entry for `client`, if supported.
 #[cfg(feature = "vulkan")]
 fn coop_gemm_entry(client: &GpuClient) -> Option<&'static KernelEntry> {

@@ -141,7 +141,9 @@ fn first_layer_impl<S: Sample>(
         } else {
             0.0f32
         };
-        shared_in[tid as usize] = value;
+        unsafe {
+            *shared_in.index_unchecked_mut(tid as usize) = value;
+        }
     }
 
     workgroup_memory_barrier_with_group_sync();
@@ -176,15 +178,15 @@ fn first_layer_impl<S: Sample>(
         if column < push.region_width {
             let col = dx as usize;
             let mut sum = bias_val;
-            sum += w0 * shared_in[row0 + col];
-            sum += w1 * shared_in[row0 + col + 1];
-            sum += w2 * shared_in[row0 + col + 2];
-            sum += w3 * shared_in[row1 + col];
-            sum += w4 * shared_in[row1 + col + 1];
-            sum += w5 * shared_in[row1 + col + 2];
-            sum += w6 * shared_in[row2 + col];
-            sum += w7 * shared_in[row2 + col + 1];
-            sum += w8 * shared_in[row2 + col + 2];
+            sum += w0 * unsafe { *shared_in.index_unchecked(row0 + col) };
+            sum += w1 * unsafe { *shared_in.index_unchecked(row0 + col + 1) };
+            sum += w2 * unsafe { *shared_in.index_unchecked(row0 + col + 2) };
+            sum += w3 * unsafe { *shared_in.index_unchecked(row1 + col) };
+            sum += w4 * unsafe { *shared_in.index_unchecked(row1 + col + 1) };
+            sum += w5 * unsafe { *shared_in.index_unchecked(row1 + col + 2) };
+            sum += w6 * unsafe { *shared_in.index_unchecked(row2 + col) };
+            sum += w7 * unsafe { *shared_in.index_unchecked(row2 + col + 1) };
+            sum += w8 * unsafe { *shared_in.index_unchecked(row2 + col + 2) };
 
             let out_idx = ((row_out_base + column) * push.features + channel) as usize;
             unsafe {
@@ -245,7 +247,9 @@ fn last_layer_impl<S: Sample, const K_CHUNK: usize, const IN_LEN: usize>(
             } else {
                 S::from_f32(0.0)
             };
-            shared_in[load_idx as usize] = val;
+            unsafe {
+                *shared_in.index_unchecked_mut(load_idx as usize) = val;
+            }
             load_idx += 256;
         }
 
@@ -264,7 +268,7 @@ fn last_layer_impl<S: Sample, const K_CHUNK: usize, const IN_LEN: usize>(
                 let k_local = sub * k_slice + dk;
                 let in_ch = k_base + k_local;
                 if in_ch < features {
-                    let value = shared_in[(in_base + k_local) as usize].to_f32();
+                    let value = unsafe { shared_in.index_unchecked((in_base + k_local) as usize).to_f32() };
                     acc0 += unsafe { weights.index_unchecked((w0_base + in_ch) as usize).to_f32() } * value;
                     acc1 += unsafe { weights.index_unchecked((w1_base + in_ch) as usize).to_f32() } * value;
                     acc2 += unsafe { weights.index_unchecked((w2_base + in_ch) as usize).to_f32() } * value;
@@ -280,10 +284,12 @@ fn last_layer_impl<S: Sample, const K_CHUNK: usize, const IN_LEN: usize>(
     }
 
     let red_base = (px * 16 + sub * 4) as usize;
-    shared_red[red_base] = acc0;
-    shared_red[red_base + 1] = acc1;
-    shared_red[red_base + 2] = acc2;
-    shared_red[red_base + 3] = acc3;
+    unsafe {
+        *shared_red.index_unchecked_mut(red_base) = acc0;
+        *shared_red.index_unchecked_mut(red_base + 1) = acc1;
+        *shared_red.index_unchecked_mut(red_base + 2) = acc2;
+        *shared_red.index_unchecked_mut(red_base + 3) = acc3;
+    }
 
     workgroup_memory_barrier_with_group_sync();
 
@@ -293,10 +299,10 @@ fn last_layer_impl<S: Sample, const K_CHUNK: usize, const IN_LEN: usize>(
         let oc = sub;
         let px_base = (px * 16 + oc) as usize;
         let total = unsafe { bias.index_unchecked(oc as usize).to_f32() }
-            + shared_red[px_base]
-            + shared_red[px_base + 4]
-            + shared_red[px_base + 8]
-            + shared_red[px_base + 12];
+            + unsafe { *shared_red.index_unchecked(px_base) }
+            + unsafe { *shared_red.index_unchecked(px_base + 4) }
+            + unsafe { *shared_red.index_unchecked(px_base + 8) }
+            + unsafe { *shared_red.index_unchecked(px_base + 12) };
 
         write_doubled(
             output,
@@ -440,7 +446,9 @@ pub fn artcnn_last_layer_vec4_f16(
             } else {
                 UVec4::ZERO
             };
-            shared_in[load_idx as usize] = val;
+            unsafe {
+                *shared_in.index_unchecked_mut(load_idx as usize) = val;
+            }
             load_idx += 256;
         }
 
@@ -455,7 +463,9 @@ pub fn artcnn_last_layer_vec4_f16(
             } else {
                 UVec4::ZERO
             };
-            shared_w[w_idx as usize] = val;
+            unsafe {
+                *shared_w.index_unchecked_mut(w_idx as usize) = val;
+            }
             w_idx += 256;
         }
 
@@ -472,16 +482,21 @@ pub fn artcnn_last_layer_vec4_f16(
 
             for c_off in 0..2u32 {
                 let cv = sub * 2 + c_off;
-                let in_v4 = shared_in[(in_base + cv) as usize];
+                let in_v4 = unsafe { *shared_in.index_unchecked((in_base + cv) as usize) };
                 let in0 = f16x2_to_vec2(in_v4.x);
                 let in1 = f16x2_to_vec2(in_v4.y);
                 let in2 = f16x2_to_vec2(in_v4.z);
                 let in3 = f16x2_to_vec2(in_v4.w);
 
-                acc0 += dot_f16x8(in0, in1, in2, in3, shared_w[(w0_base + cv) as usize]);
-                acc1 += dot_f16x8(in0, in1, in2, in3, shared_w[(w1_base + cv) as usize]);
-                acc2 += dot_f16x8(in0, in1, in2, in3, shared_w[(w2_base + cv) as usize]);
-                acc3 += dot_f16x8(in0, in1, in2, in3, shared_w[(w3_base + cv) as usize]);
+                let w0 = unsafe { *shared_w.index_unchecked((w0_base + cv) as usize) };
+                let w1 = unsafe { *shared_w.index_unchecked((w1_base + cv) as usize) };
+                let w2 = unsafe { *shared_w.index_unchecked((w2_base + cv) as usize) };
+                let w3 = unsafe { *shared_w.index_unchecked((w3_base + cv) as usize) };
+
+                acc0 += dot_f16x8(in0, in1, in2, in3, w0);
+                acc1 += dot_f16x8(in0, in1, in2, in3, w1);
+                acc2 += dot_f16x8(in0, in1, in2, in3, w2);
+                acc3 += dot_f16x8(in0, in1, in2, in3, w3);
             }
         }
 
@@ -492,10 +507,12 @@ pub fn artcnn_last_layer_vec4_f16(
     }
 
     let red_base = (px * 16 + sub * 4) as usize;
-    shared_red[red_base] = acc0;
-    shared_red[red_base + 1] = acc1;
-    shared_red[red_base + 2] = acc2;
-    shared_red[red_base + 3] = acc3;
+    unsafe {
+        *shared_red.index_unchecked_mut(red_base) = acc0;
+        *shared_red.index_unchecked_mut(red_base + 1) = acc1;
+        *shared_red.index_unchecked_mut(red_base + 2) = acc2;
+        *shared_red.index_unchecked_mut(red_base + 3) = acc3;
+    }
 
     workgroup_memory_barrier_with_group_sync();
 
@@ -505,10 +522,10 @@ pub fn artcnn_last_layer_vec4_f16(
         let oc = sub;
         let px_base = (px * 16 + oc) as usize;
         let total = unsafe { *bias.index_unchecked(oc as usize) as f32 }
-            + shared_red[px_base]
-            + shared_red[px_base + 4]
-            + shared_red[px_base + 8]
-            + shared_red[px_base + 12];
+            + unsafe { *shared_red.index_unchecked(px_base) }
+            + unsafe { *shared_red.index_unchecked(px_base + 4) }
+            + unsafe { *shared_red.index_unchecked(px_base + 8) }
+            + unsafe { *shared_red.index_unchecked(px_base + 12) };
 
         write_doubled(
             output,

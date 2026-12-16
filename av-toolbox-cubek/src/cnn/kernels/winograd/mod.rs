@@ -25,7 +25,7 @@ const WINDOW: u32 = 4;
 pub(super) const POSITIONS: u32 = WINDOW * WINDOW;
 
 /// Target upper bound per intermediate Winograd strip buffer so V and M stay L3-resident.
-const TARGET_BUF_BYTES: u64 = 30 * 1024 * 1024;
+const TARGET_BUF_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Reusable intermediate strip buffers (`V` and `M` in f16) for 3-stage decoupled Winograd.
 #[derive(Clone)]
@@ -126,7 +126,7 @@ struct WinogradGemmPush {
 struct WinogradOutPush {
     width: u32,
     height: u32,
-    features_u32: u32,
+    features_v4: u32,
     tiles_x: u32,
     ty_start: u32,
     strip_ty: u32,
@@ -330,7 +330,11 @@ pub(super) fn run_winograd_coop(
         let tiles_y = convolution.height.div_ceil(2);
         let features = convolution.features;
         let features_v4 = features / 8;
-        let features_u32 = features / 2;
+        let f64_gemm_kernel = if features == 64 {
+            super::direct::winograd_coop_f64_entry(client)
+        } else {
+            None
+        };
         let flags = epilogue_flags(
             convolution.bias.is_some(),
             convolution.activation,
@@ -379,20 +383,27 @@ pub(super) fn run_winograd_coop(
                 padded_tiles,
                 features,
             };
-            let gemm_groups = [padded_tiles / 64, features.div_ceil(64), POSITIONS];
-            launch_groups(client, gemm_kernel, &[], &gemm_push, &gemm_bindings, gemm_groups)?;
+            if let Some(f64_kernel) = f64_gemm_kernel
+                && padded_tiles.is_multiple_of(64)
+            {
+                let gemm_groups = [padded_tiles.div_ceil(256), 1, POSITIONS];
+                launch_groups(client, f64_kernel, &[], &gemm_push, &gemm_bindings, gemm_groups)?;
+            } else {
+                let gemm_groups = [padded_tiles / 64, features.div_ceil(64), POSITIONS];
+                launch_groups(client, gemm_kernel, &[], &gemm_push, &gemm_bindings, gemm_groups)?;
+            }
 
             let out_push = WinogradOutPush {
                 width: convolution.width,
                 height: convolution.height,
-                features_u32,
+                features_v4,
                 tiles_x,
                 ty_start,
                 strip_ty: cur_ty,
                 padded_tiles,
                 flags,
             };
-            let out_groups = [tiles_x.div_ceil(8), cur_ty, features_u32.div_ceil(32)];
+            let out_groups = [tiles_x.div_ceil(32), cur_ty, features_v4.div_ceil(8)];
             launch_groups(
                 client,
                 &shaders::CNN_WINOGRAD_OUT_VEC4_F16,

@@ -37,7 +37,7 @@ pub struct CoopGemmPush {
     pub columns: u32,
 }
 
-pub(crate) const STRIDE_U32: usize = 12;
+pub(crate) const STRIDE_U32: usize = 10;
 const BUF_STRIDE_64: usize = 64 * STRIDE_U32;
 
 #[inline(always)]
@@ -178,10 +178,12 @@ unsafe fn store_workgroup<T, const USE: u32, const R: u32, const C: u32>(
 
 #[inline(always)]
 pub(crate) fn store_uvec4_lds<const N: usize>(array: &mut [u32; N], offset: usize, value: UVec4) {
-    array[offset] = value.x;
-    array[offset + 1] = value.y;
-    array[offset + 2] = value.z;
-    array[offset + 3] = value.w;
+    unsafe {
+        *array.index_unchecked_mut(offset) = value.x;
+        *array.index_unchecked_mut(offset + 1) = value.y;
+        *array.index_unchecked_mut(offset + 2) = value.z;
+        *array.index_unchecked_mut(offset + 3) = value.w;
+    }
 }
 
 #[inline(always)]
@@ -268,15 +270,18 @@ fn apply_activation_vec2(value: Vec2, flags: u32) -> Vec2 {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "sub-tile epilogue helper takes accumulator, buffers, coordinates and shared staging"
+    reason = "2D sub-tile epilogue helper takes accumulator, buffers, coordinates and shared staging"
 )]
-pub(crate) fn epilogue_subtile_u32<const C_LEN: usize>(
+pub(crate) fn epilogue_subtile_2d<const C_LEN: usize>(
     acc: CooperativeMatrix<f32, MATRIX_ACCUMULATOR, 16, 16>,
     wave_c_offset: usize,
     lane_id: u32,
-    base_m: u32,
+    tile_x_base: u32,
+    tile_y_base: u32,
+    sub_m_base: u32,
     base_n_v4: u32,
-    m_total: u32,
+    width: u32,
+    height: u32,
     features_v4: u32,
     flags: u32,
     bias: &[u32],
@@ -292,11 +297,14 @@ pub(crate) fn epilogue_subtile_u32<const C_LEN: usize>(
 
     if lane_id < 32 {
         let row = lane_id / 2;
-        let col_v4 = lane_id % 2;
-        let m = base_m + row;
+        let col_v4 = lane_id & 1;
+        let local_m = sub_m_base + row;
+        let oy = tile_y_base + (local_m >> 4);
+        let ox = tile_x_base + (local_m & 15);
         let out_n_v4 = base_n_v4 + col_v4;
 
-        if m < m_total && out_n_v4 < features_v4 {
+        if oy < height && ox < width && out_n_v4 < features_v4 {
+            let m = oy * width + ox;
             let c_base = wave_c_offset + (row * 16 + col_v4 * 8) as usize;
             let mut v0 = Vec2::new(unsafe { *shared_c.index_unchecked(c_base) }, unsafe {
                 *shared_c.index_unchecked(c_base + 1)
@@ -630,25 +638,23 @@ fn coop_igemm_64x64_impl<const SUBGROUP: u32>(
     let lane_id = tid % SUBGROUP;
     let wave_m = (wave_id / 2) * 32;
     let wave_n = (wave_id % 2) * 32;
-    let m_total = push.width * push.height;
     let features = push.features;
     let features_v4 = features / 8;
     let total_steps = 9 * (features / 16);
-    let tile_m_base = wg_id.x * 64;
-    let tile_n_base = wg_id.y * 64;
+    let tile_x_base = wg_id.x * 16;
+    let tile_y_base = wg_id.y * 4;
+    let tile_n_base = wg_id.z * 64;
 
-    let active_loader = tid < 128;
     let load_row = (tid & 127) / 2;
     let load_col_v4 = tid & 1;
-    let m_row = tile_m_base + load_row;
+    let my_out_row = (tile_y_base + (load_row >> 4)) as i32;
+    let my_out_col = (tile_x_base + (load_row & 15)) as i32;
+    let m_valid = (my_out_row as u32) < push.height && (my_out_col as u32) < push.width;
     let n_row = tile_n_base + load_row;
-    let my_out_row = (m_row / push.width) as i32;
-    let my_out_col = (m_row % push.width) as i32;
-    let m_valid = m_row < m_total;
     let n_valid = n_row < features;
     let lds_off = (load_row as usize) * STRIDE_U32 + (load_col_v4 as usize) * 4;
 
-    if active_loader {
+    if SUBGROUP == 32 || tid < 128 {
         let init_a = load_im2col_v4(
             input,
             m_valid,
@@ -685,39 +691,36 @@ fn coop_igemm_64x64_impl<const SUBGROUP: u32>(
     let mut k_v4 = 0u32;
 
     let mut step = 0u32;
-    while step < total_steps {
-        let has_next = step + 1 < total_steps;
-        let mut next_a = UVec4::ZERO;
-        let mut next_b = UVec4::ZERO;
-
-        if has_next {
-            k_v4 += 2;
-            if k_v4 == features_v4 {
-                k_v4 = 0;
-                tap += 1;
-                tap_col += 1;
-                if tap_col == 2 {
-                    tap_col = -1;
-                    tap_row += 1;
-                }
-            }
-
-            if active_loader {
-                next_a = load_im2col_v4(
-                    input,
-                    m_valid,
-                    my_out_row,
-                    my_out_col,
-                    tap_row,
-                    tap_col,
-                    k_v4 + load_col_v4,
-                    push.width,
-                    push.height,
-                    features_v4,
-                );
-                next_b = load_weight_v4(weights, n_valid, n_row, tap, k_v4 + load_col_v4, features_v4);
+    while step + 1 < total_steps {
+        k_v4 += 2;
+        if k_v4 == features_v4 {
+            k_v4 = 0;
+            tap += 1;
+            tap_col += 1;
+            if tap_col == 2 {
+                tap_col = -1;
+                tap_row += 1;
             }
         }
+
+        let (next_a, next_b) = if SUBGROUP == 32 || tid < 128 {
+            let a = load_im2col_v4(
+                input,
+                m_valid,
+                my_out_row,
+                my_out_col,
+                tap_row,
+                tap_col,
+                k_v4 + load_col_v4,
+                push.width,
+                push.height,
+                features_v4,
+            );
+            let b = load_weight_v4(weights, n_valid, n_row, tap, k_v4 + load_col_v4, features_v4);
+            (a, b)
+        } else {
+            (UVec4::ZERO, UVec4::ZERO)
+        };
 
         let buf_off = cur_buf * BUF_STRIDE_64;
         let mat_a0 = unsafe {
@@ -758,30 +761,70 @@ fn coop_igemm_64x64_impl<const SUBGROUP: u32>(
         acc01 = mul_add(mat_a0, mat_b1, acc01);
         acc11 = mul_add(mat_a1, mat_b1, acc11);
 
-        if has_next {
-            let next_buf = 1 - cur_buf;
-            let next_off = next_buf * BUF_STRIDE_64 + lds_off;
-            if active_loader {
-                store_uvec4_lds(shared_a, next_off, next_a);
-                store_uvec4_lds(shared_b, next_off, next_b);
-            }
-            workgroup_memory_barrier_with_group_sync();
-            cur_buf = next_buf;
+        let next_buf = 1 - cur_buf;
+        let next_off = next_buf * BUF_STRIDE_64 + lds_off;
+        if SUBGROUP == 32 || tid < 128 {
+            store_uvec4_lds(shared_a, next_off, next_a);
+            store_uvec4_lds(shared_b, next_off, next_b);
         }
 
+        workgroup_memory_barrier_with_group_sync();
+        cur_buf = next_buf;
         step += 1;
     }
+
+    let final_off = cur_buf * BUF_STRIDE_64;
+    let mat_a0 = unsafe {
+        load_workgroup_at_u32::<MATRIX_A, 16, 16, { 2 * BUF_STRIDE_64 }>(
+            shared_a,
+            final_off + a0_off,
+            ROW_MAJOR,
+            STRIDE_U32 as u32,
+        )
+    };
+    let mat_a1 = unsafe {
+        load_workgroup_at_u32::<MATRIX_A, 16, 16, { 2 * BUF_STRIDE_64 }>(
+            shared_a,
+            final_off + a1_off,
+            ROW_MAJOR,
+            STRIDE_U32 as u32,
+        )
+    };
+    let mat_b0 = unsafe {
+        load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+            shared_b,
+            final_off + b0_off,
+            COLUMN_MAJOR,
+            STRIDE_U32 as u32,
+        )
+    };
+    acc00 = mul_add(mat_a0, mat_b0, acc00);
+    acc10 = mul_add(mat_a1, mat_b0, acc10);
+
+    let mat_b1 = unsafe {
+        load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+            shared_b,
+            final_off + b1_off,
+            COLUMN_MAJOR,
+            STRIDE_U32 as u32,
+        )
+    };
+    acc01 = mul_add(mat_a0, mat_b1, acc01);
+    acc11 = mul_add(mat_a1, mat_b1, acc11);
 
     let wave_c_offset = (wave_id * 256) as usize;
     let base_n_v4 = (tile_n_base + wave_n) / 8;
 
-    epilogue_subtile_u32(
+    epilogue_subtile_2d(
         acc00,
         wave_c_offset,
         lane_id,
-        tile_m_base + wave_m,
+        tile_x_base,
+        tile_y_base,
+        wave_m,
         base_n_v4,
-        m_total,
+        push.width,
+        push.height,
         features_v4,
         push.flags,
         bias,
@@ -790,13 +833,16 @@ fn coop_igemm_64x64_impl<const SUBGROUP: u32>(
         output,
         shared_c,
     );
-    epilogue_subtile_u32(
+    epilogue_subtile_2d(
         acc01,
         wave_c_offset,
         lane_id,
-        tile_m_base + wave_m,
+        tile_x_base,
+        tile_y_base,
+        wave_m,
         base_n_v4 + 2,
-        m_total,
+        push.width,
+        push.height,
         features_v4,
         push.flags,
         bias,
@@ -805,13 +851,16 @@ fn coop_igemm_64x64_impl<const SUBGROUP: u32>(
         output,
         shared_c,
     );
-    epilogue_subtile_u32(
+    epilogue_subtile_2d(
         acc10,
         wave_c_offset,
         lane_id,
-        tile_m_base + wave_m + 16,
+        tile_x_base,
+        tile_y_base,
+        wave_m + 16,
         base_n_v4,
-        m_total,
+        push.width,
+        push.height,
         features_v4,
         push.flags,
         bias,
@@ -820,13 +869,16 @@ fn coop_igemm_64x64_impl<const SUBGROUP: u32>(
         output,
         shared_c,
     );
-    epilogue_subtile_u32(
+    epilogue_subtile_2d(
         acc11,
         wave_c_offset,
         lane_id,
-        tile_m_base + wave_m + 16,
+        tile_x_base,
+        tile_y_base,
+        wave_m + 16,
         base_n_v4 + 2,
-        m_total,
+        push.width,
+        push.height,
         features_v4,
         push.flags,
         bias,
@@ -837,7 +889,7 @@ fn coop_igemm_64x64_impl<const SUBGROUP: u32>(
     );
 }
 
-#[spirv(compute(threads(128, 1, 1)))]
+#[spirv(compute(threads(256, 1, 1)))]
 #[expect(
     clippy::too_many_arguments,
     reason = "SPIR-V compute entry point takes built-ins, bindings and workgroup scratch"
@@ -856,9 +908,208 @@ pub fn cnn_coop_igemm_64x64_w32_f16(
     #[spirv(workgroup)] shared_b: &mut [u32; 2 * BUF_STRIDE_64],
     #[spirv(workgroup)] shared_c: &mut [f32; 4 * 256],
 ) {
-    coop_igemm_64x64_impl::<32>(
-        lid, wg_id, push, input, weights, bias, residual, skip, output, shared_a, shared_b, shared_c,
-    );
+    let tid = lid.x;
+    let wave_id = tid / 32;
+    let lane_id = tid % 32;
+    let wave_m = (wave_id / 2) * 16;
+    let wave_n = (wave_id % 2) * 32;
+    let features = push.features;
+    let features_v4 = features / 8;
+    let total_steps = 9 * (features / 16);
+    let tile_x_base = wg_id.x * 16;
+    let tile_y_base = wg_id.y * 4;
+    let tile_n_base = wg_id.z * 64;
+
+    let is_a_loader = tid < 128;
+    let load_row = (tid & 127) / 2;
+    let load_col_v4 = tid & 1;
+    let my_out_row = (tile_y_base + (load_row >> 4)) as i32;
+    let my_out_col = (tile_x_base + (load_row & 15)) as i32;
+    let m_valid = (my_out_row as u32) < push.height && (my_out_col as u32) < push.width;
+    let n_row = tile_n_base + load_row;
+    let n_valid = n_row < features;
+    let lds_off = (load_row as usize) * STRIDE_U32 + (load_col_v4 as usize) * 4;
+
+    if is_a_loader {
+        let init_a = load_im2col_v4(
+            input,
+            m_valid,
+            my_out_row,
+            my_out_col,
+            -1,
+            -1,
+            load_col_v4,
+            push.width,
+            push.height,
+            features_v4,
+        );
+        store_uvec4_lds(shared_a, lds_off, init_a);
+    } else {
+        let init_b = load_weight_v4(weights, n_valid, n_row, 0, load_col_v4, features_v4);
+        store_uvec4_lds(shared_b, lds_off, init_b);
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let mut acc0 = unsafe { coop_zero_f32() };
+    let mut acc1 = unsafe { coop_zero_f32() };
+
+    let a_off = (wave_m as usize) * STRIDE_U32;
+    let b0_off = (wave_n as usize) * STRIDE_U32;
+    let b1_off = ((wave_n + 16) as usize) * STRIDE_U32;
+
+    let mut cur_buf = 0usize;
+    let mut tap = 0u32;
+    let mut tap_row = -1i32;
+    let mut tap_col = -1i32;
+    let mut k_v4 = 0u32;
+
+    let mut step = 0u32;
+    while step + 1 < total_steps {
+        k_v4 += 2;
+        if k_v4 == features_v4 {
+            k_v4 = 0;
+            tap += 1;
+            tap_col += 1;
+            if tap_col == 2 {
+                tap_col = -1;
+                tap_row += 1;
+            }
+        }
+
+        let next_val = if is_a_loader {
+            load_im2col_v4(
+                input,
+                m_valid,
+                my_out_row,
+                my_out_col,
+                tap_row,
+                tap_col,
+                k_v4 + load_col_v4,
+                push.width,
+                push.height,
+                features_v4,
+            )
+        } else {
+            load_weight_v4(weights, n_valid, n_row, tap, k_v4 + load_col_v4, features_v4)
+        };
+
+        let buf_off = cur_buf * BUF_STRIDE_64;
+        let mat_a = unsafe {
+            load_workgroup_at_u32::<MATRIX_A, 16, 16, { 2 * BUF_STRIDE_64 }>(
+                shared_a,
+                buf_off + a_off,
+                ROW_MAJOR,
+                STRIDE_U32 as u32,
+            )
+        };
+        let mat_b0 = unsafe {
+            load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+                shared_b,
+                buf_off + b0_off,
+                COLUMN_MAJOR,
+                STRIDE_U32 as u32,
+            )
+        };
+        acc0 = mul_add(mat_a, mat_b0, acc0);
+
+        let mat_b1 = unsafe {
+            load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+                shared_b,
+                buf_off + b1_off,
+                COLUMN_MAJOR,
+                STRIDE_U32 as u32,
+            )
+        };
+        acc1 = mul_add(mat_a, mat_b1, acc1);
+
+        let next_buf = 1 - cur_buf;
+        let next_off = next_buf * BUF_STRIDE_64 + lds_off;
+        if is_a_loader {
+            store_uvec4_lds(shared_a, next_off, next_val);
+        } else {
+            store_uvec4_lds(shared_b, next_off, next_val);
+        }
+
+        workgroup_memory_barrier_with_group_sync();
+        cur_buf = next_buf;
+        step += 1;
+    }
+
+    let final_off = cur_buf * BUF_STRIDE_64;
+    let mat_a = unsafe {
+        load_workgroup_at_u32::<MATRIX_A, 16, 16, { 2 * BUF_STRIDE_64 }>(
+            shared_a,
+            final_off + a_off,
+            ROW_MAJOR,
+            STRIDE_U32 as u32,
+        )
+    };
+    let mat_b0 = unsafe {
+        load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+            shared_b,
+            final_off + b0_off,
+            COLUMN_MAJOR,
+            STRIDE_U32 as u32,
+        )
+    };
+    acc0 = mul_add(mat_a, mat_b0, acc0);
+
+    let mat_b1 = unsafe {
+        load_workgroup_at_u32::<MATRIX_B, 16, 16, { 2 * BUF_STRIDE_64 }>(
+            shared_b,
+            final_off + b1_off,
+            COLUMN_MAJOR,
+            STRIDE_U32 as u32,
+        )
+    };
+    acc1 = mul_add(mat_a, mat_b1, acc1);
+
+    let base_n_v4 = (tile_n_base + wave_n) / 8;
+
+    for half in 0..2u32 {
+        if (wave_id / 4) == half {
+            let wave_c_offset = ((wave_id & 3) * 256) as usize;
+            epilogue_subtile_2d(
+                acc0,
+                wave_c_offset,
+                lane_id,
+                tile_x_base,
+                tile_y_base,
+                wave_m,
+                base_n_v4,
+                push.width,
+                push.height,
+                features_v4,
+                push.flags,
+                bias,
+                residual,
+                skip,
+                output,
+                shared_c,
+            );
+            epilogue_subtile_2d(
+                acc1,
+                wave_c_offset,
+                lane_id,
+                tile_x_base,
+                tile_y_base,
+                wave_m,
+                base_n_v4 + 2,
+                push.width,
+                push.height,
+                features_v4,
+                push.flags,
+                bias,
+                residual,
+                skip,
+                output,
+                shared_c,
+            );
+        }
+
+        workgroup_memory_barrier_with_group_sync();
+    }
 }
 
 #[spirv(compute(threads(256, 1, 1)))]

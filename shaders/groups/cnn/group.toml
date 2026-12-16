@@ -10,3 +10,4 @@ cnn_coop_gemm_w32_f16 = 32
 cnn_coop_gemm_w64_f16 = 64
 cnn_winograd_gemm_64x64_w32_f16 = 32
 cnn_winograd_gemm_64x64_w64_f16 = 64
+cnn_winograd_gemm_f64_w32_f16 = 32

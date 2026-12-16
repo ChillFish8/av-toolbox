@@ -226,11 +226,11 @@ impl Candidate {
             Self::TiledGemm64x64 => (64 * 16 + 16 * 64) * size_of::<f32>() + 128 * size_of::<i32>(),
             Self::Direct3x3 => (36 * 16 + 16 * 16) * size_of::<f32>(),
             Self::Winograd => (100 * 16 + 16 * 16 + 16 * 16) * size_of::<f32>(),
-            Self::WinogradCoop => (2 * 64 * 12 * 2) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
+            Self::WinogradCoop => (4 * 64 * 10 + 2 * 64 * 10) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
             Self::CoopMat16x16 => 256 * size_of::<half::f16>() * 2 + 256 * size_of::<f32>(),
-            Self::CoopMat64x64 => (2 * 64 * 12 * 2) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
+            Self::CoopMat64x64 => (2 * 64 * 10 * 2) * size_of::<u32>() + 4 * 256 * size_of::<f32>(),
             Self::CoopMat128x64 => {
-                (2 * 128 * 12 + 2 * 64 * 12) * size_of::<u32>() + 8 * 256 * size_of::<f32>()
+                (2 * 128 * 10 + 2 * 64 * 10) * size_of::<u32>() + 8 * 256 * size_of::<f32>()
             },
         }
     }
@@ -394,8 +394,16 @@ pub(crate) fn run_candidate_with_scratch(
             features.div_ceil(16),
         ],
         Candidate::CoopMat16x16 => [m_total.div_ceil(16), features.div_ceil(16), 1],
-        Candidate::CoopMat64x64 => [m_total.div_ceil(64), features.div_ceil(64), 1],
-        Candidate::CoopMat128x64 => [m_total.div_ceil(128), features.div_ceil(64), 1],
+        Candidate::CoopMat64x64 => [
+            convolution.width.div_ceil(16),
+            convolution.height.div_ceil(4),
+            features.div_ceil(64),
+        ],
+        Candidate::CoopMat128x64 => [
+            convolution.width.div_ceil(16),
+            convolution.height.div_ceil(8),
+            features.div_ceil(64),
+        ],
         Candidate::Winograd | Candidate::WinogradCoop => unreachable!("Winograd handled above"),
     };
 
