@@ -1,26 +1,41 @@
+use av_toolbox_shader_common::border::mirror_index;
 use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
-use spirv_std::glam::UVec3;
+use spirv_std::glam::{UVec3, Vec4};
 use spirv_std::spirv;
 
-use crate::lines::{line_shape, sample_index};
-use crate::{Sample, fold};
+use crate::Sample;
 
-const LANES: u32 = 64;
-const SEGMENT: u32 = 32;
-const BATCH: u32 = 16;
-const STRIDE: u32 = LANES + 1;
-const TOTALS_LEN: usize = (SEGMENT * STRIDE) as usize;
+const BLOCK_ROWS: u32 = 64;
+const TRANSPOSE_TILE: u32 = 16;
+const TRANSPOSE_STRIDE: u32 = TRANSPOSE_TILE + 1;
+const TRANSPOSE_LEN: usize = (TRANSPOSE_TILE * TRANSPOSE_STRIDE) as usize;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct WidePush {
+pub struct TransposePush {
     pub width: u32,
     pub height: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WideBlockPush {
+    pub width: u32,
+    pub height: u32,
+    pub num_blocks: u32,
     pub warm_up: u32,
     pub first_pole_re: f32,
     pub first_pole_im: f32,
     pub second_pole_re: f32,
     pub second_pole_im: f32,
+    pub first_pow_b_re: f32,
+    pub first_pow_b_im: f32,
+    pub second_pow_b_re: f32,
+    pub second_pow_b_im: f32,
+    pub first_pow_tail_re: f32,
+    pub first_pow_tail_im: f32,
+    pub second_pow_tail_re: f32,
+    pub second_pow_tail_im: f32,
     pub first_ahead_re: f32,
     pub first_ahead_im: f32,
     pub second_ahead_re: f32,
@@ -29,12 +44,95 @@ pub struct WidePush {
     pub first_behind_im: f32,
     pub second_behind_re: f32,
     pub second_behind_im: f32,
+    pub clamp_gain_1_re: f32,
+    pub clamp_gain_1_im: f32,
+    pub clamp_gain_2_re: f32,
+    pub clamp_gain_2_im: f32,
 }
 
 #[derive(Copy, Clone)]
 struct Complex {
     real: f32,
     imaginary: f32,
+}
+
+impl Complex {
+    #[inline(always)]
+    fn zero() -> Self {
+        Self {
+            real: 0.0,
+            imaginary: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn one() -> Self {
+        Self {
+            real: 1.0,
+            imaginary: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        Self {
+            real: self.real + other.real,
+            imaginary: self.imaginary + other.imaginary,
+        }
+    }
+
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        Self {
+            real: self.real - other.real,
+            imaginary: self.imaginary - other.imaginary,
+        }
+    }
+
+    #[inline(always)]
+    fn mul(self, other: Self) -> Self {
+        Self {
+            real: self.real * other.real - self.imaginary * other.imaginary,
+            imaginary: self.real * other.imaginary + self.imaginary * other.real,
+        }
+    }
+
+    #[inline(always)]
+    fn div(self, other: Self) -> Self {
+        let scale = other.real * other.real + other.imaginary * other.imaginary;
+
+        Self {
+            real: (self.real * other.real + self.imaginary * other.imaginary) / scale,
+            imaginary: (self.imaginary * other.real - self.real * other.imaginary) / scale,
+        }
+    }
+
+    #[inline(always)]
+    fn scale(self, factor: f32) -> Self {
+        Self {
+            real: self.real * factor,
+            imaginary: self.imaginary * factor,
+        }
+    }
+
+    #[inline(always)]
+    fn pow_u32(self, mut exponent: u32) -> Self {
+        let mut result = Self::one();
+        let mut base = self;
+
+        while exponent > 0 {
+            if (exponent & 1) != 0 {
+                result = result.mul(base);
+            }
+
+            exponent >>= 1;
+            if exponent > 0 {
+                base = base.mul(base);
+            }
+        }
+
+        result
+    }
 }
 
 #[inline(always)]
@@ -52,48 +150,336 @@ fn weigh(state: Complex, weight: Complex) -> f32 {
 }
 
 #[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
-fn load_batch<T: Sample>(
-    input: &[T],
-    samples: &mut [f32; BATCH as usize],
-    line: u32,
-    first_position: i32,
-    line_length: u32,
-    width: u32,
-    along_rows: u32,
-    clamp: u32,
-) {
-    let inside = first_position >= 0 && first_position + BATCH as i32 <= line_length as i32;
+fn pack_pair(first: Complex, second: Complex) -> Vec4 {
+    Vec4::new(first.real, first.imaginary, second.real, second.imaginary)
+}
 
-    if inside {
-        for slot in 0..BATCH {
-            let position = first_position as u32 + slot;
-            let index = sample_index(line, position, width, along_rows);
-            samples[slot as usize] = unsafe { *input.index_unchecked(index as usize) }.to_f32();
+#[inline(always)]
+fn unpack_pair(packed: Vec4) -> (Complex, Complex) {
+    let first = Complex {
+        real: packed.x,
+        imaginary: packed.y,
+    };
+    let second = Complex {
+        real: packed.z,
+        imaginary: packed.w,
+    };
+
+    (first, second)
+}
+
+#[inline(always)]
+fn run_transpose<T: Sample>(
+    wg_id: UVec3,
+    lid: UVec3,
+    input: &[T],
+    output: &mut [T],
+    tile: &mut [f32; TRANSPOSE_LEN],
+    push: &TransposePush,
+) {
+    let in_col = wg_id.x * TRANSPOSE_TILE + lid.x;
+    let in_row = wg_id.y * TRANSPOSE_TILE + lid.y;
+    if in_col < push.width && in_row < push.height {
+        let in_index = (in_row * push.width + in_col) as usize;
+        let sample = unsafe { *input.index_unchecked(in_index) }.to_f32();
+        let slot = (lid.y * TRANSPOSE_STRIDE + lid.x) as usize;
+        unsafe {
+            *tile.index_unchecked_mut(slot) = sample;
         }
-    } else {
-        for slot in 0..BATCH {
-            let position = fold(first_position + slot as i32, line_length, clamp);
-            let index = sample_index(line, position, width, along_rows);
-            samples[slot as usize] = unsafe { *input.index_unchecked(index as usize) }.to_f32();
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let out_col = wg_id.y * TRANSPOSE_TILE + lid.x;
+    let out_row = wg_id.x * TRANSPOSE_TILE + lid.y;
+    if out_col < push.height && out_row < push.width {
+        let slot = (lid.x * TRANSPOSE_STRIDE + lid.y) as usize;
+        let sample = unsafe { *tile.index_unchecked(slot) };
+        let out_index = (out_row * push.height + out_col) as usize;
+        unsafe {
+            *output.index_unchecked_mut(out_index) = T::from_f32(sample);
         }
     }
 }
 
 #[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
-fn run_ahead<T: Sample>(
-    lid_x: u32,
+fn run_summary<T: Sample>(
+    wg_id: UVec3,
+    lid: UVec3,
     input: &[T],
-    totals: &mut [f32; TOTALS_LEN],
-    push: &WidePush,
-    line: u32,
-    start: u32,
-    batches: u32,
-    line_length: u32,
-    along_rows: u32,
+    block_states: &mut [Vec4],
+    push: &WideBlockPush,
+) {
+    let col = wg_id.x * BLOCK_ROWS + lid.x;
+    let block = wg_id.y;
+    if col >= push.width || block >= push.num_blocks {
+        return;
+    }
+
+    let first_pole = Complex {
+        real: push.first_pole_re,
+        imaginary: push.first_pole_im,
+    };
+    let second_pole = Complex {
+        real: push.second_pole_re,
+        imaginary: push.second_pole_im,
+    };
+
+    let start_row = block * BLOCK_ROWS;
+    let remaining = push.height - start_row;
+    let count = if remaining < BLOCK_ROWS {
+        remaining
+    } else {
+        BLOCK_ROWS
+    };
+
+    let mut ahead_1 = Complex::zero();
+    let mut ahead_2 = Complex::zero();
+    let mut row_offset = 0u32;
+    while row_offset < count {
+        let row = start_row + row_offset;
+        let index = (row * push.width + col) as usize;
+        let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+        advance(&mut ahead_1, first_pole, sample);
+        advance(&mut ahead_2, second_pole, sample);
+        row_offset += 1;
+    }
+
+    let mut behind_1 = Complex::zero();
+    let mut behind_2 = Complex::zero();
+    let mut step = 0u32;
+    while step < count {
+        let row = start_row + (count - 1 - step);
+        let index = (row * push.width + col) as usize;
+        let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+        advance(&mut behind_1, first_pole, sample);
+        advance(&mut behind_2, second_pole, sample);
+        step += 1;
+    }
+
+    let ahead_slot = (block * push.width + col) as usize;
+    let behind_slot = ((push.num_blocks + block) * push.width + col) as usize;
+    unsafe {
+        *block_states.index_unchecked_mut(ahead_slot) = pack_pair(ahead_1, ahead_2);
+        *block_states.index_unchecked_mut(behind_slot) = pack_pair(behind_1, behind_2);
+    }
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
+fn reflect_warmup_pair<T: Sample>(
+    input: &[T],
+    col: u32,
+    width: u32,
+    height: u32,
+    warm_up: u32,
+    first_pole: Complex,
+    second_pole: Complex,
+    from_top: bool,
+) -> (Complex, Complex) {
+    let period = 2 * (height - 1);
+    let full_periods = warm_up / period;
+    let remainder = warm_up - full_periods * period;
+
+    if full_periods == 0 {
+        let mut first = Complex::zero();
+        let mut second = Complex::zero();
+        let mut step = 0u32;
+        while step < warm_up {
+            let pos = if from_top {
+                step as i32 - warm_up as i32
+            } else {
+                (height + warm_up - 1 - step) as i32
+            };
+            let row = mirror_index(pos, height);
+            let index = (row * width + col) as usize;
+            let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+            advance(&mut first, first_pole, sample);
+            advance(&mut second, second_pole, sample);
+            step += 1;
+        }
+
+        return (first, second);
+    }
+
+    let rem_start = period - remainder;
+    let mut period_1 = Complex::zero();
+    let mut period_2 = Complex::zero();
+    let mut rem_1 = Complex::zero();
+    let mut rem_2 = Complex::zero();
+
+    let mut step = 0u32;
+    while step < period {
+        let pos = if from_top {
+            step as i32 - period as i32
+        } else {
+            (height + period - 1 - step) as i32
+        };
+        let row = mirror_index(pos, height);
+        let index = (row * width + col) as usize;
+        let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+        advance(&mut period_1, first_pole, sample);
+        advance(&mut period_2, second_pole, sample);
+
+        if step >= rem_start {
+            advance(&mut rem_1, first_pole, sample);
+            advance(&mut rem_2, second_pole, sample);
+        }
+
+        step += 1;
+    }
+
+    let one = Complex::one();
+    let p1_period = first_pole.pow_u32(period);
+    let p2_period = second_pole.pow_u32(period);
+    let p1_full = p1_period.pow_u32(full_periods);
+    let p2_full = p2_period.pow_u32(full_periods);
+
+    let gain_1 = one.sub(p1_full).div(one.sub(p1_period));
+    let gain_2 = one.sub(p2_full).div(one.sub(p2_period));
+
+    let total_1 = p1_full.mul(rem_1).add(period_1.mul(gain_1));
+    let total_2 = p2_full.mul(rem_2).add(period_2.mul(gain_2));
+
+    (total_1, total_2)
+}
+
+#[inline(always)]
+fn run_scan<T: Sample>(
+    wg_id: UVec3,
+    lid: UVec3,
+    input: &[T],
+    block_states: &mut [Vec4],
+    push: &WideBlockPush,
     clamp: u32,
 ) {
+    let col = wg_id.x * BLOCK_ROWS + lid.x;
+    if col >= push.width {
+        return;
+    }
+
+    let first_pole = Complex {
+        real: push.first_pole_re,
+        imaginary: push.first_pole_im,
+    };
+    let second_pole = Complex {
+        real: push.second_pole_re,
+        imaginary: push.second_pole_im,
+    };
+    let first_pow_b = Complex {
+        real: push.first_pow_b_re,
+        imaginary: push.first_pow_b_im,
+    };
+    let second_pow_b = Complex {
+        real: push.second_pow_b_re,
+        imaginary: push.second_pow_b_im,
+    };
+    let first_pow_tail = Complex {
+        real: push.first_pow_tail_re,
+        imaginary: push.first_pow_tail_im,
+    };
+    let second_pow_tail = Complex {
+        real: push.second_pow_tail_re,
+        imaginary: push.second_pow_tail_im,
+    };
+    let clamp_gain_1 = Complex {
+        real: push.clamp_gain_1_re,
+        imaginary: push.clamp_gain_1_im,
+    };
+    let clamp_gain_2 = Complex {
+        real: push.clamp_gain_2_re,
+        imaginary: push.clamp_gain_2_im,
+    };
+
+    let (mut ahead_1, mut ahead_2) = if clamp != 0 || push.height <= 1 {
+        let first_sample = unsafe { *input.index_unchecked(col as usize) }.to_f32();
+        (clamp_gain_1.scale(first_sample), clamp_gain_2.scale(first_sample))
+    } else {
+        reflect_warmup_pair(
+            input,
+            col,
+            push.width,
+            push.height,
+            push.warm_up,
+            first_pole,
+            second_pole,
+            true,
+        )
+    };
+
+    let mut block = 0u32;
+    while block < push.num_blocks {
+        let slot = (block * push.width + col) as usize;
+        let local = unsafe { *block_states.index_unchecked(slot) };
+        unsafe {
+            *block_states.index_unchecked_mut(slot) = pack_pair(ahead_1, ahead_2);
+        }
+
+        if block + 1 < push.num_blocks {
+            let (local_1, local_2) = unpack_pair(local);
+            ahead_1 = first_pow_b.mul(ahead_1).add(local_1);
+            ahead_2 = second_pow_b.mul(ahead_2).add(local_2);
+        }
+
+        block += 1;
+    }
+
+    let (mut behind_1, mut behind_2) = if clamp != 0 || push.height <= 1 {
+        let last_index = ((push.height - 1) * push.width + col) as usize;
+        let last_sample = unsafe { *input.index_unchecked(last_index) }.to_f32();
+        (clamp_gain_1.scale(last_sample), clamp_gain_2.scale(last_sample))
+    } else {
+        reflect_warmup_pair(
+            input,
+            col,
+            push.width,
+            push.height,
+            push.warm_up,
+            first_pole,
+            second_pole,
+            false,
+        )
+    };
+
+    let mut rev = 0u32;
+    while rev < push.num_blocks {
+        let current = push.num_blocks - 1 - rev;
+        let slot = ((push.num_blocks + current) * push.width + col) as usize;
+        let local = unsafe { *block_states.index_unchecked(slot) };
+        unsafe {
+            *block_states.index_unchecked_mut(slot) = pack_pair(behind_1, behind_2);
+        }
+
+        if current > 0 {
+            let (local_1, local_2) = unpack_pair(local);
+            let (pow_1, pow_2) = if rev == 0 {
+                (first_pow_tail, second_pow_tail)
+            } else {
+                (first_pow_b, second_pow_b)
+            };
+            behind_1 = pow_1.mul(behind_1).add(local_1);
+            behind_2 = pow_2.mul(behind_2).add(local_2);
+        }
+
+        rev += 1;
+    }
+}
+
+#[inline(always)]
+fn run_apply<T: Sample>(
+    wg_id: UVec3,
+    lid: UVec3,
+    input: &[T],
+    block_states: &[Vec4],
+    output: &mut [T],
+    push: &WideBlockPush,
+) {
+    let col = wg_id.x * BLOCK_ROWS + lid.x;
+    let block = wg_id.y;
+    if col >= push.width || block >= push.num_blocks {
+        return;
+    }
+
     let first_pole = Complex {
         real: push.first_pole_re,
         imaginary: push.first_pole_im,
@@ -110,87 +496,6 @@ fn run_ahead<T: Sample>(
         real: push.second_ahead_re,
         imaginary: push.second_ahead_im,
     };
-
-    let mut samples = [0.0f32; BATCH as usize];
-    let mut first = Complex {
-        real: 0.0,
-        imaginary: 0.0,
-    };
-    let mut second = Complex {
-        real: 0.0,
-        imaginary: 0.0,
-    };
-
-    let warm_batches = push.warm_up / BATCH;
-    for batch in 0..warm_batches {
-        let first_position = (start + batch * BATCH) as i32 - push.warm_up as i32;
-        load_batch(
-            input,
-            &mut samples,
-            line,
-            first_position,
-            line_length,
-            push.width,
-            along_rows,
-            clamp,
-        );
-
-        for slot in 0..BATCH {
-            let sample = samples[slot as usize];
-            advance(&mut first, first_pole, sample);
-            advance(&mut second, second_pole, sample);
-        }
-    }
-
-    for batch in 0..batches {
-        let first_position = start + batch * BATCH;
-        load_batch(
-            input,
-            &mut samples,
-            line,
-            first_position as i32,
-            line_length,
-            push.width,
-            along_rows,
-            clamp,
-        );
-
-        for slot in 0..BATCH {
-            let sample = samples[slot as usize];
-            advance(&mut first, first_pole, sample);
-            advance(&mut second, second_pole, sample);
-
-            let ahead = weigh(first, first_ahead) + weigh(second, second_ahead);
-            let local_position = batch * BATCH + slot;
-            unsafe {
-                *totals.index_unchecked_mut((local_position * STRIDE + lid_x) as usize) = ahead;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
-fn run_behind<T: Sample>(
-    lid_x: u32,
-    input: &[T],
-    totals: &mut [f32; TOTALS_LEN],
-    push: &WidePush,
-    line: u32,
-    start: u32,
-    batches: u32,
-    line_length: u32,
-    along_rows: u32,
-    clamp: u32,
-) {
-    let first_pole = Complex {
-        real: push.first_pole_re,
-        imaginary: push.first_pole_im,
-    };
-    let second_pole = Complex {
-        real: push.second_pole_re,
-        imaginary: push.second_pole_im,
-    };
     let first_behind = Complex {
         real: push.first_behind_re,
         imaginary: push.first_behind_im,
@@ -200,174 +505,145 @@ fn run_behind<T: Sample>(
         imaginary: push.second_behind_im,
     };
 
-    let mut samples = [0.0f32; BATCH as usize];
-    let mut first = Complex {
-        real: 0.0,
-        imaginary: 0.0,
-    };
-    let mut second = Complex {
-        real: 0.0,
-        imaginary: 0.0,
+    let start_row = block * BLOCK_ROWS;
+    let remaining = push.height - start_row;
+    let count = if remaining < BLOCK_ROWS {
+        remaining
+    } else {
+        BLOCK_ROWS
     };
 
-    let past_end = start + batches * BATCH;
-    let warm_batches = push.warm_up / BATCH;
-    for batch in 0..warm_batches {
-        let first_position = past_end + push.warm_up - (batch + 1) * BATCH;
-        load_batch(
-            input,
-            &mut samples,
-            line,
-            first_position as i32,
-            line_length,
-            push.width,
-            along_rows,
-            clamp,
-        );
+    let ahead_slot = (block * push.width + col) as usize;
+    let ahead_packed = unsafe { *block_states.index_unchecked(ahead_slot) };
+    let (mut ahead_1, mut ahead_2) = unpack_pair(ahead_packed);
 
-        for step in 0..BATCH {
-            let sample = samples[(BATCH - 1 - step) as usize];
-            advance(&mut first, first_pole, sample);
-            advance(&mut second, second_pole, sample);
+    let mut row_offset = 0u32;
+    while row_offset < count {
+        let row = start_row + row_offset;
+        let index = (row * push.width + col) as usize;
+        let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+        advance(&mut ahead_1, first_pole, sample);
+        advance(&mut ahead_2, second_pole, sample);
+
+        let ahead = weigh(ahead_1, first_ahead) + weigh(ahead_2, second_ahead);
+        unsafe {
+            *output.index_unchecked_mut(index) = T::from_f32(ahead);
         }
+
+        row_offset += 1;
     }
 
-    for batch in 0..batches {
-        let first_local = (batches - 1 - batch) * BATCH;
-        let first_position = start + first_local;
-        load_batch(
-            input,
-            &mut samples,
-            line,
-            first_position as i32,
-            line_length,
-            push.width,
-            along_rows,
-            clamp,
-        );
+    let behind_slot = ((push.num_blocks + block) * push.width + col) as usize;
+    let behind_packed = unsafe { *block_states.index_unchecked(behind_slot) };
+    let (mut behind_1, mut behind_2) = unpack_pair(behind_packed);
 
-        for step in 0..BATCH {
-            let slot = BATCH - 1 - step;
-            let behind = weigh(first, first_behind) + weigh(second, second_behind);
-            let local_position = first_local + slot;
-            unsafe {
-                *totals.index_unchecked_mut((local_position * STRIDE + lid_x) as usize) = behind;
-            }
-
-            let sample = samples[slot as usize];
-            advance(&mut first, first_pole, sample);
-            advance(&mut second, second_pole, sample);
+    let mut step = 0u32;
+    while step < count {
+        let row = start_row + (count - 1 - step);
+        let index = (row * push.width + col) as usize;
+        let behind = weigh(behind_1, first_behind) + weigh(behind_2, second_behind);
+        let ahead = unsafe { *output.index_unchecked(index) }.to_f32();
+        unsafe {
+            *output.index_unchecked_mut(index) = T::from_f32(ahead + behind);
         }
+
+        let sample = unsafe { *input.index_unchecked(index) }.to_f32();
+        advance(&mut behind_1, first_pole, sample);
+        advance(&mut behind_2, second_pole, sample);
+        step += 1;
     }
 }
 
-#[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "internal shader helper")]
-fn run_wide<T: Sample>(
-    wg_id: UVec3,
-    lid: UVec3,
-    input: &[T],
-    output: &mut [T],
-    ahead: &mut [f32; TOTALS_LEN],
-    behind: &mut [f32; TOTALS_LEN],
-    push: &WidePush,
-    along_rows: u32,
-    clamp: u32,
-) {
-    let (line_length, line_count) = line_shape(push.width, push.height, along_rows);
-    let first_line = wg_id.x * LANES;
-    let candidate = first_line + lid.x;
-    let last_line = line_count - 1;
-    let line = if candidate < last_line {
-        candidate
-    } else {
-        last_line
-    };
-    let start = wg_id.y * SEGMENT;
-    let remaining = line_length - start;
-    let output_count = if remaining < SEGMENT { remaining } else { SEGMENT };
-    let batches = output_count.div_ceil(BATCH);
-
-    if lid.y == 0 {
-        run_ahead(
-            lid.x,
-            input,
-            ahead,
-            push,
-            line,
-            start,
-            batches,
-            line_length,
-            along_rows,
-            clamp,
-        );
-    } else {
-        run_behind(
-            lid.x,
-            input,
-            behind,
-            push,
-            line,
-            start,
-            batches,
-            line_length,
-            along_rows,
-            clamp,
-        );
-    }
-
-    workgroup_memory_barrier_with_group_sync();
-
-    let unit = lid.y * LANES + lid.x;
-    for step in 0..(SEGMENT / 2) {
-        let flat = step * 2 * LANES + unit;
-        let (local_line, local_position) = if along_rows != 0 {
-            (flat / SEGMENT, flat % SEGMENT)
-        } else {
-            (flat % LANES, flat / LANES)
-        };
-
-        let out_line = first_line + local_line;
-        let out_position = start + local_position;
-        if out_line < line_count && out_position < line_length {
-            let slot = (local_position * STRIDE + local_line) as usize;
-            let total = unsafe { *ahead.index_unchecked(slot) + *behind.index_unchecked(slot) };
-            let index = sample_index(out_line, out_position, push.width, along_rows);
-            unsafe {
-                *output.index_unchecked_mut(index as usize) = T::from_f32(total);
-            }
-        }
-    }
-}
-
-#[spirv(compute(threads(64, 2, 1)))]
-#[expect(clippy::too_many_arguments, reason = "spirv entry point signature")]
-pub fn blur_wide_f32(
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn blur_wide_transpose_f32(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f32],
-    #[spirv(workgroup)] ahead: &mut [f32; TOTALS_LEN],
-    #[spirv(workgroup)] behind: &mut [f32; TOTALS_LEN],
-    #[spirv(push_constant)] push: &WidePush,
-    #[spirv(spec_constant(id = 0, default = 0))] along_rows: u32,
-    #[spirv(spec_constant(id = 1, default = 0))] clamp: u32,
+    #[spirv(workgroup)] tile: &mut [f32; TRANSPOSE_LEN],
+    #[spirv(push_constant)] push: &TransposePush,
 ) {
-    run_wide(wg_id, lid, input, output, ahead, behind, push, along_rows, clamp);
+    run_transpose(wg_id, lid, input, output, tile, push);
 }
 
-#[spirv(compute(threads(64, 2, 1)))]
-#[expect(clippy::too_many_arguments, reason = "spirv entry point signature")]
-pub fn blur_wide_f16(
+#[spirv(compute(threads(16, 16, 1)))]
+pub fn blur_wide_transpose_f16(
     #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f16],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f16],
-    #[spirv(workgroup)] ahead: &mut [f32; TOTALS_LEN],
-    #[spirv(workgroup)] behind: &mut [f32; TOTALS_LEN],
-    #[spirv(push_constant)] push: &WidePush,
-    #[spirv(spec_constant(id = 0, default = 0))] along_rows: u32,
-    #[spirv(spec_constant(id = 1, default = 0))] clamp: u32,
+    #[spirv(workgroup)] tile: &mut [f32; TRANSPOSE_LEN],
+    #[spirv(push_constant)] push: &TransposePush,
 ) {
-    run_wide(wg_id, lid, input, output, ahead, behind, push, along_rows, clamp);
+    run_transpose(wg_id, lid, input, output, tile, push);
+}
+
+#[spirv(compute(threads(64, 1, 1)))]
+pub fn blur_wide_summary_f32(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] block_states: &mut [Vec4],
+    #[spirv(push_constant)] push: &WideBlockPush,
+) {
+    run_summary(wg_id, lid, input, block_states, push);
+}
+
+#[spirv(compute(threads(64, 1, 1)))]
+pub fn blur_wide_summary_f16(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] block_states: &mut [Vec4],
+    #[spirv(push_constant)] push: &WideBlockPush,
+) {
+    run_summary(wg_id, lid, input, block_states, push);
+}
+
+#[spirv(compute(threads(64, 1, 1)))]
+pub fn blur_wide_scan_f32(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] block_states: &mut [Vec4],
+    #[spirv(push_constant)] push: &WideBlockPush,
+    #[spirv(spec_constant(id = 0, default = 0))] clamp: u32,
+) {
+    run_scan(wg_id, lid, input, block_states, push, clamp);
+}
+
+#[spirv(compute(threads(64, 1, 1)))]
+pub fn blur_wide_scan_f16(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] block_states: &mut [Vec4],
+    #[spirv(push_constant)] push: &WideBlockPush,
+    #[spirv(spec_constant(id = 0, default = 0))] clamp: u32,
+) {
+    run_scan(wg_id, lid, input, block_states, push, clamp);
+}
+
+#[spirv(compute(threads(64, 1, 1)))]
+pub fn blur_wide_apply_f32(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] block_states: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f32],
+    #[spirv(push_constant)] push: &WideBlockPush,
+) {
+    run_apply(wg_id, lid, input, block_states, output, push);
+}
+
+#[spirv(compute(threads(64, 1, 1)))]
+pub fn blur_wide_apply_f16(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f16],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] block_states: &[Vec4],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f16],
+    #[spirv(push_constant)] push: &WideBlockPush,
+) {
+    run_apply(wg_id, lid, input, block_states, output, push);
 }

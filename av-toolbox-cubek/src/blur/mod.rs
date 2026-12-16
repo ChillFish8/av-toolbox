@@ -8,6 +8,8 @@ mod tests;
 mod tiled;
 mod wide;
 
+use std::sync::Mutex;
+
 use av_toolbox_gpu::{BufferRange, GpuBuffer, GpuClient, GpuError};
 
 #[expect(unused_imports, reason = "used by unmigrated cubek slices")]
@@ -159,6 +161,7 @@ pub struct Gaussian {
     sigma: f32,
     radius: u32,
     tier: Tier,
+    block_states: Mutex<Option<GpuBuffer>>,
 }
 
 impl Gaussian {
@@ -181,6 +184,7 @@ impl Gaussian {
             sigma,
             radius,
             tier,
+            block_states: Mutex::new(None),
         })
     }
 
@@ -236,6 +240,9 @@ impl Gaussian {
         let tier = self.launch_tier(width, height);
         match tier {
             Tier::Plain => plain::apply(client, self, planes, edge, storage),
+            Tier::Tiled if self.radius > 4 && staged::staged_workgroups(width, height).is_some() => {
+                staged::blur_staged(client, self, planes, edge, storage)
+            },
             Tier::Tiled => {
                 let weights = self.weights_range();
                 let filter_planes = FilterPlanes {
@@ -245,7 +252,7 @@ impl Gaussian {
                 tiled::blur_tiled(client, weights, filter_planes, self.radius, edge, storage)
             },
             Tier::Staged => staged::blur_staged(client, self, planes, edge, storage),
-            Tier::Wide => wide::blur_wide(client, planes, self.sigma, edge, storage),
+            Tier::Wide => wide::blur_wide(client, self, planes, edge, storage),
         }
     }
 
@@ -258,7 +265,7 @@ impl Gaussian {
             Tier::Plain => true,
             Tier::Tiled => tiled::tile_workgroups(width, height).is_some(),
             Tier::Staged => staged::staged_workgroups(width, height).is_some(),
-            Tier::Wide => wide::wide_workgroups(width, height).is_some(),
+            Tier::Wide => wide::wide_fits(width, height),
         };
         if !fits {
             return Tier::Plain;

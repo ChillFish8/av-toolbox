@@ -22,7 +22,7 @@ pub const BILATERAL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/blur/bilateral.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
+    spec_ids: &[0],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
     push_bytes: 32,
@@ -30,7 +30,7 @@ pub const BILATERAL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xd30f182116e60cb4,
+    source_hash: 0x45b1014f01d57e41,
 };
 
 pub const BLUR_BOTH_AXES_F16: KernelEntry = KernelEntry {
@@ -55,7 +55,7 @@ pub const BLUR_BOTH_AXES_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xad904af903eb2fcf,
+    source_hash: 0x8692ec70b0886573,
 };
 
 pub const BLUR_BOTH_AXES_F32: KernelEntry = KernelEntry {
@@ -80,7 +80,7 @@ pub const BLUR_BOTH_AXES_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xa4c423f47bfbd730,
+    source_hash: 0x9ce7b3b5fbecad59,
 };
 
 pub const BLUR_COLUMNS_F16: KernelEntry = KernelEntry {
@@ -105,7 +105,7 @@ pub const BLUR_COLUMNS_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xa02212660da9dca0,
+    source_hash: 0x65f04838e3b85743,
 };
 
 pub const BLUR_COLUMNS_F32: KernelEntry = KernelEntry {
@@ -130,7 +130,7 @@ pub const BLUR_COLUMNS_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x0c06446ec81faa4a,
+    source_hash: 0xedcba3fa7a3e303a,
 };
 
 pub const BLUR_ROWS_F16: KernelEntry = KernelEntry {
@@ -155,7 +155,7 @@ pub const BLUR_ROWS_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x679908ff916d8aa8,
+    source_hash: 0x949d48072e76951d,
 };
 
 pub const BLUR_ROWS_F32: KernelEntry = KernelEntry {
@@ -180,7 +180,7 @@ pub const BLUR_ROWS_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x8c12d8bb0addf059,
+    source_hash: 0xbefb89ef4ee70a43,
 };
 
 pub const BLUR_STAGED_F16: KernelEntry = KernelEntry {
@@ -205,7 +205,7 @@ pub const BLUR_STAGED_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x49958209a0316673,
+    source_hash: 0xd52ca9613beba1ec,
 };
 
 pub const BLUR_STAGED_F32: KernelEntry = KernelEntry {
@@ -230,7 +230,7 @@ pub const BLUR_STAGED_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x56ec235fa0317e8d,
+    source_hash: 0xabac3d950075072c,
 };
 
 pub const BLUR_TILED_F16: KernelEntry = KernelEntry {
@@ -255,7 +255,7 @@ pub const BLUR_TILED_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x9ecaadf070ca91c0,
+    source_hash: 0xd190f56eccbc605a,
 };
 
 pub const BLUR_TILED_F32: KernelEntry = KernelEntry {
@@ -280,7 +280,7 @@ pub const BLUR_TILED_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x68428a7ffba86025,
+    source_hash: 0x31bf913a8dcf1cfa,
 };
 
 pub const BLUR_TILED_SMALL_F16: KernelEntry = KernelEntry {
@@ -305,7 +305,7 @@ pub const BLUR_TILED_SMALL_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xd3da366e39362de7,
+    source_hash: 0x699f83d12708e35d,
 };
 
 pub const BLUR_TILED_SMALL_F32: KernelEntry = KernelEntry {
@@ -330,57 +330,207 @@ pub const BLUR_TILED_SMALL_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xa2b150fb7363f156,
+    source_hash: 0xeb969149e16c805c,
 };
 
-pub const BLUR_WIDE_F16: KernelEntry = KernelEntry {
-    name: "blur_wide_f16",
+pub const BLUR_WIDE_APPLY_F16: KernelEntry = KernelEntry {
+    name: "blur_wide_apply_f16",
     #[cfg(feature = "vulkan")]
-    entry: "wide::blur_wide_f16",
+    entry: "wide::blur_wide_apply_f16",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/blur/blur_wide_f16.spv.zst"),
+    spirv: include_bytes!("../../shaders/blur/blur_wide_apply_f16.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "wide_blur_wide_f16",
+    msl_entry: "wide_blur_wide_apply_f16",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/blur/blur_wide_f16.msl.zst"),
+    msl: include_bytes!("../../shaders/blur/blur_wide_apply_f16.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0, 1],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
-    push_bytes: 60,
-    workgroup: [64, 2, 1],
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 112,
+    workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x73505058d4e2ed95,
+    source_hash: 0x3c81b2a48ffa42b3,
 };
 
-pub const BLUR_WIDE_F32: KernelEntry = KernelEntry {
-    name: "blur_wide_f32",
+pub const BLUR_WIDE_APPLY_F32: KernelEntry = KernelEntry {
+    name: "blur_wide_apply_f32",
     #[cfg(feature = "vulkan")]
-    entry: "wide::blur_wide_f32",
+    entry: "wide::blur_wide_apply_f32",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/blur/blur_wide_f32.spv.zst"),
+    spirv: include_bytes!("../../shaders/blur/blur_wide_apply_f32.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "wide_blur_wide_f32",
+    msl_entry: "wide_blur_wide_apply_f32",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/blur/blur_wide_f32.msl.zst"),
+    msl: include_bytes!("../../shaders/blur/blur_wide_apply_f32.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0, 1],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
-    push_bytes: 60,
-    workgroup: [64, 2, 1],
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 112,
+    workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xa48207f82d9cdfc0,
+    source_hash: 0xf76163ec15adf690,
+};
+
+pub const BLUR_WIDE_SCAN_F16: KernelEntry = KernelEntry {
+    name: "blur_wide_scan_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "wide::blur_wide_scan_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_wide_scan_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "wide_blur_wide_scan_f16",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_wide_scan_f16.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[0],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 112,
+    workgroup: [64, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: true,
+    source_hash: 0x79d1482a2730c397,
+};
+
+pub const BLUR_WIDE_SCAN_F32: KernelEntry = KernelEntry {
+    name: "blur_wide_scan_f32",
+    #[cfg(feature = "vulkan")]
+    entry: "wide::blur_wide_scan_f32",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_wide_scan_f32.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "wide_blur_wide_scan_f32",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_wide_scan_f32.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[0],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 112,
+    workgroup: [64, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xc0bdd257e186a2bb,
+};
+
+pub const BLUR_WIDE_SUMMARY_F16: KernelEntry = KernelEntry {
+    name: "blur_wide_summary_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "wide::blur_wide_summary_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_wide_summary_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "wide_blur_wide_summary_f16",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_wide_summary_f16.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 112,
+    workgroup: [64, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: true,
+    source_hash: 0xc908fe1d00a7dfc5,
+};
+
+pub const BLUR_WIDE_SUMMARY_F32: KernelEntry = KernelEntry {
+    name: "blur_wide_summary_f32",
+    #[cfg(feature = "vulkan")]
+    entry: "wide::blur_wide_summary_f32",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_wide_summary_f32.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "wide_blur_wide_summary_f32",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_wide_summary_f32.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 112,
+    workgroup: [64, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x3ec93ab7f5a996e4,
+};
+
+pub const BLUR_WIDE_TRANSPOSE_F16: KernelEntry = KernelEntry {
+    name: "blur_wide_transpose_f16",
+    #[cfg(feature = "vulkan")]
+    entry: "wide::blur_wide_transpose_f16",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_wide_transpose_f16.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "wide_blur_wide_transpose_f16",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_wide_transpose_f16.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: true,
+    source_hash: 0xe8bf5be513f325a2,
+};
+
+pub const BLUR_WIDE_TRANSPOSE_F32: KernelEntry = KernelEntry {
+    name: "blur_wide_transpose_f32",
+    #[cfg(feature = "vulkan")]
+    entry: "wide::blur_wide_transpose_f32",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/blur/blur_wide_transpose_f32.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "wide_blur_wide_transpose_f32",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/blur/blur_wide_transpose_f32.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x6e547af56be18106,
 };
 
 pub const SMOOTH_F16: KernelEntry = KernelEntry {
@@ -405,7 +555,7 @@ pub const SMOOTH_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0x7c1f4d198351bb20,
+    source_hash: 0x40513a7599161db5,
 };
 
 pub const SMOOTH_F32: KernelEntry = KernelEntry {
@@ -430,7 +580,7 @@ pub const SMOOTH_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x098cf42fe047dc10,
+    source_hash: 0xaadab6da366d5da4,
 };
 
 pub const VERTICAL_121_F16: KernelEntry = KernelEntry {
@@ -455,7 +605,7 @@ pub const VERTICAL_121_F16: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: true,
-    source_hash: 0xb5e6de384d770a4d,
+    source_hash: 0x7ccbfdddc82b3903,
 };
 
 pub const VERTICAL_121_F32: KernelEntry = KernelEntry {
@@ -480,7 +630,7 @@ pub const VERTICAL_121_F32: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x34d0dd91713c7c3a,
+    source_hash: 0x78a7071d54729375,
 };
 
 pub const ALL: &[&KernelEntry] = &[
@@ -497,8 +647,14 @@ pub const ALL: &[&KernelEntry] = &[
     &BLUR_TILED_F32,
     &BLUR_TILED_SMALL_F16,
     &BLUR_TILED_SMALL_F32,
-    &BLUR_WIDE_F16,
-    &BLUR_WIDE_F32,
+    &BLUR_WIDE_APPLY_F16,
+    &BLUR_WIDE_APPLY_F32,
+    &BLUR_WIDE_SCAN_F16,
+    &BLUR_WIDE_SCAN_F32,
+    &BLUR_WIDE_SUMMARY_F16,
+    &BLUR_WIDE_SUMMARY_F32,
+    &BLUR_WIDE_TRANSPOSE_F16,
+    &BLUR_WIDE_TRANSPOSE_F32,
     &SMOOTH_F16,
     &SMOOTH_F32,
     &VERTICAL_121_F16,

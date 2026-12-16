@@ -98,16 +98,20 @@ pub fn bilateral(
         cutoff,
         peak: settings.peak,
     };
-    let bindings = [
-        planes.input.range(),
-        planes.reference.range(),
-        planes.output.range(),
-    ];
+    let input_range = planes.input.range();
+    let reference_range = planes.reference.range();
+    let self_guided = u32::from(
+        input_range.buffer.id() == reference_range.buffer.id()
+            && input_range.offset == reference_range.offset
+            && input_range.bytes == reference_range.bytes,
+    );
+    let spec = [self_guided];
+    let bindings = [input_range, reference_range, planes.output.range()];
 
     launch_2d(
         client,
         &blur_shaders::BILATERAL,
-        &[],
+        &spec,
         &push,
         &bindings,
         width,

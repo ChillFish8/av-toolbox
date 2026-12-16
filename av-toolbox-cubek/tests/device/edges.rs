@@ -95,7 +95,7 @@ fn every_operator_matches_the_reference_with_open_limits() {
     let operators = [Operator::Prewitt, Operator::Sobel, Operator::Kirsch];
 
     for operator in operators {
-        for (width, height) in [(37, 23), (1, 5), (5, 1), (2, 2)] {
+        for (width, height) in [(37, 23), (17, 17), (33, 19), (1, 5), (5, 1), (2, 2)] {
             let input = busy(width, height);
             let limits = open_limits();
             let operation = Operation::Edges(operator, limits);

@@ -30,7 +30,7 @@ pub const ADD_CAPPED_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xc9c91c491b05c786,
+    source_hash: 0xe011472816a782f9,
 };
 
 pub const BINARIZE_KERNEL: KernelEntry = KernelEntry {
@@ -55,7 +55,7 @@ pub const BINARIZE_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x414629d0f09abd1a,
+    source_hash: 0x3829a11e2750e032,
 };
 
 pub const EDGES_KERNEL: KernelEntry = KernelEntry {
@@ -75,12 +75,12 @@ pub const EDGES_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[0],
     bindings: &[0, 1],
     writable_bindings: 0x00000002,
-    push_bytes: 32,
-    workgroup: [256, 1, 1],
+    push_bytes: 24,
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xf1c093847c30418e,
+    source_hash: 0xa34195f5dafa3197,
 };
 
 pub const HYSTERESIS_APPLY_KEPT: KernelEntry = KernelEntry {
@@ -855,7 +855,7 @@ pub const SOBEL_GRADIENTS: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x9aea7b93e6f56fef,
+    source_hash: 0x8951cb41a9f90102,
 };
 
 pub const ALL: &[&KernelEntry] = &[

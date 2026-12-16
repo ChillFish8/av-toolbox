@@ -95,3 +95,45 @@ fn a_flat_plane_stays_flat_on_the_device() {
         assert!((sample - value).abs() < 1e-4, "{sample} was not {value}");
     }
 }
+
+#[test]
+fn self_guided_bilateral_matches_guided_and_reference() {
+    let backend = backend();
+    let client = backend.client();
+
+    for (width, height) in [(37, 23), (17, 17), (33, 19)] {
+        let input = busy(width, height);
+        let bytes = size_of_val(input.as_slice());
+        let input_buf = upload_f32(client, &input);
+        let reference_buf = upload_f32(client, &input);
+        let self_output = empty(client, bytes);
+        let guided_output = empty(client, bytes);
+
+        let settings = BilateralSettings {
+            sigma_s: 5.0,
+            sigma_r: 0.02,
+            peak: 255.0,
+        };
+
+        let self_planes = BilateralPlanes {
+            input: plane(&input_buf, width, height),
+            reference: plane(&input_buf, width, height),
+            output: plane(&self_output, width, height),
+        };
+        bilateral(client, self_planes, settings).expect("self-guided bilateral should dispatch");
+
+        let guided_planes = BilateralPlanes {
+            input: plane(&input_buf, width, height),
+            reference: plane(&reference_buf, width, height),
+            output: plane(&guided_output, width, height),
+        };
+        bilateral(client, guided_planes, settings).expect("guided bilateral should dispatch");
+
+        let self_actual = read_f32(client, &self_output);
+        let guided_actual = read_f32(client, &guided_output);
+        let expected = reference_bilateral(&input, &input, width, height, settings);
+
+        assert_eq!(self_actual, guided_actual);
+        assert_close(&self_actual, &expected, 5e-4);
+    }
+}

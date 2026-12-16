@@ -579,3 +579,27 @@ fn odd_sizes_match_across_small_tiled_large_tiled_and_staged_radii() {
         }
     }
 }
+
+#[test]
+fn wide_blur_matches_across_sigmas_edges_storages_and_odd_sizes() {
+    let sizes = [(17, 17), (65, 63), (1, 19), (19, 1)];
+    let sigmas = [16.0f32, 50.0, 200.0, 350.0];
+
+    for (width, height) in sizes {
+        let input = seeded_plane(width, height);
+
+        for sigma in sigmas {
+            let radius = radius_for(sigma);
+            let weights = gaussian_weights(sigma, radius);
+
+            for edge in [Edge::Clamp, Edge::Reflect] {
+                let expected = reference_blur_with_edge(&input, width, height, &weights, edge);
+
+                for (storage, tolerance) in [(Storage::F32, 1e-3), (Storage::F16, 2e-3)] {
+                    let blurred = run_blur(&input, width, height, sigma, radius, edge, storage);
+                    assert_close(&blurred, &expected, tolerance);
+                }
+            }
+        }
+    }
+}

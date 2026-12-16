@@ -1,19 +1,13 @@
-use av_toolbox_gpu::{GpuClient, GpuError};
+use av_toolbox_gpu::{BufferRange, GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use super::lines::both_pass_workgroups;
-use super::{BlurPlanes, MAX_SHARED_BYTES, MAX_WORKGROUPS_PER_AXIS, Storage};
+use super::{BlurPlanes, Gaussian, MAX_WORKGROUPS_PER_AXIS, Storage};
 use crate::Edge;
 use crate::dispatch::launch_groups;
 use crate::shaders::blur as blur_shaders;
 
-const LANES: u32 = 64;
-const SEGMENT: u32 = 32;
-const BATCH: u32 = 16;
-const STRIDE: u32 = LANES + 1;
-
-const _: () = assert!(SEGMENT.is_multiple_of(BATCH));
-const _: () = assert!(2 * SEGMENT * STRIDE * size_of::<f32>() as u32 <= MAX_SHARED_BYTES);
+const BLOCK_ROWS: u32 = 64;
+const TRANSPOSE_TILE: u32 = 16;
 
 /// Deriche's fit of a gaussian as two damped waves, each `(cosine, sine, decay, frequency)`.
 const WAVES: [(f64, f64, f64, f64); 2] = [(1.680, 3.735, 1.783, 0.6318), (-0.6803, -0.2598, 1.723, 1.997)];
@@ -23,14 +17,30 @@ const WARM_UP_SIGMAS: f32 = 6.0;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct WidePush {
+struct TransposePush {
     width: u32,
     height: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct WideBlockPush {
+    width: u32,
+    height: u32,
+    num_blocks: u32,
     warm_up: u32,
     first_pole_re: f32,
     first_pole_im: f32,
     second_pole_re: f32,
     second_pole_im: f32,
+    first_pow_b_re: f32,
+    first_pow_b_im: f32,
+    second_pow_b_re: f32,
+    second_pow_b_im: f32,
+    first_pow_tail_re: f32,
+    first_pow_tail_im: f32,
+    second_pow_tail_re: f32,
+    second_pow_tail_im: f32,
     first_ahead_re: f32,
     first_ahead_im: f32,
     second_ahead_re: f32,
@@ -39,6 +49,10 @@ struct WidePush {
     first_behind_im: f32,
     second_behind_re: f32,
     second_behind_im: f32,
+    clamp_gain_1_re: f32,
+    clamp_gain_1_im: f32,
+    clamp_gain_2_re: f32,
+    clamp_gain_2_im: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +62,20 @@ struct HostComplex {
 }
 
 impl HostComplex {
+    fn one() -> Self {
+        Self {
+            real: 1.0,
+            imaginary: 0.0,
+        }
+    }
+
+    fn subtract(self, other: Self) -> Self {
+        Self {
+            real: self.real - other.real,
+            imaginary: self.imaginary - other.imaginary,
+        }
+    }
+
     fn multiply(self, other: Self) -> Self {
         Self {
             real: self.real * other.real - self.imaginary * other.imaginary,
@@ -64,6 +92,24 @@ impl HostComplex {
         }
     }
 
+    fn pow_u32(self, mut exponent: u32) -> Self {
+        let mut result = Self::one();
+        let mut base = self;
+
+        while exponent > 0 {
+            if (exponent & 1) != 0 {
+                result = result.multiply(base);
+            }
+
+            exponent >>= 1;
+            if exponent > 0 {
+                base = base.multiply(base);
+            }
+        }
+
+        result
+    }
+
     fn rounded(self) -> Self {
         let real = self.real as f32;
         let imaginary = self.imaginary as f32;
@@ -75,12 +121,9 @@ impl HostComplex {
     }
 }
 
-fn build_push(width: u32, height: u32, warm_up: u32, sigma: f32) -> WidePush {
+fn build_push(width: u32, height: u32, warm_up: u32, sigma: f32) -> WideBlockPush {
     let sigma = f64::from(sigma);
-    let one = HostComplex {
-        real: 1.0,
-        imaginary: 0.0,
-    };
+    let one = HostComplex::one();
 
     let mut poles = [one; 2];
     let mut weights = [one; 2];
@@ -120,14 +163,37 @@ fn build_push(width: u32, height: u32, warm_up: u32, sigma: f32) -> WidePush {
     let first_behind = ahead[0].multiply(poles[0]);
     let second_behind = ahead[1].multiply(poles[1]);
 
-    WidePush {
+    let num_blocks = height.div_ceil(BLOCK_ROWS);
+    let len_tail = height - (num_blocks - 1) * BLOCK_ROWS;
+    let first_pow_b = poles[0].pow_u32(BLOCK_ROWS);
+    let second_pow_b = poles[1].pow_u32(BLOCK_ROWS);
+    let first_pow_tail = poles[0].pow_u32(len_tail);
+    let second_pow_tail = poles[1].pow_u32(len_tail);
+
+    let clamp_gain_1 = one
+        .subtract(poles[0].pow_u32(warm_up))
+        .divide(one.subtract(poles[0]));
+    let clamp_gain_2 = one
+        .subtract(poles[1].pow_u32(warm_up))
+        .divide(one.subtract(poles[1]));
+
+    WideBlockPush {
         width,
         height,
+        num_blocks,
         warm_up,
         first_pole_re: poles[0].real as f32,
         first_pole_im: poles[0].imaginary as f32,
         second_pole_re: poles[1].real as f32,
         second_pole_im: poles[1].imaginary as f32,
+        first_pow_b_re: first_pow_b.real as f32,
+        first_pow_b_im: first_pow_b.imaginary as f32,
+        second_pow_b_re: second_pow_b.real as f32,
+        second_pow_b_im: second_pow_b.imaginary as f32,
+        first_pow_tail_re: first_pow_tail.real as f32,
+        first_pow_tail_im: first_pow_tail.imaginary as f32,
+        second_pow_tail_re: second_pow_tail.real as f32,
+        second_pow_tail_im: second_pow_tail.imaginary as f32,
         first_ahead_re: ahead[0].real as f32,
         first_ahead_im: ahead[0].imaginary as f32,
         second_ahead_re: ahead[1].real as f32,
@@ -136,63 +202,155 @@ fn build_push(width: u32, height: u32, warm_up: u32, sigma: f32) -> WidePush {
         first_behind_im: first_behind.imaginary as f32,
         second_behind_re: second_behind.real as f32,
         second_behind_im: second_behind.imaginary as f32,
+        clamp_gain_1_re: clamp_gain_1.real as f32,
+        clamp_gain_1_im: clamp_gain_1.imaginary as f32,
+        clamp_gain_2_re: clamp_gain_2.real as f32,
+        clamp_gain_2_im: clamp_gain_2.imaginary as f32,
     }
 }
 
-fn pass_workgroups(line_length: u32, line_count: u32) -> Option<[u32; 3]> {
-    let blocks = line_count.div_ceil(LANES);
-    let segments = line_length.div_ceil(SEGMENT);
-    if blocks > MAX_WORKGROUPS_PER_AXIS || segments > MAX_WORKGROUPS_PER_AXIS {
-        return None;
-    }
+/// Whether a `width` by `height` plane fits the wide blur's transpose and block grids.
+pub(super) fn wide_fits(width: u32, height: u32) -> bool {
+    let groups_x = width.div_ceil(TRANSPOSE_TILE);
+    let groups_y = height.div_ceil(TRANSPOSE_TILE);
 
-    Some([blocks, segments, 1])
+    groups_x <= MAX_WORKGROUPS_PER_AXIS && groups_y <= MAX_WORKGROUPS_PER_AXIS
 }
 
-/// The workgroups both passes over a `width` by `height` plane take.
-///
-/// It is `None` when either pass needs more workgroups along an axis than every device allows.
-pub(super) fn wide_workgroups(width: u32, height: u32) -> Option<([u32; 3], [u32; 3])> {
-    both_pass_workgroups(width, height, pass_workgroups)
+fn launch_transpose(
+    client: &GpuClient,
+    input: BufferRange<'_>,
+    output: BufferRange<'_>,
+    width: u32,
+    height: u32,
+    storage: Storage,
+) -> Result<(), GpuError> {
+    let kernel = match storage {
+        Storage::F32 => &blur_shaders::BLUR_WIDE_TRANSPOSE_F32,
+        Storage::F16 => &blur_shaders::BLUR_WIDE_TRANSPOSE_F16,
+    };
+    let push = TransposePush { width, height };
+    let groups = [width.div_ceil(TRANSPOSE_TILE), height.div_ceil(TRANSPOSE_TILE), 1];
+    let bindings = [input, output];
+
+    launch_groups(client, kernel, &[], &push, &bindings, groups)
 }
 
-/// Blurs `planes.input` across into `planes.scratch`, then down into `planes.output`.
-///
-/// Each pass runs Deriche's recursive gaussian along every line, extended past its ends as `edge`
-/// says. Its cost grows with `sigma` through each segment's warm-up. It panics when the plane needs
-/// more workgroups than [wide_workgroups](crate::blur::wide::wide_workgroups) allows.
+#[expect(clippy::too_many_arguments, reason = "internal wide blur pass dispatcher")]
+fn launch_column_axis(
+    client: &GpuClient,
+    input: BufferRange<'_>,
+    output: BufferRange<'_>,
+    block_states: BufferRange<'_>,
+    width: u32,
+    height: u32,
+    sigma: f32,
+    edge: Edge,
+    storage: Storage,
+) -> Result<(), GpuError> {
+    let warm_up = ((WARM_UP_SIGMAS * sigma).ceil() as u32).max(1);
+    let push = build_push(width, height, warm_up, sigma);
+    let col_groups = width.div_ceil(BLOCK_ROWS);
+    let block_groups = [col_groups, push.num_blocks, 1];
+    let scan_groups = [col_groups, 1, 1];
+    let clamp = [edge.as_spec()];
+
+    let (summary_kernel, scan_kernel, apply_kernel) = match storage {
+        Storage::F32 => (
+            &blur_shaders::BLUR_WIDE_SUMMARY_F32,
+            &blur_shaders::BLUR_WIDE_SCAN_F32,
+            &blur_shaders::BLUR_WIDE_APPLY_F32,
+        ),
+        Storage::F16 => (
+            &blur_shaders::BLUR_WIDE_SUMMARY_F16,
+            &blur_shaders::BLUR_WIDE_SCAN_F16,
+            &blur_shaders::BLUR_WIDE_APPLY_F16,
+        ),
+    };
+
+    let summary_bindings = [input, block_states];
+    launch_groups(
+        client,
+        summary_kernel,
+        &[],
+        &push,
+        &summary_bindings,
+        block_groups,
+    )?;
+
+    let scan_bindings = [input, block_states];
+    launch_groups(client, scan_kernel, &clamp, &push, &scan_bindings, scan_groups)?;
+
+    let apply_bindings = [input, block_states, output];
+    launch_groups(client, apply_kernel, &[], &push, &apply_bindings, block_groups)
+}
+
+/// Blurs `planes.input` into `planes.output` using coalesced transposes and a 3-pass
+/// block-parallel Deriche scan along columns.
 pub(super) fn blur_wide(
     client: &GpuClient,
+    gaussian: &Gaussian,
     planes: BlurPlanes<'_>,
-    sigma: f32,
     edge: Edge,
     storage: Storage,
 ) -> Result<(), GpuError> {
     let width = planes.output.width();
     let height = planes.output.height();
-    let groups = wide_workgroups(width, height);
-    let (row_groups, column_groups) = groups.expect("the plane should fit the wide blur's workgroup count");
-    let reach = (WARM_UP_SIGMAS * sigma).ceil() as u32;
-    let warm_up = reach.div_ceil(BATCH) * BATCH;
-    let push = build_push(width, height, warm_up, sigma);
-    let clamp = edge.as_spec();
-    let kernel = match storage {
-        Storage::F32 => &blur_shaders::BLUR_WIDE_F32,
-        Storage::F16 => &blur_shaders::BLUR_WIDE_F16,
+    assert!(
+        wide_fits(width, height),
+        "the plane should fit the wide blur's workgroup count"
+    );
+
+    let row_pass_entries = width.div_ceil(BLOCK_ROWS) as u64 * height as u64;
+    let col_pass_entries = height.div_ceil(BLOCK_ROWS) as u64 * width as u64;
+    let max_entries = row_pass_entries.max(col_pass_entries);
+    let required_bytes = max_entries * 2 * size_of::<[f32; 4]>() as u64;
+
+    let mut state_slot = gaussian
+        .block_states
+        .lock()
+        .expect("wide blur state lock should not be poisoned");
+    let needs_alloc = match state_slot.as_ref() {
+        Some(existing) => existing.bytes() < required_bytes,
+        None => true,
     };
+    if needs_alloc {
+        let allocated = client.alloc(required_bytes)?;
+        *state_slot = Some(allocated);
+    }
 
-    let row_spec = [1, clamp];
-    let row_bindings = [planes.input.range(), planes.scratch.range()];
-    launch_groups(client, kernel, &row_spec, &push, &row_bindings, row_groups)?;
+    let block_states = state_slot
+        .as_ref()
+        .expect("wide blur state buffer was just ensured")
+        .whole();
 
-    let column_spec = [0, clamp];
-    let column_bindings = [planes.scratch.range(), planes.output.range()];
-    launch_groups(
+    let input = planes.input.range();
+    let scratch = planes.scratch.range();
+    let output = planes.output.range();
+
+    launch_transpose(client, input, scratch, width, height, storage)?;
+    launch_column_axis(
         client,
-        kernel,
-        &column_spec,
-        &push,
-        &column_bindings,
-        column_groups,
+        scratch,
+        output,
+        block_states,
+        height,
+        width,
+        gaussian.sigma,
+        edge,
+        storage,
+    )?;
+
+    launch_transpose(client, output, scratch, height, width, storage)?;
+    launch_column_axis(
+        client,
+        scratch,
+        output,
+        block_states,
+        width,
+        height,
+        gaussian.sigma,
+        edge,
+        storage,
     )
 }

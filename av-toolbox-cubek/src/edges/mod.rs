@@ -4,7 +4,7 @@ mod tests;
 use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
-use crate::dispatch::{launch_groups, row_stride_1d};
+use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
 use crate::neighbourhood::NeighbourPlanes;
 use crate::shaders::analysis as analysis_shaders;
 use crate::{DevicePlane, assert_plane, reflect};
@@ -55,8 +55,6 @@ impl EdgeLimits {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct EdgesPush {
-    samples: u32,
-    row_stride: u32,
     width: u32,
     height: u32,
     multi: f32,
@@ -129,13 +127,8 @@ pub fn edges(
     assert_plane(&planes.input, width, height, "edges input");
     assert_plane(&planes.output, width, height, "edges output");
 
-    let samples = planes.output.samples();
     let kernel = &analysis_shaders::EDGES_KERNEL;
-    let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_stride_1d(samples, kernel.workgroup[0], max_workgroups);
     let push = EdgesPush {
-        samples: samples as u32,
-        row_stride,
         width,
         height,
         multi: limits.multi,
@@ -146,7 +139,7 @@ pub fn edges(
     let spec = [operator.code()];
     let bindings = [planes.input.range(), planes.output.range()];
 
-    launch_groups(client, kernel, &spec, &push, &bindings, groups)
+    launch_2d(client, kernel, &spec, &push, &bindings, width, height)
 }
 
 /// Writes `peak` where a sample is at least `threshold`, otherwise 0.
