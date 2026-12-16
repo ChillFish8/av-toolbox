@@ -2,7 +2,6 @@ use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use super::FieldPass;
-use crate::aa::row_groups;
 use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::shaders::aa::{EEDI3_BACKTRACK_KERNEL, EEDI3_INTERPOLATE_KERNEL};
 
@@ -30,7 +29,11 @@ struct InterpolatePush {
 
 pub(super) fn backtrack(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuError> {
     let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_groups(pass.rows, max_workgroups);
+    let (groups, row_stride) = row_stride_1d(
+        pass.rows as usize,
+        EEDI3_BACKTRACK_KERNEL.workgroup[0],
+        max_workgroups,
+    );
     let masked = u32::from(pass.mclip.is_some());
     let push = BacktrackPush {
         rows: pass.rows,

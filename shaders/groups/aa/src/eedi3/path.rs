@@ -1,3 +1,4 @@
+use av_toolbox_shader_common::subgroup::subgroup_shuffle_f32;
 use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::spirv;
@@ -9,6 +10,7 @@ use super::{
     EEDI3_MAX_MDIS,
     TO_ZERO_CODE,
     plane_row,
+    reflect,
     row_start,
     sample_at,
 };
@@ -21,6 +23,15 @@ const MAX_WINDOW: usize = 7;
 const MAX_DELAYS: usize = BANDS as usize * MAX_WINDOW;
 const PATH_HALF: usize = (2 * EEDI3_MAX_MDIS + 1) as usize;
 const PATH_COSTS_LEN: usize = 2 * PATH_HALF;
+const TILED_THREADS: u32 = 64;
+const TILED_PATH_HALF: usize = TILED_THREADS as usize;
+const TILED_PATH_COSTS_LEN: usize = 2 * TILED_PATH_HALF;
+const RING_LEN: usize = 256;
+const RING_MASK: u32 = (RING_LEN - 1) as u32;
+const SHARED_ROWS_LEN: usize = 4 * RING_LEN;
+const PRELOAD_START: i32 = -65;
+const PRELOAD_COUNT: u32 = 194;
+const REFILL_OFFSET: i32 = 65;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -174,9 +185,61 @@ fn connection_cost(
     cost_of(bands, difference, direction, weights)
 }
 
+#[inline(always)]
+fn load_row_column(
+    input: &[f32],
+    rows: &KeptRows,
+    width: u32,
+    column: i32,
+    shared_rows: &mut [i32; SHARED_ROWS_LEN],
+) {
+    let inside = reflect(column, width);
+    let slot = (column as u32 & RING_MASK) as usize;
+    let far_above = unsafe { *input.index_unchecked((rows.far_above + inside) as usize) as i32 };
+    let above = unsafe { *input.index_unchecked((rows.above + inside) as usize) as i32 };
+    let below = unsafe { *input.index_unchecked((rows.below + inside) as usize) as i32 };
+    let far_below = unsafe { *input.index_unchecked((rows.far_below + inside) as usize) as i32 };
+
+    unsafe {
+        *shared_rows.index_unchecked_mut(slot) = far_above;
+        *shared_rows.index_unchecked_mut(RING_LEN + slot) = above;
+        *shared_rows.index_unchecked_mut(2 * RING_LEN + slot) = below;
+        *shared_rows.index_unchecked_mut(3 * RING_LEN + slot) = far_below;
+    }
+}
+
+#[inline(always)]
+fn column_difference_lds(shared_rows: &[i32; SHARED_ROWS_LEN], upper: i32, lower: i32) -> i32 {
+    let upper_slot = (upper as u32 & RING_MASK) as usize;
+    let lower_slot = (lower as u32 & RING_MASK) as usize;
+    let far_above = unsafe { *shared_rows.index_unchecked(upper_slot) };
+    let above_upper = unsafe { *shared_rows.index_unchecked(RING_LEN + upper_slot) };
+    let below_upper = unsafe { *shared_rows.index_unchecked(2 * RING_LEN + upper_slot) };
+    let above_lower = unsafe { *shared_rows.index_unchecked(RING_LEN + lower_slot) };
+    let below_lower = unsafe { *shared_rows.index_unchecked(2 * RING_LEN + lower_slot) };
+    let far_below = unsafe { *shared_rows.index_unchecked(3 * RING_LEN + lower_slot) };
+
+    (far_above - above_lower).abs() + (above_upper - below_lower).abs() + (below_upper - far_below).abs()
+}
+
+#[inline(always)]
+fn vertical_difference_lds(shared_rows: &[i32; SHARED_ROWS_LEN], column: i32, direction: i32) -> i32 {
+    let upper_slot = ((column + direction) as u32 & RING_MASK) as usize;
+    let lower_slot = ((column - direction) as u32 & RING_MASK) as usize;
+    let centre_slot = (column as u32 & RING_MASK) as usize;
+    let above = unsafe { *shared_rows.index_unchecked(RING_LEN + upper_slot) };
+    let below = unsafe { *shared_rows.index_unchecked(2 * RING_LEN + lower_slot) };
+    let average = (above + below + 1) >> 1;
+    let straight_above = unsafe { *shared_rows.index_unchecked(RING_LEN + centre_slot) };
+    let straight_below = unsafe { *shared_rows.index_unchecked(2 * RING_LEN + centre_slot) };
+
+    (straight_above - average).abs() + (straight_below - average).abs()
+}
+
 struct BandSums {
     delays: [i32; MAX_DELAYS],
     sums: [i32; BANDS as usize],
+    head: u32,
 }
 
 impl BandSums {
@@ -185,12 +248,15 @@ impl BandSums {
         Self {
             delays: [0; MAX_DELAYS],
             sums: [0; BANDS as usize],
+            head: 0,
         }
     }
 
     #[inline(always)]
     fn fill(&mut self, input: &[f32], rows: &KeptRows, width: u32, column: i32, direction: i32, nrad: u32) {
         let window = 2 * nrad + 1;
+        self.head = 0;
+
         let mut band = 0u32;
         while band < BANDS {
             let centre = column + band as i32 * direction;
@@ -218,30 +284,76 @@ impl BandSums {
     #[inline(always)]
     fn slide(&mut self, input: &[f32], rows: &KeptRows, width: u32, column: i32, direction: i32, nrad: u32) {
         let window = 2 * nrad + 1;
+        let head = self.head;
+
         let mut band = 0u32;
         while band < BANDS {
-            let start = band * window;
+            let slot = (band * window + head) as usize;
             let upper = column + band as i32 * direction + nrad as i32;
             let lower = upper - 2 * direction;
             let entering = column_difference(input, rows, width, upper, lower);
-            let leaving = unsafe { *self.delays.index_unchecked(start as usize) };
-
-            let mut step = 0u32;
-            while step + 1 < window {
-                let slot = (start + step) as usize;
-                let next_val = unsafe { *self.delays.index_unchecked(slot + 1) };
-                unsafe {
-                    *self.delays.index_unchecked_mut(slot) = next_val;
-                }
-                step += 1;
-            }
+            let leaving = unsafe { *self.delays.index_unchecked(slot) };
 
             unsafe {
-                *self.delays.index_unchecked_mut((start + window - 1) as usize) = entering;
+                *self.delays.index_unchecked_mut(slot) = entering;
                 *self.sums.index_unchecked_mut(band as usize) += entering - leaving;
             }
             band += 1;
         }
+
+        self.head = if head + 1 == window { 0 } else { head + 1 };
+    }
+
+    #[inline(always)]
+    fn fill_lds(&mut self, shared_rows: &[i32; SHARED_ROWS_LEN], column: i32, direction: i32, nrad: u32) {
+        let window = 2 * nrad + 1;
+        self.head = 0;
+
+        let mut band = 0u32;
+        while band < BANDS {
+            let centre = column + band as i32 * direction;
+            let mut total = 0i32;
+
+            let mut step = 0u32;
+            while step < window {
+                let upper = centre + step as i32 - nrad as i32;
+                let lower = upper - 2 * direction;
+                let difference = column_difference_lds(shared_rows, upper, lower);
+                unsafe {
+                    *self.delays.index_unchecked_mut((band * window + step) as usize) = difference;
+                }
+                total += difference;
+                step += 1;
+            }
+
+            unsafe {
+                *self.sums.index_unchecked_mut(band as usize) = total;
+            }
+            band += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn slide_lds(&mut self, shared_rows: &[i32; SHARED_ROWS_LEN], column: i32, direction: i32, nrad: u32) {
+        let window = 2 * nrad + 1;
+        let head = self.head;
+
+        let mut band = 0u32;
+        while band < BANDS {
+            let slot = (band * window + head) as usize;
+            let upper = column + band as i32 * direction + nrad as i32;
+            let lower = upper - 2 * direction;
+            let entering = column_difference_lds(shared_rows, upper, lower);
+            let leaving = unsafe { *self.delays.index_unchecked(slot) };
+
+            unsafe {
+                *self.delays.index_unchecked_mut(slot) = entering;
+                *self.sums.index_unchecked_mut(band as usize) += entering - leaving;
+            }
+            band += 1;
+        }
+
+        self.head = if head + 1 == window { 0 } else { head + 1 };
     }
 
     #[inline(always)]
@@ -492,4 +604,304 @@ pub fn eedi3_path_kernel(
         workgroup_memory_barrier_with_group_sync();
         column += 1;
     }
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared 64-lane path search helper binds workgroup state and buffers"
+)]
+fn path_search_64<const USE_SUBGROUP: bool, const COSTS_LEN: usize>(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &PathPush,
+    masked_flag: u32,
+    input: &[f32],
+    mclip: &[f32],
+    lenders: &mut [i32],
+    backpointers: &mut [u32],
+    shared_rows: &mut [i32; SHARED_ROWS_LEN],
+    path_costs: &mut [f32; COSTS_LEN],
+) {
+    let field_row = wg_id.y * push.row_stride + wg_id.x;
+    if field_row >= push.rows {
+        return;
+    }
+
+    let masked = masked_flag != 0;
+    let lane = lid.x;
+    let span = 2 * push.mdis + 1;
+    let lane_valid = lane < span;
+    let direction = lane as i32 - push.mdis as i32;
+    let word_start = (field_row * span + lane) * push.groups;
+    let row = plane_row(field_row, push.first_rebuilt);
+    let kept = KeptRows::new(row, push.width, push.height);
+    let shape = RowShape {
+        width: push.width,
+        height: push.height,
+        first_rebuilt: push.first_rebuilt,
+    };
+    let weights = CostWeights {
+        alpha3: push.alpha3,
+        beta: push.beta,
+        vertical: push.vertical,
+    };
+
+    let mut preload = lane;
+    while preload < PRELOAD_COUNT {
+        let preload_column = PRELOAD_START + preload as i32;
+        load_row_column(input, &kept, push.width, preload_column, shared_rows);
+        preload += TILED_THREADS;
+    }
+    workgroup_memory_barrier_with_group_sync();
+
+    let mask_start = row * push.width;
+    let leaving_distance = push.mdis as i32 + 1;
+    let mut window = if lane_valid {
+        ActiveWindow::new(mclip, mask_start, 0, push.mdis, push.width, masked)
+    } else {
+        ActiveWindow::new(mclip, mask_start, 0, 0, push.width, false)
+    };
+
+    let mut band_sums = BandSums::new();
+    let mut warm = false;
+
+    let active_start = 3 * push.rows + field_row * push.active_words;
+    let mut active_word = 0i32;
+
+    let mut word = 0u32;
+    let mut previous_code = TO_ZERO_CODE;
+    let mut prev_path_cost = 0.0f32;
+
+    let mut column = 0u32;
+    while column < push.width {
+        if column > 0 && (column & 63) == 0 {
+            let refill_column = column as i32 + REFILL_OFFSET + lane as i32;
+            load_row_column(input, &kept, push.width, refill_column, shared_rows);
+            workgroup_memory_barrier_with_group_sync();
+        }
+
+        let left_lane = if lane > 0 { lane - 1 } else { 0 };
+        let left_prev = if USE_SUBGROUP {
+            subgroup_shuffle_f32(prev_path_cost, left_lane)
+        } else {
+            0.0
+        };
+        let right_prev = if USE_SUBGROUP {
+            subgroup_shuffle_f32(prev_path_cost, (lane + 1).min(TILED_THREADS - 1))
+        } else {
+            0.0
+        };
+
+        if lane_valid {
+            let widest = reach(column, push.width, push.mdis);
+            let current = (column % 2) as usize * TILED_PATH_HALF;
+            let previous = TILED_PATH_HALF - current;
+            let inside = direction.abs() <= widest;
+            let signed_column = column as i32;
+            let entering = signed_column + push.mdis as i32;
+            let leaving = signed_column - leaving_distance;
+            let active = window.slide(mclip, mask_start, entering, leaving, push.width, masked);
+
+            if masked {
+                let bit = column % ACTIVE_PER_WORD;
+                if active {
+                    active_word |= 1i32 << bit;
+                }
+
+                let word_full = bit == ACTIVE_PER_WORD - 1;
+                if lane == 0 && (word_full || column + 1 == push.width) {
+                    let index = (active_start + column / ACTIVE_PER_WORD) as usize;
+                    unsafe {
+                        *lenders.index_unchecked_mut(index) = active_word;
+                    }
+                }
+
+                if word_full {
+                    active_word = 0;
+                }
+            }
+
+            let mut path_cost = 0.0f32;
+            let mut code = TO_ZERO_CODE;
+            if active && inside {
+                if warm {
+                    band_sums.slide_lds(shared_rows, signed_column, direction, push.nrad);
+                } else {
+                    band_sums.fill_lds(shared_rows, signed_column, direction, push.nrad);
+                }
+
+                warm = true;
+
+                let bands = band_sums.total(signed_column, direction, push.width);
+                let difference = vertical_difference_lds(shared_rows, signed_column, direction);
+                let cost = cost_of(bands, difference, direction, &weights);
+
+                if column == 0 {
+                    path_cost = cost;
+                } else {
+                    let previous_widest = reach(column - 1, push.width, push.mdis);
+                    let mut best = 0.0f32;
+                    let mut chosen = direction;
+                    let mut found = false;
+
+                    if direction > -previous_widest {
+                        let candidate_base = if USE_SUBGROUP {
+                            left_prev
+                        } else {
+                            unsafe { *path_costs.index_unchecked(previous + lane as usize - 1) }
+                        };
+                        best = candidate_base + push.gamma;
+                        chosen = direction - 1;
+                        found = true;
+                    }
+
+                    if direction.abs() <= previous_widest {
+                        let candidate = if USE_SUBGROUP {
+                            prev_path_cost
+                        } else {
+                            unsafe { *path_costs.index_unchecked(previous + lane as usize) }
+                        };
+                        if !found || candidate < best {
+                            best = candidate;
+                            chosen = direction;
+                            found = true;
+                        }
+                    }
+
+                    if direction < previous_widest {
+                        let candidate_base = if USE_SUBGROUP {
+                            right_prev
+                        } else {
+                            unsafe { *path_costs.index_unchecked(previous + lane as usize + 1) }
+                        };
+                        let candidate = candidate_base + push.gamma;
+                        if !found || candidate < best {
+                            best = candidate;
+                            chosen = direction + 1;
+                        }
+                    }
+
+                    path_cost = best + cost;
+                    code = (chosen - direction + 1) as u32;
+                }
+            } else {
+                warm = false;
+            }
+
+            if masked {
+                let lent_slot = push.rows + 2 * field_row;
+
+                if !active && column == 0 {
+                    if direction == 0 {
+                        path_cost = lent_cost(input, lenders, lent_slot, &shape, 0, 0, &weights, push.nrad);
+                    }
+                } else if !active && column == 1 {
+                    if inside {
+                        let slot = lent_slot + 1;
+                        path_cost =
+                            lent_cost(input, lenders, slot, &shape, 1, direction, &weights, push.nrad);
+                    }
+                } else if !active {
+                    path_cost = if USE_SUBGROUP {
+                        prev_path_cost
+                    } else {
+                        unsafe { *path_costs.index_unchecked(previous + lane as usize) }
+                    };
+                    code = copied_code(previous_code, column, push.width, direction, push.mdis);
+                }
+            }
+
+            if USE_SUBGROUP {
+                prev_path_cost = path_cost;
+            } else {
+                unsafe {
+                    *path_costs.index_unchecked_mut(current + lane as usize) = path_cost;
+                }
+            }
+
+            if column >= 1 {
+                let back_column = column - 1;
+                let shift = (back_column % BACKPOINTERS_PER_WORD) * 2;
+                word |= code << shift;
+                previous_code = code;
+
+                let word_full = back_column % BACKPOINTERS_PER_WORD == BACKPOINTERS_PER_WORD - 1;
+                if word_full || back_column + 2 == push.width {
+                    let index = (word_start + back_column / BACKPOINTERS_PER_WORD) as usize;
+                    unsafe {
+                        *backpointers.index_unchecked_mut(index) = word;
+                    }
+                    word = 0;
+                }
+            }
+        }
+
+        if !USE_SUBGROUP {
+            workgroup_memory_barrier_with_group_sync();
+        }
+        column += 1;
+    }
+}
+
+#[spirv(compute(threads(64)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup state and buffers"
+)]
+pub fn eedi3_path_w64_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &PathPush,
+    #[spirv(spec_constant(id = 0, default = 0))] masked_flag: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] mclip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] lenders: &mut [i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] backpointers: &mut [u32],
+    #[spirv(workgroup)] shared_rows: &mut [i32; SHARED_ROWS_LEN],
+) {
+    let mut unused_costs = [0.0f32; 1];
+    path_search_64::<true, 1>(
+        wg_id,
+        lid,
+        push,
+        masked_flag,
+        input,
+        mclip,
+        lenders,
+        backpointers,
+        shared_rows,
+        &mut unused_costs,
+    );
+}
+
+#[spirv(compute(threads(64)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup state and buffers"
+)]
+pub fn eedi3_path_tiled_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &PathPush,
+    #[spirv(spec_constant(id = 0, default = 0))] masked_flag: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] mclip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] lenders: &mut [i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] backpointers: &mut [u32],
+    #[spirv(workgroup)] shared_rows: &mut [i32; SHARED_ROWS_LEN],
+    #[spirv(workgroup)] path_costs: &mut [f32; TILED_PATH_COSTS_LEN],
+) {
+    path_search_64::<false, TILED_PATH_COSTS_LEN>(
+        wg_id,
+        lid,
+        push,
+        masked_flag,
+        input,
+        mclip,
+        lenders,
+        backpointers,
+        shared_rows,
+        path_costs,
+    );
 }

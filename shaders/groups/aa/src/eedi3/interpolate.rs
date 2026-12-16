@@ -27,7 +27,7 @@ pub struct InterpolatePush {
     pub peak: u32,
 }
 
-#[spirv(compute(threads(1)))]
+#[spirv(compute(threads(8)))]
 pub fn eedi3_backtrack_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(push_constant)] push: &BacktrackPush,

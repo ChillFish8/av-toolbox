@@ -133,6 +133,28 @@ fn a_two_row_plane_copies_each_kept_row() {
 }
 
 #[test]
+fn strip_boundary_widths_match_the_reference() {
+    let height = 120;
+    let aaf = sangnom_aaf(48, 8);
+
+    for width in [16u32, 112, 113, 300] {
+        let mut input = Vec::with_capacity((width * height) as usize);
+        for row in 0..height {
+            for column in 0..width {
+                let band = (column + 2 * row) / 7 % 2;
+                let base = if band == 0 { 32 } else { 210 };
+                let noise = scramble(column, row) % 35;
+                let value = (base + noise).min(255);
+                input.push(value as f32);
+            }
+        }
+
+        let label = format!("{width}x{height} strip boundary");
+        assert_matches_reference(&input, width, height, aaf, 255.0, &label);
+    }
+}
+
+#[test]
 #[should_panic(expected = "the smoothed scratch holds 860 bytes, expected 864")]
 fn an_undersized_scratch_is_refused() {
     let backend = backend();

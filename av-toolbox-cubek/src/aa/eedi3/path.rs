@@ -4,7 +4,9 @@ use bytemuck::{Pod, Zeroable};
 use super::FieldPass;
 use crate::aa::row_groups;
 use crate::dispatch::launch_groups;
-use crate::shaders::aa::EEDI3_PATH_KERNEL;
+#[cfg(feature = "vulkan")]
+use crate::shaders::aa::EEDI3_PATH_W64_KERNEL;
+use crate::shaders::aa::{EEDI3_PATH_KERNEL, EEDI3_PATH_TILED_KERNEL};
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -22,6 +24,16 @@ struct PathPush {
     beta: f32,
     vertical: f32,
     gamma: f32,
+}
+
+#[cfg(feature = "vulkan")]
+fn supports_subgroup_size_64(client: &GpuClient) -> bool {
+    let properties = client.properties();
+    if let Some(sizes) = properties.pinnable_subgroup_sizes {
+        return sizes.min <= 64 && sizes.max >= 64;
+    }
+
+    properties.subgroup_size == 64
 }
 
 pub(super) fn search_paths(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuError> {
@@ -53,5 +65,24 @@ pub(super) fn search_paths(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(
         pass.scratch.backpointers.whole(),
     ];
 
-    launch_groups(client, &EEDI3_PATH_KERNEL, &[masked], &push, &bindings, groups)
+    let span = 2 * pass.settings.mdis + 1;
+    let kernel = if span <= 64 {
+        #[cfg(feature = "vulkan")]
+        {
+            if supports_subgroup_size_64(client) {
+                &EEDI3_PATH_W64_KERNEL
+            } else {
+                &EEDI3_PATH_TILED_KERNEL
+            }
+        }
+
+        #[cfg(not(feature = "vulkan"))]
+        {
+            &EEDI3_PATH_TILED_KERNEL
+        }
+    } else {
+        &EEDI3_PATH_KERNEL
+    };
+
+    launch_groups(client, kernel, &[masked], &push, &bindings, groups)
 }

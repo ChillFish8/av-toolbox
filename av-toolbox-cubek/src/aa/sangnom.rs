@@ -4,19 +4,20 @@ use bytemuck::{Pod, Zeroable};
 use crate::DevicePlane;
 use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::plane::{assert_holds, assert_plane};
-use crate::shaders::aa::{SANGNOM_CHOOSE_KERNEL, SANGNOM_SMOOTH_ROW_KERNEL};
+use crate::shaders::aa::{SANGNOM_CHOOSE_KERNEL, SANGNOM_SMOOTH_STRIP_KERNEL};
 
 const DIRECTIONS: u32 = 9;
+const STRIP_ROWS: u32 = 24;
+const TILE_W: u32 = 112;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct SangnomSmoothRowPush {
-    row_units: u32,
-    row_stride: u32,
+struct SangnomSmoothStripPush {
     width: u32,
     field_height: u32,
     offset: u32,
-    gap: u32,
+    gap_start: u32,
+    strip_rows: u32,
     max: f32,
 }
 
@@ -112,30 +113,30 @@ pub fn sangnom_field(
     assert_holds(smoothed_range, smoothed_bytes, "smoothed scratch");
 
     let field_height = height / 2;
-    let row_units = DIRECTIONS as usize * width as usize;
     let max_workgroups = client.properties().max_workgroups;
-    let (row_groups, row_stride) =
-        row_stride_1d(row_units, SANGNOM_SMOOTH_ROW_KERNEL.workgroup[0], max_workgroups);
+    let strip_groups = [width.div_ceil(TILE_W), DIRECTIONS, 1];
     let smooth_bindings = [planes.input.range(), smoothed_range];
 
-    for gap in 1..field_height {
-        let push = SangnomSmoothRowPush {
-            row_units: row_units as u32,
-            row_stride,
+    let mut gap_start = 1;
+    while gap_start < field_height {
+        let strip_rows = (field_height - gap_start).min(STRIP_ROWS);
+        let push = SangnomSmoothStripPush {
             width,
             field_height,
             offset,
-            gap,
+            gap_start,
+            strip_rows,
             max,
         };
         launch_groups(
             client,
-            &SANGNOM_SMOOTH_ROW_KERNEL,
+            &SANGNOM_SMOOTH_STRIP_KERNEL,
             &[],
             &push,
             &smooth_bindings,
-            row_groups,
+            strip_groups,
         )?;
+        gap_start += strip_rows;
     }
 
     let samples = planes.input.samples();

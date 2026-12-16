@@ -98,7 +98,7 @@ fn first_set_column(mclip: &[f32], row_start: u32, last: u32, width: u32) -> u32
     column
 }
 
-#[spirv(compute(threads(1)))]
+#[spirv(compute(threads(8)))]
 pub fn eedi3_edge_flags_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(push_constant)] push: &EdgeFlagsPush,
@@ -126,7 +126,7 @@ pub fn eedi3_edge_flags_kernel(
     }
 }
 
-#[spirv(compute(threads(1)))]
+#[spirv(compute(threads(8)))]
 pub fn eedi3_lenders_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(push_constant)] push: &LendersPush,

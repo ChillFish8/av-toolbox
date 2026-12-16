@@ -1,20 +1,24 @@
 use av_toolbox_shader_common::border::clamp_index;
 use av_toolbox_shader_common::coords::linear_id_2d;
-use spirv_std::arch::IndexUnchecked;
+use spirv_std::arch::{IndexUnchecked, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::spirv;
 
-const DIRECTIONS: u32 = 9;
+const STRIP_THREADS: u32 = 256;
+const STRIP_ROWS: u32 = 24;
+const HALO: u32 = 3 * STRIP_ROWS;
+const TILE_W: u32 = STRIP_THREADS - 2 * HALO;
+const ROW_EXTRA: u32 = 6;
+const ROW_SHARED_LEN: usize = (STRIP_THREADS + ROW_EXTRA) as usize;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct SangnomSmoothRowPush {
-    pub row_units: u32,
-    pub row_stride: u32,
+pub struct SangnomSmoothStripPush {
     pub width: u32,
     pub field_height: u32,
     pub offset: u32,
-    pub gap: u32,
+    pub gap_start: u32,
+    pub strip_rows: u32,
     pub max: f32,
 }
 
@@ -105,98 +109,181 @@ fn direction_pair(
 }
 
 #[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "SangNom raw cost helper")]
-fn raw_cost(
+fn load_kept_row(
     input: &[f32],
     width: u32,
     offset: u32,
-    field_height: u32,
-    gap: u32,
-    column: u32,
-    direction: u32,
-    max: f32,
-) -> f32 {
-    if gap >= 1 && gap < field_height {
-        let pair = direction_pair(input, width, offset, gap, column, direction, max);
-        (pair.first - pair.second).abs()
-    } else {
-        0.0
+    line: u32,
+    base_col: i32,
+    lane: u32,
+    shared: &mut [f32; ROW_SHARED_LEN],
+) {
+    let row_start = (offset + 2 * line) * width;
+    let col0 = clamp_index(base_col + lane as i32, width);
+    let sample0 = unsafe { *input.index_unchecked((row_start + col0) as usize) };
+    unsafe {
+        *shared.index_unchecked_mut(lane as usize) = sample0;
+    }
+
+    if lane < ROW_EXTRA {
+        let extra_index = STRIP_THREADS + lane;
+        let col1 = clamp_index(base_col + extra_index as i32, width);
+        let sample1 = unsafe { *input.index_unchecked((row_start + col1) as usize) };
+        unsafe {
+            *shared.index_unchecked_mut(extra_index as usize) = sample1;
+        }
     }
 }
 
 #[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "SangNom line sum helper")]
-fn line_sum(
-    input: &[f32],
-    smoothed: &[f32],
-    width: u32,
-    field_height: u32,
-    offset: u32,
-    gap: u32,
-    column: u32,
+fn raw_cost_from_lds(
+    upper: &[f32; ROW_SHARED_LEN],
+    lower: &[f32; ROW_SHARED_LEN],
+    lane: u32,
     direction: u32,
     max: f32,
 ) -> f32 {
-    let own = raw_cost(input, width, offset, field_height, gap, column, direction, max);
-    let next_gap = gap + 1;
-    let below = raw_cost(
-        input,
-        width,
-        offset,
-        field_height,
-        next_gap,
-        column,
-        direction,
-        max,
-    );
+    let center = lane as i32 + 3;
+    let reach = if direction < 3 {
+        direction as i32 - 3
+    } else if direction > 5 {
+        direction as i32 - 5
+    } else {
+        0
+    };
 
-    let above = if gap > 1 {
-        let above_index = ((direction * field_height + gap - 1) * width + column) as usize;
-        unsafe { *smoothed.index_unchecked(above_index) }
+    let mut first = unsafe { *upper.index_unchecked((center + reach) as usize) };
+    let mut second = unsafe { *lower.index_unchecked((center - reach) as usize) };
+
+    if direction == 3 || direction == 5 {
+        let upper_left = unsafe { *upper.index_unchecked((center - 1) as usize) };
+        let upper_right = unsafe { *upper.index_unchecked((center + 1) as usize) };
+        let lower_left = unsafe { *lower.index_unchecked((center - 1) as usize) };
+        let lower_right = unsafe { *lower.index_unchecked((center + 1) as usize) };
+        let upper_centre = first;
+        let lower_centre = second;
+
+        if direction == 3 {
+            first = predict(upper_left, upper_centre, upper_right, max);
+            second = predict(lower_right, lower_centre, lower_left, max);
+        } else {
+            first = predict(upper_right, upper_centre, upper_left, max);
+            second = predict(lower_left, lower_centre, lower_right, max);
+        }
+    }
+
+    (first - second).abs()
+}
+
+#[spirv(compute(threads(256, 1, 1)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup scratch and buffers"
+)]
+pub fn sangnom_smooth_strip_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &SangnomSmoothStripPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] smoothed: &mut [f32],
+    #[spirv(workgroup)] shared_line: &mut [f32; STRIP_THREADS as usize],
+    #[spirv(workgroup)] shared_a: &mut [f32; ROW_SHARED_LEN],
+    #[spirv(workgroup)] shared_b: &mut [f32; ROW_SHARED_LEN],
+) {
+    let lane = lid.x;
+    let direction = wg_id.y;
+    let tile_start = (wg_id.x * TILE_W) as i32;
+    let origin = tile_start - HALO as i32;
+    let vcol = origin + lane as i32;
+    let min_lid = (-origin).max(0);
+    let max_lid = ((push.width as i32 - 1) - origin).min(255);
+    let clamped_col = clamp_index(vcol, push.width);
+    let base_col = origin - 3;
+
+    let dir_base = direction * push.field_height;
+
+    load_kept_row(
+        input,
+        push.width,
+        push.offset,
+        push.gap_start - 1,
+        base_col,
+        lane,
+        shared_a,
+    );
+    load_kept_row(
+        input,
+        push.width,
+        push.offset,
+        push.gap_start,
+        base_col,
+        lane,
+        shared_b,
+    );
+    workgroup_memory_barrier_with_group_sync();
+
+    let mut raw_cur = raw_cost_from_lds(shared_a, shared_b, lane, direction, push.max);
+    let mut prev_smoothed = if push.gap_start > 1 {
+        let prev_index = ((dir_base + push.gap_start - 1) * push.width + clamped_col) as usize;
+        unsafe { *smoothed.index_unchecked(prev_index) }
     } else {
         0.0
     };
 
-    above + own + below
-}
+    workgroup_memory_barrier_with_group_sync();
 
-#[spirv(compute(threads(256)))]
-pub fn sangnom_smooth_row_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(push_constant)] push: &SangnomSmoothRowPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] smoothed: &mut [f32],
-) {
-    let position = linear_id_2d(gid.x, gid.y, push.row_stride);
-    if position >= push.row_units || position >= DIRECTIONS * push.width {
-        return;
-    }
+    let in_tile = (HALO..HALO + TILE_W).contains(&lane);
+    let can_write = in_tile && vcol >= 0 && vcol < push.width as i32;
 
-    let direction = position / push.width;
-    let column = position % push.width;
+    let mut step = 0u32;
+    while step < push.strip_rows {
+        let gap = push.gap_start + step;
+        let has_next = gap + 1 < push.field_height;
+        let even_step = (step & 1) == 0;
 
-    let mut total = 0.0f32;
-    let mut tap = 0u32;
-    while tap < 7 {
-        let tap_column = clamp_index(column as i32 + tap as i32 - 3, push.width);
-        total += line_sum(
-            input,
-            smoothed,
-            push.width,
-            push.field_height,
-            push.offset,
-            push.gap,
-            tap_column,
-            direction,
-            push.max,
-        );
-        tap += 1;
-    }
+        if has_next {
+            if even_step {
+                load_kept_row(input, push.width, push.offset, gap + 1, base_col, lane, shared_a);
+            } else {
+                load_kept_row(input, push.width, push.offset, gap + 1, base_col, lane, shared_b);
+            }
+        }
+        workgroup_memory_barrier_with_group_sync();
 
-    let scaled = (total * 0.0625).floor();
-    let smoothed_index = ((direction * push.field_height + push.gap) * push.width + column) as usize;
-    unsafe {
-        *smoothed.index_unchecked_mut(smoothed_index) = scaled.min(push.max);
+        let raw_next = if has_next {
+            if even_step {
+                raw_cost_from_lds(shared_b, shared_a, lane, direction, push.max)
+            } else {
+                raw_cost_from_lds(shared_a, shared_b, lane, direction, push.max)
+            }
+        } else {
+            0.0
+        };
+
+        unsafe {
+            *shared_line.index_unchecked_mut(lane as usize) = prev_smoothed + raw_cur + raw_next;
+        }
+        workgroup_memory_barrier_with_group_sync();
+
+        let mut total = 0.0f32;
+        let mut tap = 0u32;
+        while tap < 7 {
+            let src = (lane as i32 + tap as i32 - 3).clamp(min_lid, max_lid) as usize;
+            total += unsafe { *shared_line.index_unchecked(src) };
+            tap += 1;
+        }
+
+        let cur_smoothed = (total * 0.0625).floor().min(push.max);
+        if can_write {
+            let out_index = ((dir_base + gap) * push.width + vcol as u32) as usize;
+            unsafe {
+                *smoothed.index_unchecked_mut(out_index) = cur_smoothed;
+            }
+        }
+
+        prev_smoothed = cur_smoothed;
+        raw_cur = raw_next;
+        step += 1;
     }
 }
 

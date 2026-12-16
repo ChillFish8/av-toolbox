@@ -1077,3 +1077,41 @@ fn periodic_diagonals_match_at_based_settings() {
         }
     });
 }
+
+#[test]
+fn tiled_fallback_and_masked_paths_match_the_reference() {
+    let width = 320;
+    let height = 48;
+    let bands = Bands {
+        slope: 3,
+        period: 48,
+        low: 40,
+        high: 210,
+        noise: 16,
+    };
+    let input = diagonal_bands(width, height, &bands);
+
+    let tiled_params = Eedi3Parameters {
+        mdis: 20,
+        ..Eedi3Parameters::default()
+    };
+    let fallback_params = Eedi3Parameters {
+        mdis: 35,
+        ..Eedi3Parameters::default()
+    };
+    let masked_params = Eedi3Parameters {
+        mdis: 20,
+        ..Eedi3Parameters::default()
+    };
+
+    let tiled_case = PlaneCase::new("mdis 20 tiled", width, height, tiled_params, input.clone());
+    let fallback_case = PlaneCase::new("mdis 35 fallback", width, height, fallback_params, input.clone());
+    let mut masked_case = PlaneCase::new("mdis 20 masked", width, height, masked_params, input);
+    masked_case.mclip = Some(lending_mask(width, height, 20));
+
+    let mut tally = CloseDecisionTally::new();
+    compare_case(&mut tally, &tiled_case);
+    compare_case(&mut tally, &fallback_case);
+    compare_case(&mut tally, &masked_case);
+    assert_tally(&tally, "tiled fallback and masked paths");
+}

@@ -2,8 +2,7 @@ use av_toolbox_gpu::{GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use super::FieldPass;
-use crate::aa::row_groups;
-use crate::dispatch::launch_groups;
+use crate::dispatch::{launch_groups, row_stride_1d};
 use crate::shaders::aa::{EEDI3_EDGE_FLAGS_KERNEL, EEDI3_LENDERS_KERNEL};
 
 #[repr(C)]
@@ -25,7 +24,11 @@ struct LendersPush {
 
 pub(super) fn mark_active_edges(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuError> {
     let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_groups(pass.rows, max_workgroups);
+    let (groups, row_stride) = row_stride_1d(
+        pass.rows as usize,
+        EEDI3_EDGE_FLAGS_KERNEL.workgroup[0],
+        max_workgroups,
+    );
     let mask = pass.mask_plane();
     let push = EdgeFlagsPush {
         rows: pass.rows,
@@ -41,7 +44,11 @@ pub(super) fn mark_active_edges(client: &GpuClient, pass: &FieldPass<'_>) -> Res
 
 pub(super) fn find_lenders(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuError> {
     let max_workgroups = client.properties().max_workgroups;
-    let (groups, row_stride) = row_groups(pass.rows, max_workgroups);
+    let (groups, row_stride) = row_stride_1d(
+        pass.rows as usize,
+        EEDI3_LENDERS_KERNEL.workgroup[0],
+        max_workgroups,
+    );
     let push = LendersPush {
         rows: pass.rows,
         row_stride,
