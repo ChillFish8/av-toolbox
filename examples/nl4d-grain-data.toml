@@ -1,9 +1,8 @@
-# Reads a video, denoises it with av-denoise's NL4D, writes it back, and writes an AV1 film grain table of the
-# grain NL4D removed.
+# Reads a video, denoises it with av-denoise's NL4D, writes it back, and writes the grain measurements NL4D
+# collected into a .avds Parquet grain data file.
 #
-# An encoder reading the table puts matching grain back over the clean video, such as aomenc with
-# --film-grain-table or SvtAv1EncApp with --fgs-table. The table is written to
-# <grain>/filter.denoise.grain_table.tbl once the whole clip has been denoised.
+# The grain data file is written to <grain>/filter.denoise.grain_data.avds once the whole clip has been
+# denoised, and can be read by av-denoise or any Parquet reader to synthesize matching grain.
 
 [variable.input]
 type = "path"
@@ -17,7 +16,7 @@ default = "output.y4m"
 
 [variable.grain]
 type = "path"
-description = "The directory the grain table is written into"
+description = "The directory the grain data file is written into"
 default = "grain"
 
 [source.input]
@@ -37,4 +36,4 @@ args.path = "{{ output }}"
 type = "artefacts/files"
 inputs = ["denoise"]
 args.directory = "{{ grain }}"
-args.include = ["grain_table"]
+args.include = ["grain_data"]

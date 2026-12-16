@@ -45,7 +45,7 @@ fn every_example_explains_without_a_device() {
         "deblock-h264.toml",
         "deblock-qed.toml",
         "deblock-pp7.toml",
-        "nl4d-grain-table.toml",
+        "nl4d-grain-data.toml",
     ];
 
     #[cfg(feature = "bestsource")]
@@ -241,13 +241,13 @@ fn describe_shows_a_stages_summary_and_arguments() {
 }
 
 #[test]
-fn describe_shows_the_nl4d_grain_table() {
+fn describe_shows_the_nl4d_grain_data() {
     let output = toolbox(&["describe", "av-denoise/nl4d"]);
     let stdout = text(&output.stdout);
 
     assert!(output.status.success());
-    assert!(stdout.contains("grain_table  opaque  .tbl"), "{stdout}");
-    assert!(stdout.contains("film grain table"), "{stdout}");
+    assert!(stdout.contains("grain_data  opaque  .avds"), "{stdout}");
+    assert!(stdout.contains("grain data"), "{stdout}");
 }
 
 #[test]
@@ -1008,26 +1008,33 @@ frames = 4
     }
 
     #[test]
-    fn executing_the_grain_table_example_writes_a_table() {
+    fn executing_the_grain_data_example_writes_grain_data() {
         let directory = tempfile::tempdir().expect("a temp dir");
         let grain_path = directory.path().join("grain");
         let grain_text = grain_path.to_str().expect("utf-8 path");
         let grain_var = format!("grain={grain_text}");
 
-        let run = execute(
-            "nl4d-grain-table.toml",
-            &[&grain_var],
-            Some(grainy_y4m_stream(60)),
-        );
+        let run = execute("nl4d-grain-data.toml", &[&grain_var], Some(grainy_y4m_stream(60)));
         let stderr = text(&run.output.stderr);
 
         assert!(run.output.status.success(), "{stderr}");
 
-        let table_path = grain_path.join("filter.denoise.grain_table.tbl");
-        let table = std::fs::read_to_string(table_path).expect("the table was written");
+        let avds_path = grain_path.join("filter.denoise.grain_data.avds");
+        let file = std::fs::File::open(avds_path).expect("the grain data file was written");
+        let (meta, rows) = av_denoise_core::avds::read_avds(file).expect("the grain data decodes");
 
-        assert!(table.starts_with("filmgrn1\n"), "{table}");
-        assert!(table.contains("\nE "), "{table}");
+        assert!(meta.writer.starts_with("av-toolbox "), "{}", meta.writer);
+        assert_eq!(meta.frame_rate, (25, 1));
+        assert_eq!(meta.width, 192);
+        assert_eq!(meta.height, 128);
+        assert_eq!(meta.bit_depth, Some(8));
+        assert_eq!(meta.subsampling, av_denoise_core::ChromaLayout::Yuv420);
+        assert_eq!(
+            meta.planes_measured,
+            av_denoise_core::avds::PlanesMeasured::LumaChroma
+        );
+        assert_eq!(meta.frames, 60);
+        assert_eq!(rows.len(), 60);
     }
 
     #[test]

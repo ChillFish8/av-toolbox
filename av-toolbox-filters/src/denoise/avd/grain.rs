@@ -1,48 +1,76 @@
 use std::fmt::Display;
 
-use av_denoise_core::{FitOptions, GrainChunk, GrainChunks, SceneGrain, build_table};
+use av_denoise_core::avds::{AvdsMeta, PlanesMeasured, rows_from_scenes, write_avds};
+use av_denoise_core::{ChromaLayout, ChromaSiting, GrainChunk, GrainChunks, SceneGrain};
 use av_toolbox_core::{Artefact, ArtefactData, ArtefactDecl, ArtefactPiece, StageError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::args::{AvdArgs, Nl4dArgs};
 
-/// The name `av-denoise/nl4d` hands its grain table over under.
-pub(crate) const GRAIN_TABLE: &str = "grain_table";
+/// The name `av-denoise/nl4d` hands its grain data over under.
+pub(crate) const GRAIN_DATA: &str = "grain_data";
 
-/// An AV1 film grain table of the grain NL4D removed from luma.
-const GRAIN_TABLE_DECL: ArtefactDecl = ArtefactDecl::opaque(
-    GRAIN_TABLE,
-    "tbl",
-    "An AV1 film grain table of the grain removed from luma, for an encoder to add back. Its entries follow the \
-     frame numbers and frame rate this stage sees, so a later stage that drops frames or changes the rate shifts \
-     the table off the encoded video.",
+/// Grain measurements collected by NL4D, stored in the `.avds` Parquet format.
+const GRAIN_DATA_DECL: ArtefactDecl = ArtefactDecl::opaque(
+    GRAIN_DATA,
+    "avds",
+    "Grain measurements NL4D collected while denoising, stored in the .avds Parquet format. Its entries follow \
+     the frame numbers and frame rate this stage sees, so a later stage that drops frames or changes the rate \
+     shifts the data off the encoded video.",
 );
 
 /// The artefacts `av-denoise/nl4d` declares.
-pub(crate) const ARTEFACTS: &[ArtefactDecl] = &[GRAIN_TABLE_DECL];
-
-/// A grain table with no entries, which encoders read as no grain.
-const EMPTY_TABLE: &str = "filmgrn1\n";
+pub(crate) const ARTEFACTS: &[ArtefactDecl] = &[GRAIN_DATA_DECL];
 
 const STAGE: &str = Nl4dArgs::STAGE;
 
 fn unreadable_piece(error: impl Display) -> StageError {
-    let message = format!("{STAGE} could not read a piece of {GRAIN_TABLE}: {error}");
+    let message = format!("{STAGE} could not read a piece of {GRAIN_DATA}: {error}");
 
     StageError::msg(message)
 }
 
 fn unwritable_piece(error: serde_json::Error) -> StageError {
-    let message = format!("{STAGE} could not write a piece of {GRAIN_TABLE}: {error}");
+    let message = format!("{STAGE} could not write a piece of {GRAIN_DATA}: {error}");
 
     StageError::msg(message)
 }
 
-fn mixed_rates(first: (u64, u64), second: (u64, u64)) -> StageError {
-    let message = format!(
-        "{STAGE} was handed {GRAIN_TABLE} pieces at {}/{} and {}/{} frames per second",
-        first.0, first.1, second.0, second.1
-    );
+fn mixed_meta(first: GrainMeta, second: GrainMeta) -> StageError {
+    let message = if first.frame_rate != second.frame_rate {
+        format!(
+            "{STAGE} was handed {GRAIN_DATA} pieces at {}/{} and {}/{} frames per second",
+            first.frame_rate.0, first.frame_rate.1, second.frame_rate.0, second.frame_rate.1
+        )
+    } else if (first.width, first.height) != (second.width, second.height) {
+        format!(
+            "{STAGE} was handed {GRAIN_DATA} pieces at {}x{} and {}x{}",
+            first.width, first.height, second.width, second.height
+        )
+    } else if first.bit_depth != second.bit_depth {
+        format!(
+            "{STAGE} was handed {GRAIN_DATA} pieces with differing bit depths ({:?} and {:?})",
+            first.bit_depth, second.bit_depth
+        )
+    } else if first.subsampling != second.subsampling {
+        format!(
+            "{STAGE} was handed {GRAIN_DATA} pieces with differing subsampling ({} and {})",
+            subsampling_name(first.subsampling),
+            subsampling_name(second.subsampling)
+        )
+    } else if first.chroma_siting != second.chroma_siting {
+        format!(
+            "{STAGE} was handed {GRAIN_DATA} pieces with differing chroma siting ({} and {})",
+            siting_name(first.chroma_siting),
+            siting_name(second.chroma_siting)
+        )
+    } else {
+        format!(
+            "{STAGE} was handed {GRAIN_DATA} pieces with differing measured planes ({} and {})",
+            first.planes_measured.name(),
+            second.planes_measured.name()
+        )
+    };
 
     StageError::msg(message)
 }
@@ -54,15 +82,137 @@ fn non_finite_statistics() -> StageError {
 }
 
 fn no_pieces() -> StageError {
-    let message = format!("{STAGE} was handed no pieces of {GRAIN_TABLE} to merge");
+    let message = format!("{STAGE} was handed no pieces of {GRAIN_DATA} to merge");
 
     StageError::msg(message)
 }
 
-fn table_error(error: impl Display) -> StageError {
-    let message = format!("{STAGE} could not build {GRAIN_TABLE}: {error}");
+fn avds_error(error: impl Display) -> StageError {
+    let message = format!("{STAGE} could not build {GRAIN_DATA}: {error}");
 
     StageError::msg(message)
+}
+
+fn subsampling_name(layout: ChromaLayout) -> &'static str {
+    match layout {
+        ChromaLayout::Gray => "400",
+        ChromaLayout::Yuv420 => "420",
+        ChromaLayout::Yuv422 => "422",
+        ChromaLayout::Yuv444 => "444",
+    }
+}
+
+fn subsampling_from_name(name: &str) -> Option<ChromaLayout> {
+    match name {
+        "400" => Some(ChromaLayout::Gray),
+        "420" => Some(ChromaLayout::Yuv420),
+        "422" => Some(ChromaLayout::Yuv422),
+        "444" => Some(ChromaLayout::Yuv444),
+        _ => None,
+    }
+}
+
+fn siting_name(siting: ChromaSiting) -> &'static str {
+    match siting {
+        ChromaSiting::Left => "left",
+        ChromaSiting::Center => "center",
+        ChromaSiting::TopLeft => "top_left",
+        ChromaSiting::Unknown => "unknown",
+    }
+}
+
+fn siting_from_name(name: &str) -> Option<ChromaSiting> {
+    match name {
+        "left" => Some(ChromaSiting::Left),
+        "center" => Some(ChromaSiting::Center),
+        "top_left" => Some(ChromaSiting::TopLeft),
+        "unknown" => Some(ChromaSiting::Unknown),
+        _ => None,
+    }
+}
+
+mod serde_subsampling {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(layout: &ChromaLayout, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(subsampling_name(*layout))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ChromaLayout, D::Error> {
+        let name = String::deserialize(deserializer)?;
+
+        subsampling_from_name(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown subsampling {name}")))
+    }
+}
+
+mod serde_siting {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(siting: &ChromaSiting, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(siting_name(*siting))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ChromaSiting, D::Error> {
+        let name = String::deserialize(deserializer)?;
+
+        siting_from_name(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown chroma siting {name}")))
+    }
+}
+
+mod serde_planes {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        planes: &PlanesMeasured,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(planes.name())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PlanesMeasured, D::Error> {
+        let name = String::deserialize(deserializer)?;
+
+        PlanesMeasured::from_name(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown planes measured {name}")))
+    }
+}
+
+/// The stream metadata carried alongside each grain piece for `.avds` output.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GrainMeta {
+    /// Frames per second as `(numerator, denominator)`.
+    pub(crate) frame_rate: (u64, u64),
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bit_depth: Option<u32>,
+    #[serde(with = "serde_subsampling")]
+    pub(crate) subsampling: ChromaLayout,
+    #[serde(with = "serde_siting")]
+    pub(crate) chroma_siting: ChromaSiting,
+    #[serde(with = "serde_planes")]
+    pub(crate) planes_measured: PlanesMeasured,
+}
+
+impl GrainMeta {
+    fn to_avds_meta(self) -> AvdsMeta {
+        let writer = format!("av-toolbox {}", env!("CARGO_PKG_VERSION"));
+
+        AvdsMeta {
+            writer,
+            frame_rate: self.frame_rate,
+            width: self.width,
+            height: self.height,
+            bit_depth: self.bit_depth,
+            subsampling: self.subsampling,
+            chroma_siting: self.chroma_siting,
+            frames: 0,
+            planes_measured: self.planes_measured,
+        }
+    }
 }
 
 /// The grain statistics of one chunk, as a piece holds them.
@@ -74,7 +224,6 @@ struct ChunkPiece {
     frame_sigma: Vec<f32>,
     frame_noise_map: Vec<f32>,
     frame_noise: Vec<f32>,
-    frame_colour: Vec<f32>,
 }
 
 impl From<&GrainChunk> for ChunkPiece {
@@ -86,7 +235,6 @@ impl From<&GrainChunk> for ChunkPiece {
             frame_sigma: chunk.frame_sigma.clone(),
             frame_noise_map: chunk.frame_noise_map.clone(),
             frame_noise: chunk.frame_noise.clone(),
-            frame_colour: chunk.frame_colour.clone(),
         }
     }
 }
@@ -100,7 +248,6 @@ impl From<ChunkPiece> for GrainChunk {
             frame_sigma: piece.frame_sigma,
             frame_noise_map: piece.frame_noise_map,
             frame_noise: piece.frame_noise,
-            frame_colour: piece.frame_colour,
         }
     }
 }
@@ -147,25 +294,24 @@ impl ChunkPiece {
         let sigma_finite = self.frame_sigma.iter().all(|value| value.is_finite());
         let noise_map_finite = self.frame_noise_map.iter().all(|value| value.is_finite());
         let noise_finite = self.frame_noise.iter().all(|value| value.is_finite());
-        let colour_finite = self.frame_colour.iter().all(|value| value.is_finite());
 
-        tables_finite && records_finite && sigma_finite && noise_map_finite && noise_finite && colour_finite
+        tables_finite && records_finite && sigma_finite && noise_map_finite && noise_finite
     }
 }
 
-/// What one NL4D stream hands over towards the grain table.
+/// What one NL4D stream hands over towards the grain data file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrainPiece {
-    /// Frames per second as `(numerator, denominator)`.
-    frame_rate: (u64, u64),
+    #[serde(flatten)]
+    meta: GrainMeta,
     scenes: Vec<ScenePiece>,
 }
 
 impl GrainPiece {
-    pub(crate) fn new(frame_rate: (u64, u64), scenes: &[SceneGrain]) -> Self {
+    pub(crate) fn new(meta: GrainMeta, scenes: &[SceneGrain]) -> Self {
         let scenes = scenes.iter().map(ScenePiece::from).collect();
 
-        Self { frame_rate, scenes }
+        Self { meta, scenes }
     }
 
     /// Reads a piece handed over as structured data.
@@ -184,8 +330,8 @@ impl GrainPiece {
             .all(ChunkPiece::is_finite)
     }
 
-    pub(crate) fn frame_rate(&self) -> (u64, u64) {
-        self.frame_rate
+    pub(crate) fn meta(&self) -> GrainMeta {
+        self.meta
     }
 
     pub(crate) fn into_scenes(self) -> Vec<SceneGrain> {
@@ -200,65 +346,67 @@ impl GrainPiece {
         let value = serde_json::to_value(self).map_err(unwritable_piece)?;
 
         Ok(Artefact {
-            name: GRAIN_TABLE,
+            name: GRAIN_DATA,
             data: ArtefactData::Structured(value),
         })
     }
 }
 
-/// Every piece's scenes and the frame rate they share.
-pub(crate) fn joined_scenes(pieces: Vec<ArtefactPiece>) -> Result<((u64, u64), Vec<SceneGrain>), StageError> {
-    let mut frame_rate = None;
+/// Every piece's scenes and the metadata they share.
+pub(crate) fn joined_scenes(pieces: Vec<ArtefactPiece>) -> Result<(GrainMeta, Vec<SceneGrain>), StageError> {
+    let mut meta = None;
     let mut scenes = Vec::new();
 
     for piece in pieces {
         let decoded = GrainPiece::from_piece(piece)?;
-        let piece_rate = decoded.frame_rate();
+        let piece_meta = decoded.meta();
 
-        match frame_rate {
-            Some(rate) if rate != piece_rate => return Err(mixed_rates(rate, piece_rate)),
-            _ => frame_rate = Some(piece_rate),
+        match meta {
+            Some(first) if first != piece_meta => return Err(mixed_meta(first, piece_meta)),
+            _ => meta = Some(piece_meta),
         }
 
         scenes.extend(decoded.into_scenes());
     }
 
-    let Some(frame_rate) = frame_rate else {
+    let Some(meta) = meta else {
         return Err(no_pieces());
     };
 
-    Ok((frame_rate, scenes))
+    Ok((meta, scenes))
 }
 
-/// Fits every scene in `pieces` into one grain table.
-pub(crate) fn merge_grain_table(pieces: Vec<ArtefactPiece>) -> Result<ArtefactData, StageError> {
-    let (frame_rate, scenes) = joined_scenes(pieces)?;
-    let options = FitOptions::default();
-    let table = build_table(&scenes, frame_rate, &options).map_err(table_error)?;
+/// Writes every scene in `pieces` into one `.avds` grain data file.
+pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactData, StageError> {
+    let (meta, scenes) = joined_scenes(pieces)?;
+    let rows = rows_from_scenes(&scenes);
 
-    if table.text == EMPTY_TABLE {
+    if rows.is_empty() {
         tracing::warn!(
             stage = STAGE,
-            "no grain could be measured, so {GRAIN_TABLE} has no entries"
+            "no grain could be measured, so {GRAIN_DATA} has no rows"
         );
     }
 
-    Ok(ArtefactData::Opaque(table.text.into_bytes()))
+    let avds_meta = meta.to_avds_meta();
+    let mut bytes = Vec::new();
+    write_avds(&mut bytes, &avds_meta, &rows).map_err(avds_error)?;
+
+    Ok(ArtefactData::Opaque(bytes))
 }
 
 /// The grain one NL4D instance measured since it last handed a piece over.
 pub(crate) struct GrainLog {
-    /// Frames per second as `(numerator, denominator)`.
-    frame_rate: (u64, u64),
+    meta: GrainMeta,
     /// The index of the stream's first frame, once it has one.
     first_frame: Option<u64>,
     scenes: Vec<SceneGrain>,
 }
 
 impl GrainLog {
-    pub(crate) fn new(frame_rate: (u64, u64)) -> Self {
+    pub(crate) fn new(meta: GrainMeta) -> Self {
         Self {
-            frame_rate,
+            meta,
             first_frame: None,
             scenes: Vec::new(),
         }
@@ -294,7 +442,7 @@ impl GrainLog {
     /// Hands over every scene kept since the last call as one piece.
     pub(crate) fn take_piece(&mut self) -> Result<Artefact, StageError> {
         let scenes = std::mem::take(&mut self.scenes);
-        let piece = GrainPiece::new(self.frame_rate, &scenes);
+        let piece = GrainPiece::new(self.meta, &scenes);
 
         piece.to_artefact()
     }

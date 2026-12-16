@@ -257,7 +257,7 @@ fn logged_chunks(log: &str) -> Vec<u64> {
 const GRAIN_PIPELINE: &str = r#"
 [variable.grain]
 type = "path"
-description = "The directory the grain table is written into"
+description = "The directory the grain data file is written into"
 
 [source.input]
 type = "channel/frames"
@@ -274,10 +274,10 @@ inputs = ["denoise"]
 type = "artefacts/files"
 inputs = ["denoise"]
 args.directory = "{{ grain }}"
-args.include = ["grain_table"]
+args.include = ["grain_data"]
 "#;
 
-/// A session on [GRAIN_PIPELINE] writing its grain table into `grain_path`.
+/// A session on [GRAIN_PIPELINE] writing its grain data into `grain_path`.
 fn grain_session(grain_path: &Path) -> Session {
     let grain_text = grain_path.to_str().expect("a utf-8 path");
     let vars = [("grain".to_owned(), grain_text.to_owned())];
@@ -503,9 +503,19 @@ fn an_artefact_sink_still_writes_its_directory() {
 
     assert_eq!(finished.frames.len(), 60);
     assert!(report.artefacts > 0);
-    let table_path = grain_path.join("filter.denoise.grain_table.tbl");
-    let table = std::fs::read_to_string(table_path).expect("the table was written");
-    assert!(table.starts_with("filmgrn1\n"), "{table}");
+    let avds_path = grain_path.join("filter.denoise.grain_data.avds");
+    let file = std::fs::File::open(avds_path).expect("the grain data file was written");
+    let (meta, rows) = av_denoise_core::avds::read_avds(file).expect("the grain data decodes");
+    assert_eq!(meta.width, 192);
+    assert_eq!(meta.height, 128);
+    assert_eq!(meta.frame_rate, (24, 1));
+    assert_eq!(meta.bit_depth, Some(8));
+    assert_eq!(
+        meta.planes_measured,
+        av_denoise_core::avds::PlanesMeasured::LumaChroma
+    );
+    assert_eq!(meta.frames, 60);
+    assert_eq!(rows.len(), 60);
 }
 
 #[test]
@@ -520,8 +530,8 @@ fn a_session_discarding_artefacts_writes_none() {
     finished.joined.expect("the run succeeds");
 
     assert_eq!(finished.frames.len(), 60);
-    let table_path = grain_path.join("filter.denoise.grain_table.tbl");
-    assert!(!table_path.exists());
+    let avds_path = grain_path.join("filter.denoise.grain_data.avds");
+    assert!(!avds_path.exists());
 }
 
 #[test]

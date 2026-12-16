@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use av_denoise_core::avds::PlanesMeasured;
 use av_denoise_core::tune::{TuneReport, TuningFrame, is_tuned};
 use av_denoise_core::{DevicePlane, Engine, EngineSpec, Nl4dOptions, TuningConfig, build_engine};
 use av_toolbox_core::{Artefact, Filter, Inputs, StageError, StageInstance, WantedArtefacts};
@@ -25,7 +26,7 @@ use av_toolbox_gpu::{
 };
 
 use super::args::{AvdArgs, engine_spec};
-use super::grain::{GRAIN_TABLE, GrainLog};
+use super::grain::{GRAIN_DATA, GrainLog, GrainMeta};
 use super::planes::{PlaneGroups, needs_padding, normalises, plane_groups, stage_geometry};
 use super::tuning::{
     guarded_tuning,
@@ -89,7 +90,7 @@ fn no_luma(stage: &str) -> StageError {
 }
 
 fn no_frame_rate(stage: &str) -> StageError {
-    let message = format!("{stage} needs the stream's frame rate to time a grain table");
+    let message = format!("{stage} needs the stream's frame rate to time grain data");
 
     StageError::msg(message)
 }
@@ -136,7 +137,15 @@ fn denoises_luma(spec: &EngineSpec) -> bool {
     }
 }
 
-/// `spec` with its luma group measuring grain, which only nl4d can.
+fn bit_depth_of(sample: SampleFormat) -> Option<u32> {
+    match sample {
+        SampleFormat::U8 => Some(8),
+        SampleFormat::U16 { depth } => Some(u32::from(depth.bits())),
+        SampleFormat::F32 => None,
+    }
+}
+
+/// `spec` with its denoised plane groups measuring grain, which only nl4d can.
 fn grain_exporting(stage: &str, spec: EngineSpec) -> Result<EngineSpec, StageError> {
     let EngineSpec::Nl4d {
         luma: Some(options),
@@ -151,6 +160,10 @@ fn grain_exporting(stage: &str, spec: EngineSpec) -> Result<EngineSpec, StageErr
         grain_data: true,
         ..options
     };
+    let chroma = chroma.map(|chroma_options| Nl4dOptions {
+        grain_data: true,
+        ..chroma_options
+    });
 
     Ok(EngineSpec::Nl4d {
         luma: Some(luma),
@@ -289,7 +302,7 @@ pub(crate) struct AvdFilter {
     paths: Vec<PlanePath>,
     /// Input frames waiting for their output, oldest first.
     held: VecDeque<Frame>,
-    /// What the engine measured on luma, when a grain table is wanted.
+    /// What the engine measured, when grain data is wanted.
     grain: Option<GrainLog>,
     /// How many frames to hold for a tuning pass before the engine sees any, while one is due.
     tuning_prefix: Option<usize>,
@@ -360,7 +373,7 @@ impl AvdFilter {
         self.engine.as_mut().ok_or_else(|| no_engine(stage))
     }
 
-    /// Rebuilds the engine to measure grain on luma, and starts keeping what it measures.
+    /// Rebuilds the engine to measure grain, and starts keeping what it measures.
     fn export_grain(&mut self) -> Result<(), StageError> {
         if !denoises_luma(&self.spec) {
             return Err(no_luma(self.stage));
@@ -371,6 +384,9 @@ impl AvdFilter {
         };
 
         let spec = grain_exporting(self.stage, self.spec)?;
+        let EngineSpec::Nl4d { chroma, geometry, .. } = spec else {
+            return Err(no_grain_export(self.stage));
+        };
 
         // The original engine is dropped before the exporting one is built, so only one holds the GPU.
         drop(self.engine.take());
@@ -383,7 +399,21 @@ impl AvdFilter {
 
         let numerator = u64::from(rate.numerator());
         let denominator = u64::from(rate.denominator());
-        self.grain = Some(GrainLog::new((numerator, denominator)));
+        let planes_measured = if chroma.is_some() {
+            PlanesMeasured::LumaChroma
+        } else {
+            PlanesMeasured::Luma
+        };
+        let meta = GrainMeta {
+            frame_rate: (numerator, denominator),
+            width: geometry.width,
+            height: geometry.height,
+            bit_depth: bit_depth_of(self.format.sample),
+            subsampling: geometry.chroma,
+            chroma_siting: geometry.chroma_siting,
+            planes_measured,
+        };
+        self.grain = Some(GrainLog::new(meta));
 
         Ok(())
     }
@@ -748,7 +778,7 @@ impl StageInstance for AvdFilter {
     }
 
     fn wants_artefacts(&mut self, wanted: &WantedArtefacts) -> Result<(), StageError> {
-        if !wanted.contains(GRAIN_TABLE) {
+        if !wanted.contains(GRAIN_DATA) {
             return Ok(());
         }
 

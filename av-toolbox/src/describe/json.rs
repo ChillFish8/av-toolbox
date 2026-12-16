@@ -147,7 +147,7 @@ mod tests {
         let summary = stage["summary"].as_str().expect("a summary");
         let details = stage["details"].as_str().expect("details");
         assert!(summary.starts_with("Removes noise"), "{summary}");
-        assert!(details.contains("film grain table"), "{details}");
+        assert!(details.contains("grain data"), "{details}");
     }
 
     #[test]
@@ -162,9 +162,9 @@ mod tests {
         assert!(stage["inputs"]["variadic"].is_null());
 
         let artefact = &stage["artefacts"][0];
-        assert_eq!(artefact["name"], "grain_table");
+        assert_eq!(artefact["name"], "grain_data");
         assert_eq!(artefact["kind"], "opaque");
-        assert_eq!(artefact["extension"], "tbl");
+        assert_eq!(artefact["extension"], "avds");
     }
 
     #[test]

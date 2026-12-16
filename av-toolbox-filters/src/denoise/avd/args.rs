@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::grain::{ARTEFACTS, GRAIN_TABLE, merge_grain_table};
+use super::grain::{ARTEFACTS, GRAIN_DATA, merge_grain_data};
 use super::planes::{PlaneGroup, PlaneGroups};
 use crate::planes::ChannelName;
 
@@ -415,16 +415,16 @@ impl AvdArgs for Nl4dArgs {
     const STAGE: &'static str = "av-denoise/nl4d";
     const DESCRIPTION: &'static str = "Removes noise by filtering groups of matching blocks \
                                        across neighbouring frames.\n\n\
-                                       It can hand over the grain it removed from luma as an AV1 film grain \
-                                       table, so an encoder can add similar grain back.";
+                                       It can hand over the grain it removed as a .avds grain data \
+                                       file, so a later tool or encoder can synthesize matching grain.";
 
     fn artefacts() -> &'static [ArtefactDecl] {
         ARTEFACTS
     }
 
     fn merge_artefact(name: &'static str, pieces: Vec<ArtefactPiece>) -> Result<ArtefactData, StageError> {
-        if name == GRAIN_TABLE {
-            return merge_grain_table(pieces);
+        if name == GRAIN_DATA {
+            return merge_grain_data(pieces);
         }
 
         merge_single(name, pieces)

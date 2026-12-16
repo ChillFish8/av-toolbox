@@ -23,7 +23,7 @@ const STAGE: &str = "artefacts/files";
 pub(crate) struct FilesArgs {
     /// The directory to write into, created when there is something to write.
     pub(crate) directory: PathBuf,
-    /// Artefacts to keep by name, such as `grain_table`, where `*` matches any run of characters. Every artefact
+    /// Artefacts to keep by name, such as `grain_data`, where `*` matches any run of characters. Every artefact
     /// the inputs declare is kept when unset.
     pub(crate) include: Option<Vec<Pattern>>,
     /// Artefacts to drop by name, which wins over `include`.
@@ -288,7 +288,7 @@ mod tests {
 
         let selection = Files::selection(&parsed);
 
-        assert!(selection.keeps("grain_table"));
+        assert!(selection.keeps("grain_data"));
         assert!(selection.keeps("cuts"));
         assert!(!selection.keeps("grain_debug"));
         assert!(!selection.keeps("frames"));

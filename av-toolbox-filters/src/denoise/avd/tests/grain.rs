@@ -1,14 +1,44 @@
-use av_denoise_core::{GrainChunk, GrainChunks, SceneGrain};
+use std::io::Write;
+
+use av_denoise_core::avds::{AvdsFrame, AvdsMeta, PlanesMeasured, read_avds};
+use av_denoise_core::{ChromaLayout, ChromaSiting, GrainChunk, GrainChunks, SceneGrain};
 use av_toolbox_core::{ArtefactData, ArtefactPiece};
 use serde_json::json;
 
-use crate::denoise::avd::grain::{GRAIN_TABLE, GrainLog, GrainPiece, joined_scenes, merge_grain_table};
+use crate::denoise::avd::grain::{
+    GRAIN_DATA,
+    GrainLog,
+    GrainMeta,
+    GrainPiece,
+    joined_scenes,
+    merge_grain_data,
+};
+
+fn default_meta() -> GrainMeta {
+    GrainMeta {
+        frame_rate: (25, 1),
+        width: 192,
+        height: 128,
+        bit_depth: Some(8),
+        subsampling: ChromaLayout::Yuv420,
+        chroma_siting: ChromaSiting::Left,
+        planes_measured: PlanesMeasured::LumaChroma,
+    }
+}
 
 fn measured_chunk(frames: u32) -> GrainChunk {
     let mut chunk = GrainChunk::empty();
     chunk.frames = frames;
     chunk.frame_tables = vec![5.0, 2.0, 0.3];
     chunk.frame_records = vec![1.0 / 3.0];
+
+    chunk
+}
+
+fn valid_sigma_chunk(frames: u32, sigma: f32) -> GrainChunk {
+    let mut chunk = GrainChunk::empty();
+    chunk.frames = frames;
+    chunk.frame_sigma = vec![sigma; frames as usize];
 
     chunk
 }
@@ -20,8 +50,8 @@ fn luma_chunks(chunks: Vec<GrainChunk>) -> GrainChunks {
     }
 }
 
-fn piece_of(frame_rate: (u64, u64), scenes: &[SceneGrain]) -> ArtefactPiece {
-    let grain = GrainPiece::new(frame_rate, scenes);
+fn piece_of(meta: GrainMeta, scenes: &[SceneGrain]) -> ArtefactPiece {
+    let grain = GrainPiece::new(meta, scenes);
     let artefact = grain.to_artefact().expect("encodes");
 
     ArtefactPiece {
@@ -30,36 +60,62 @@ fn piece_of(frame_rate: (u64, u64), scenes: &[SceneGrain]) -> ArtefactPiece {
     }
 }
 
+fn decode_avds(data: ArtefactData) -> (AvdsMeta, Vec<AvdsFrame>) {
+    let ArtefactData::Opaque(bytes) = data else {
+        panic!("grain data is opaque");
+    };
+    let mut file = tempfile::tempfile().expect("a temp file");
+    file.write_all(&bytes).expect("writes bytes");
+
+    read_avds(file).expect("decodes avds")
+}
+
 #[test]
 fn a_piece_round_trips_through_json_to_the_same_chunks() {
+    let meta = GrainMeta {
+        frame_rate: (24000, 1001),
+        bit_depth: Some(10),
+        ..default_meta()
+    };
     let scenes = vec![SceneGrain {
         first_frame: 48,
         chunks: vec![measured_chunk(24), measured_chunk(6)],
         chroma_chunks: Vec::new(),
     }];
-    let piece = piece_of((24000, 1001), &scenes);
+    let piece = piece_of(meta, &scenes);
 
     let decoded = GrainPiece::from_piece(piece).expect("decodes");
 
-    assert_eq!(decoded.frame_rate(), (24000, 1001));
+    assert_eq!(decoded.meta(), meta);
     assert_eq!(decoded.into_scenes(), scenes);
 }
 
 #[test]
-fn a_piece_is_handed_over_as_structured_grain_table() {
-    let grain = GrainPiece::new((25, 1), &[]);
+fn a_piece_is_handed_over_as_structured_grain_data() {
+    let meta = default_meta();
+    let grain = GrainPiece::new(meta, &[]);
 
     let artefact = grain.to_artefact().expect("encodes");
 
-    assert_eq!(artefact.name, GRAIN_TABLE);
+    assert_eq!(artefact.name, GRAIN_DATA);
     assert_eq!(
         artefact.data,
-        ArtefactData::Structured(json!({ "frame_rate": [25, 1], "scenes": [] }))
+        ArtefactData::Structured(json!({
+            "frame_rate": [25, 1],
+            "width": 192,
+            "height": 128,
+            "bit_depth": 8,
+            "subsampling": "420",
+            "chroma_siting": "left",
+            "planes_measured": "luma,chroma",
+            "scenes": []
+        }))
     );
 }
 
 #[test]
 fn the_merge_joins_the_scenes_of_every_piece() {
+    let meta = default_meta();
     let later = vec![SceneGrain {
         first_frame: 30,
         chunks: vec![measured_chunk(24)],
@@ -70,31 +126,110 @@ fn the_merge_joins_the_scenes_of_every_piece() {
         chunks: vec![measured_chunk(24)],
         chroma_chunks: Vec::new(),
     }];
-    let pieces = vec![piece_of((25, 1), &later), piece_of((25, 1), &earlier)];
+    let pieces = vec![piece_of(meta, &later), piece_of(meta, &earlier)];
 
-    let (frame_rate, scenes) = joined_scenes(pieces).expect("joins");
+    let (joined_meta, scenes) = joined_scenes(pieces).expect("joins");
     let first_frames: Vec<u64> = scenes.iter().map(|scene| scene.first_frame).collect();
 
-    assert_eq!(frame_rate, (25, 1));
+    assert_eq!(joined_meta, meta);
     assert_eq!(first_frames, vec![30, 0]);
 }
 
 #[test]
 fn pieces_at_different_frame_rates_are_refused() {
-    let pieces = vec![piece_of((25, 1), &[]), piece_of((24, 1), &[])];
+    let first = default_meta();
+    let second = GrainMeta {
+        frame_rate: (24, 1),
+        ..first
+    };
+    let pieces = vec![piece_of(first, &[]), piece_of(second, &[])];
 
-    let error = merge_grain_table(pieces).expect_err("refused");
+    let error = merge_grain_data(pieces).expect_err("refused");
 
     assert!(error.to_string().contains("frames per second"), "{error}");
 }
 
 #[test]
-fn pieces_with_no_scenes_merge_to_an_empty_table() {
-    let pieces = vec![piece_of((25, 1), &[]), piece_of((25, 1), &[])];
+fn pieces_with_different_dimensions_are_refused() {
+    let first = default_meta();
+    let second = GrainMeta { width: 320, ..first };
+    let pieces = vec![piece_of(first, &[]), piece_of(second, &[])];
 
-    let merged = merge_grain_table(pieces).expect("merges");
+    let error = merge_grain_data(pieces).expect_err("refused");
 
-    assert_eq!(merged, ArtefactData::Opaque(b"filmgrn1\n".to_vec()));
+    assert!(error.to_string().contains("320x128"), "{error}");
+}
+
+#[test]
+fn pieces_with_different_measured_planes_are_refused() {
+    let first = default_meta();
+    let second = GrainMeta {
+        planes_measured: PlanesMeasured::Luma,
+        ..first
+    };
+    let pieces = vec![piece_of(first, &[]), piece_of(second, &[])];
+
+    let error = merge_grain_data(pieces).expect_err("refused");
+
+    assert!(error.to_string().contains("measured planes"), "{error}");
+}
+
+#[test]
+fn pieces_with_no_scenes_merge_to_an_empty_avds_file() {
+    let meta = GrainMeta {
+        bit_depth: None,
+        planes_measured: PlanesMeasured::Luma,
+        ..default_meta()
+    };
+    let pieces = vec![piece_of(meta, &[]), piece_of(meta, &[])];
+
+    let merged = merge_grain_data(pieces).expect("merges");
+    let (avds_meta, rows) = decode_avds(merged);
+
+    assert!(
+        avds_meta.writer.starts_with("av-toolbox "),
+        "{}",
+        avds_meta.writer
+    );
+    assert_eq!(avds_meta.frame_rate, (25, 1));
+    assert_eq!(avds_meta.width, 192);
+    assert_eq!(avds_meta.height, 128);
+    assert_eq!(avds_meta.bit_depth, None);
+    assert_eq!(avds_meta.subsampling, ChromaLayout::Yuv420);
+    assert_eq!(avds_meta.chroma_siting, ChromaSiting::Left);
+    assert_eq!(avds_meta.planes_measured, PlanesMeasured::Luma);
+    assert_eq!(avds_meta.frames, 0);
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn pieces_with_scenes_merge_to_an_ordered_avds_file() {
+    let meta = default_meta();
+    let second_scene = vec![SceneGrain {
+        first_frame: 2,
+        chunks: vec![valid_sigma_chunk(2, 0.04)],
+        chroma_chunks: Vec::new(),
+    }];
+    let first_scene = vec![SceneGrain {
+        first_frame: 0,
+        chunks: vec![valid_sigma_chunk(2, 0.02)],
+        chroma_chunks: Vec::new(),
+    }];
+    let pieces = vec![piece_of(meta, &second_scene), piece_of(meta, &first_scene)];
+
+    let merged = merge_grain_data(pieces).expect("merges");
+    let (avds_meta, rows) = decode_avds(merged);
+
+    assert_eq!(avds_meta.frames, 4);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].frame, 0);
+    assert_eq!(rows[0].scene, 0);
+    assert!(rows[0].first_of_scene);
+    assert_eq!(rows[0].frame_sigma, Some(0.02));
+    assert_eq!(rows[2].frame, 2);
+    assert_eq!(rows[2].scene, 1);
+    assert!(rows[2].first_of_scene);
+    assert_eq!(rows[2].frame_sigma, Some(0.04));
 }
 
 #[test]
@@ -104,26 +239,26 @@ fn a_piece_that_does_not_decode_is_refused_naming_the_artefact() {
         data: ArtefactData::Structured(json!({ "frame_rate": "fast" })),
     };
 
-    let error = merge_grain_table(vec![piece]).expect_err("refused");
+    let error = merge_grain_data(vec![piece]).expect_err("refused");
 
-    assert!(error.to_string().contains(GRAIN_TABLE), "{error}");
+    assert!(error.to_string().contains(GRAIN_DATA), "{error}");
 }
 
 #[test]
 fn an_opaque_piece_is_refused_naming_the_artefact() {
     let piece = ArtefactPiece {
         chunk: None,
-        data: ArtefactData::Opaque(b"filmgrn1\n".to_vec()),
+        data: ArtefactData::Opaque(b"not json".to_vec()),
     };
 
-    let error = merge_grain_table(vec![piece]).expect_err("refused");
+    let error = merge_grain_data(vec![piece]).expect_err("refused");
 
-    assert!(error.to_string().contains(GRAIN_TABLE), "{error}");
+    assert!(error.to_string().contains(GRAIN_DATA), "{error}");
 }
 
 #[test]
 fn a_scene_starts_at_the_first_frame_seen() {
-    let mut log = GrainLog::new((25, 1));
+    let mut log = GrainLog::new(default_meta());
 
     log.restart();
     log.saw(12);
@@ -142,38 +277,42 @@ fn a_scene_starts_at_the_first_frame_seen() {
 
 #[test]
 fn a_stream_with_no_chunks_keeps_no_scene() {
-    let mut log = GrainLog::new((25, 1));
+    let mut log = GrainLog::new(default_meta());
 
     log.restart();
     log.saw(0);
     log.keep(GrainChunks::default());
     let artefact = log.take_piece().expect("encodes");
+    let piece = ArtefactPiece {
+        chunk: None,
+        data: artefact.data,
+    };
+    let scenes = GrainPiece::from_piece(piece).expect("decodes").into_scenes();
 
-    assert_eq!(
-        artefact.data,
-        ArtefactData::Structured(json!({ "frame_rate": [25, 1], "scenes": [] }))
-    );
+    assert!(scenes.is_empty());
 }
 
 #[test]
 fn taking_a_piece_empties_the_log() {
-    let mut log = GrainLog::new((25, 1));
+    let mut log = GrainLog::new(default_meta());
 
     log.restart();
     log.saw(0);
     log.keep(luma_chunks(vec![measured_chunk(2)]));
     log.take_piece().expect("encodes");
     let second = log.take_piece().expect("encodes");
+    let piece = ArtefactPiece {
+        chunk: None,
+        data: second.data,
+    };
+    let scenes = GrainPiece::from_piece(piece).expect("decodes").into_scenes();
 
-    assert_eq!(
-        second.data,
-        ArtefactData::Structured(json!({ "frame_rate": [25, 1], "scenes": [] }))
-    );
+    assert!(scenes.is_empty());
 }
 
 #[test]
 fn a_restart_starts_a_new_scene_at_its_own_first_frame() {
-    let mut log = GrainLog::new((25, 1));
+    let mut log = GrainLog::new(default_meta());
 
     log.restart();
     log.saw(0);
@@ -201,7 +340,7 @@ fn a_piece_with_a_non_finite_statistic_is_refused() {
         chunks: vec![chunk],
         chroma_chunks: Vec::new(),
     }];
-    let grain = GrainPiece::new((25, 1), &scenes);
+    let grain = GrainPiece::new(default_meta(), &scenes);
 
     let error = grain.to_artefact().expect_err("refused");
 
