@@ -56,6 +56,7 @@ use self::plan::{
     is_source_region,
     region_is_supported,
     source_budget,
+    source_step_headroom,
 };
 pub(crate) use self::region::{AggregateSide, WorkerSlot};
 use self::region::{DisperseSide, ExchangedRegion, PassthroughRegion, PreparedRegion, SourceRegion};
@@ -330,12 +331,15 @@ impl Engine {
                     let runner = RegionRunner::new(nodes, edges)
                         .routed_on(region.route())
                         .profiled(profiler.clone())
-                        .collecting(artefacts.clone());
+                        .collecting(artefacts.clone())
+                        .with_async_unload(ASYNC_UNLOAD_DEPTH);
+                    let step_headroom = source_step_headroom(formats, region);
 
                     prepared.push(PreparedRegion::Source(SourceRegion {
                         runner,
                         context,
                         budget,
+                        step_headroom,
                         exhausted,
                         downstream,
                     }));

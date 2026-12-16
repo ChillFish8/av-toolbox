@@ -9,6 +9,7 @@ use crate::{
     Channel,
     ChromaLocation,
     ColourInfo,
+    FrameBudget,
     FrameContext,
     FrameFormat,
     FrameLayout,
@@ -492,5 +493,110 @@ fn a_batch_in_flight_keeps_its_frame_while_the_next_frame_is_written() {
             .enumerate()
             .position(|(at, sample)| *sample != base + at as u32);
         assert_eq!(wrong, None, "frame {index} came back holding other samples there");
+    }
+}
+
+#[test]
+fn wait_host_recycles_host_buffers_without_charging_the_budget() {
+    let budget = FrameBudget::new(1 << 20);
+    let context = backend().frame_context().with_budget(budget.clone());
+
+    let frame_fmt = frames_format();
+    let mut first_frame_ptrs = Vec::new();
+    for round in 0..4u8 {
+        let uploaded = filled(&frame_fmt, 10 + round);
+        let load_item = LoadItem::new(&uploaded, FrameMeta::at(u64::from(round)));
+        let loaded = context.load_one(&load_item).expect("frame should load");
+        let landed = context
+            .unload_one(loaded)
+            .expect("readback should start")
+            .wait_host()
+            .expect("frame should land");
+
+        assert_eq!(
+            budget.outstanding(),
+            0,
+            "readback host buffers must not charge the budget"
+        );
+        assert_eq!(landed.meta().index, u64::from(round));
+
+        let returned = landed.into_frame().expect("a frame came back");
+        let mut ptrs = Vec::new();
+        for channel in [Channel::Y, Channel::U, Channel::V] {
+            let plane = returned.plane(channel).expect("yuv carries every channel");
+            let expected = uploaded.plane(channel).expect("yuv carries every channel");
+            assert_plane_matches(plane.bytes(), expected, &format!("frame {round} {channel}"));
+            ptrs.push(plane.bytes().as_ptr());
+        }
+
+        ptrs.sort_unstable();
+        if first_frame_ptrs.is_empty() {
+            first_frame_ptrs = ptrs;
+        } else {
+            assert_eq!(
+                ptrs, first_frame_ptrs,
+                "frame planes should recycle from the host pool"
+            );
+        }
+
+        drop(returned);
+        assert_eq!(context.host_free_buffers(), 3);
+    }
+
+    let plain_mask = mask_format(32, 32);
+    let mut first_mask_ptr = None;
+    for round in 0..3u8 {
+        let uploaded = filled(&plain_mask, 40 + round);
+        let load_item = LoadItem::new(&uploaded, FrameMeta::at(10 + u64::from(round)));
+        let loaded = context.load_one(&load_item).expect("mask should load");
+        let landed = context
+            .unload_one(loaded)
+            .expect("readback should start")
+            .wait_host()
+            .expect("mask should land");
+
+        assert_eq!(budget.outstanding(), 0);
+        assert_eq!(landed.meta().index, 10 + u64::from(round));
+
+        let returned = landed.into_mask().expect("a mask came back");
+        assert!(returned.chroma_plane().is_none());
+        let expected = uploaded.plane(Channel::Y).expect("mask carries full plane");
+        assert_plane_matches(returned.plane().bytes(), expected, &format!("mask {round}"));
+
+        let ptr = returned.plane().bytes().as_ptr();
+        match first_mask_ptr {
+            Some(expected_ptr) => assert_eq!(ptr, expected_ptr),
+            None => first_mask_ptr = Some(ptr),
+        }
+    }
+
+    let chroma_mask = StreamFormat::Mask(chroma_mask_format());
+    let mut first_chroma_ptrs = None;
+    for round in 0..3u8 {
+        let uploaded = filled(&chroma_mask, 80 + round);
+        let load_item = LoadItem::new(&uploaded, FrameMeta::at(20 + u64::from(round)));
+        let loaded = context.load_one(&load_item).expect("chroma mask should load");
+        let landed = context
+            .unload_one(loaded)
+            .expect("readback should start")
+            .wait_host()
+            .expect("chroma mask should land");
+
+        assert_eq!(budget.outstanding(), 0);
+        assert_eq!(landed.meta().index, 20 + u64::from(round));
+
+        let returned = landed.into_mask().expect("a chroma mask came back");
+        let full = returned.plane().bytes();
+        let chroma = returned.chroma_plane().expect("mask carries chroma").bytes();
+        let expected_full = uploaded.plane(Channel::Y).expect("full plane");
+        let expected_chroma = uploaded.plane(Channel::U).expect("chroma plane");
+        assert_plane_matches(full, expected_full, &format!("chroma mask {round} full"));
+        assert_plane_matches(chroma, expected_chroma, &format!("chroma mask {round} chroma"));
+
+        let ptrs = (full.as_ptr(), chroma.as_ptr());
+        match first_chroma_ptrs {
+            Some(expected_ptrs) => assert_eq!(ptrs, expected_ptrs),
+            None => first_chroma_ptrs = Some(ptrs),
+        }
     }
 }

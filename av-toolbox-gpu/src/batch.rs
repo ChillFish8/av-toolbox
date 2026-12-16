@@ -178,12 +178,23 @@ pub struct PendingBatch {
     read: Option<DeviceRead>,
     map: PlaneMap,
     items: Vec<StreamItem>,
+    host: HostPool,
 }
 
 impl PendingBatch {
     /// A batch over `read`, which covers every plane `map` names in map order.
-    pub(crate) fn new(read: Option<DeviceRead>, map: PlaneMap, items: Vec<StreamItem>) -> Self {
-        Self { read, map, items }
+    pub(crate) fn new(
+        read: Option<DeviceRead>,
+        map: PlaneMap,
+        items: Vec<StreamItem>,
+        host: HostPool,
+    ) -> Self {
+        Self {
+            read,
+            map,
+            items,
+            host,
+        }
     }
 
     /// Blocks until the read lands, then cuts it into one item per set of planes.
@@ -195,17 +206,27 @@ impl PendingBatch {
     }
 
     /// Blocks until a single-item readback lands and returns it as a [HostStreamItem].
-    pub fn wait_host(self) -> Result<HostStreamItem, RuntimeError> {
-        let landed = self
-            .wait()?
-            .into_iter()
-            .next()
-            .expect("a batch of one item lands as exactly one item");
+    pub fn wait_host(mut self) -> Result<HostStreamItem, RuntimeError> {
+        assert_eq!(
+            self.items.len(),
+            1,
+            "a batch of one item lands as exactly one item",
+        );
 
-        let meta = landed.meta().clone();
-        let (format, planes) = landed.into_planes().into_parts();
+        let format = self.items[0].format();
+        let meta = self.items[0].meta().clone();
 
-        Ok(HostPool::adopt_item(format, planes, meta))
+        let Some(read) = self.read.take() else {
+            let empty: Vec<&[u8]> = vec![&[]; format.plane_sizes().len()];
+            return Ok(self.host.copy_item(format, &empty, meta));
+        };
+
+        read.finish_with(|slices| {
+            self.map.check(slices)?;
+            let item = self.host.copy_item(format, slices, meta);
+
+            Ok(item)
+        })
     }
 
     /// Waits, reusing `dst`'s allocations rather than making new ones.
@@ -387,7 +408,7 @@ mod tests {
         let map = PlaneMap::for_items(&items);
 
         if map.shapes().is_empty() {
-            return PendingBatch::new(None, map, items);
+            return PendingBatch::new(None, map, items, HostPool::new());
         }
 
         let ranges: Vec<_> = map
@@ -406,7 +427,7 @@ mod tests {
             .collect();
         let read = pool.read(&ranges).expect("fake read starts");
 
-        PendingBatch::new(Some(read), map, items)
+        PendingBatch::new(Some(read), map, items, HostPool::new())
     }
 
     fn scripted_batch(
@@ -430,7 +451,12 @@ mod tests {
             buffers,
         };
 
-        PendingBatch::new(Some(DeviceRead::Fake(Box::new(read))), map, items)
+        PendingBatch::new(
+            Some(DeviceRead::Fake(Box::new(read))),
+            map,
+            items,
+            HostPool::new(),
+        )
     }
 
     #[test]

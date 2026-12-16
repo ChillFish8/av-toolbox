@@ -126,6 +126,11 @@ impl FrameContext {
         self.pool.budget()
     }
 
+    #[cfg(test)]
+    pub(crate) fn host_free_buffers(&self) -> usize {
+        self.host.free_buffers()
+    }
+
     /// A frame of `format`, carrying `meta`.
     ///
     /// Its planes are recycled memory holding an earlier frame's samples, so a stage that writes
@@ -224,7 +229,7 @@ impl FrameContext {
     pub fn unload(&self, items: Vec<StreamItem>) -> Result<PendingBatch, RuntimeError> {
         let map = PlaneMap::for_items(&items);
         if map.shapes().is_empty() {
-            return Ok(PendingBatch::new(None, map, items));
+            return Ok(PendingBatch::new(None, map, items, self.host.clone()));
         }
 
         let ranges: Vec<_> = map
@@ -243,7 +248,7 @@ impl FrameContext {
             .collect();
         let read = self.pool.read(&ranges)?;
 
-        Ok(PendingBatch::new(Some(read), map, items))
+        Ok(PendingBatch::new(Some(read), map, items, self.host.clone()))
     }
 
     /// The batch of one: unloads `item` and hands back the single result.
@@ -872,19 +877,28 @@ mod tests {
     }
 
     #[test]
-    fn unloaded_frames_free_their_memory_rather_than_filling_the_host_pool() {
+    fn unloaded_frames_recycle_their_buffers_through_the_host_pool() {
         let allocator = Arc::new(CountingAllocator::new(64));
         let context = FrameContext::for_testing(allocator, capabilities());
+        let mut first_luma_ptr = None;
 
         for index in 0..100 {
             let frame = context.alloc_frame(&frame_format(), FrameMeta::at(index));
             let landed = context
                 .unload_host(StreamItem::Frame(frame))
                 .expect("the fake lands");
-            drop(landed);
+            let host_frame = landed.into_frame().expect("a frame came back");
+            let luma_ptr = host_frame.plane(Channel::Y).expect("luma").bytes().as_ptr();
+
+            match first_luma_ptr {
+                Some(expected) => assert_eq!(luma_ptr, expected),
+                None => first_luma_ptr = Some(luma_ptr),
+            }
+
+            drop(host_frame);
         }
 
-        assert_eq!(context.host.free_buffers(), 0);
+        assert_eq!(context.host.free_buffers(), 3);
     }
 
     #[test]

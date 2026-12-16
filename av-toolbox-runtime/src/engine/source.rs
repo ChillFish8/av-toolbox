@@ -11,6 +11,7 @@ pub(super) fn run_source(region: SourceRegion, cancel: &Cancel) -> Result<(), Ru
         mut runner,
         mut context,
         budget,
+        step_headroom,
         exhausted,
         downstream,
     } = region;
@@ -18,6 +19,13 @@ pub(super) fn run_source(region: SourceRegion, cancel: &Cancel) -> Result<(), Ru
     runner.start(&mut context)?;
 
     loop {
+        if runner.has_pending_unloads() && budget.outstanding().saturating_add(step_headroom) > budget.limit()
+        {
+            let drained = runner.drain_unloads(&mut context)?;
+            forward(&downstream, drained);
+            check_budget(&budget)?;
+        }
+
         let produced = runner.run(&mut context, Vec::new())?;
         forward(&downstream, produced);
         check_budget(&budget)?;

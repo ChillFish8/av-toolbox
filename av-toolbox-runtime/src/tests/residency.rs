@@ -1,11 +1,11 @@
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use av_toolbox_core::Crossing;
 use av_toolbox_graph::{NodeRole, Routing};
 
-use crate::Settings;
 use crate::engine::tests as engine;
+use crate::{Profiling, Settings};
 
 fn crossings_of(graph: &av_toolbox_graph::CompiledGraph, crossing: Crossing) -> usize {
     graph
@@ -347,5 +347,178 @@ fn async_unload_cancels_cleanly_while_batches_are_in_flight() {
     .expect("cancelled run finishes cleanly");
 
     assert!(report.cancelled);
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_in_source_region_overlaps_and_preserves_order_records_limit_and_cancel() {
+    let frame = engine::format().total_bytes();
+
+    // 1. Depth-2 overlap + exact frame & MetaRecord ordering in a single SourceRegion.
+    let property = "async_unload_in_source_region_overlaps_and_preserves_order";
+    engine::clear_flows();
+    engine::SOURCE_BUDGET_PEAK.store(0, Ordering::SeqCst);
+
+    let mut mark = engine::marking_spec("mark", "input", 1, false);
+    mark.workers = None;
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 8], 0),
+        mark,
+        engine::host_pass_spec("host", "mark", None),
+        engine::flow_recording_spec("log", "host"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    let plan = graph.execution_plan().expect("planned");
+    assert_eq!(
+        plan.regions().len(),
+        1,
+        "pipeline must fuse into one SourceRegion"
+    );
+    assert_eq!(crossings_of(&graph, Crossing::Upload), 1);
+    assert_eq!(crossings_of(&graph, Crossing::Unload), 1);
+
+    let report = engine::run_with_watchdog(
+        engine::engine_from(&graph, &solved, Settings::default()),
+        property,
+    );
+    assert_eq!(report.frames, 8);
+    assert!(
+        engine::SOURCE_BUDGET_PEAK.load(Ordering::SeqCst) >= 2 * frame,
+        "depth-2 async unload keeps frame N on device while frame N+1 is produced",
+    );
+
+    let flows = engine::FLOWS.lock().expect("not poisoned").clone();
+    let expected_flows: Vec<String> = (0..8)
+        .flat_map(|index| [format!("frame {index}"), format!("mark filter.mark {index}")])
+        .chain(std::iter::once("chunk filter.mark 8".to_string()))
+        .collect();
+    assert_eq!(flows, expected_flows);
+    engine::assert_every_thread_exited(property);
+
+    // 2. frame_limit flushes in-flight unloads cleanly.
+    let property = "async_unload_in_source_region_respects_frame_limit";
+    engine::clear_recorded();
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 12], 0),
+        engine::filter_spec("filter", "input", None),
+        engine::host_sink_spec("out", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    assert_eq!(graph.execution_plan().expect("planned").regions().len(), 1);
+    let settings = Settings {
+        frame_limit: Some(5),
+        ..Settings::default()
+    };
+    let report = engine::run_with_watchdog(engine::engine_from(&graph, &solved, settings), property);
+    assert_eq!(report.frames, 5);
+    assert_eq!(engine::recorded_indices(), vec![0, 1, 2, 3, 4]);
+    engine::assert_every_thread_exited(property);
+
+    // 3. Cancellation drains cleanly while batches are in flight.
+    let property = "async_unload_in_source_region_cancels_cleanly";
+    let (got_sender, got_receiver) = mpsc::channel();
+    let (release_sender, release_receiver) = mpsc::channel();
+    *engine::GATED_GOT.lock().expect("not poisoned") = Some(got_sender);
+    *engine::GATED_RELEASE.lock().expect("not poisoned") = Some(release_receiver);
+
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 16], 0),
+        engine::filter_spec("filter", "input", None),
+        engine::gated_spec("out", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    assert_eq!(graph.execution_plan().expect("planned").regions().len(), 1);
+    let run_engine = engine::engine_from(&graph, &solved, Settings::default());
+
+    let report = engine::run_driven_with_watchdog(run_engine, property, |cancel| {
+        got_receiver
+            .recv_timeout(engine::WATCHDOG)
+            .expect("first frame reaches gated sink");
+        cancel.stop();
+        release_sender.send(()).ok();
+        drop(release_sender);
+    })
+    .expect("cancelled run finishes cleanly");
+
+    assert!(report.cancelled);
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_in_source_region_never_deadlocks_under_two_frame_budget() {
+    let property = "async_unload_in_source_region_never_deadlocks_under_two_frame_budget";
+    engine::clear_recorded();
+    engine::SOURCE_BUDGET_PEAK.store(0, Ordering::SeqCst);
+    let frame = engine::format().total_bytes();
+
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 24], 0),
+        engine::filter_spec("filter", "input", None),
+        engine::host_sink_spec("out", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    let plan = graph.execution_plan().expect("planned");
+    assert_eq!(
+        plan.regions().len(),
+        1,
+        "pipeline must fuse into one SourceRegion"
+    );
+
+    let settings = Settings {
+        frame_budget: Some(2 * frame),
+        ..Settings::default()
+    };
+    let report = engine::run_with_watchdog(engine::engine_from(&graph, &solved, settings), property);
+
+    assert_eq!(report.frames, 24);
+    assert_eq!(engine::recorded_indices(), (0..24).collect::<Vec<_>>());
+    assert!(engine::SOURCE_BUDGET_PEAK.load(Ordering::SeqCst) <= 2 * frame);
+    engine::assert_every_thread_exited(property);
+}
+
+#[test]
+fn async_unload_in_source_region_disables_under_profiling() {
+    let property = "async_unload_in_source_region_disables_under_profiling";
+    engine::clear_recorded();
+    engine::SOURCE_BUDGET_PEAK.store(0, Ordering::SeqCst);
+    let frame = engine::format().total_bytes();
+
+    let specs = vec![
+        engine::host_source_spec("input", &[0; 8], 0),
+        engine::filter_spec("filter", "input", None),
+        engine::host_sink_spec("out", "filter"),
+    ];
+    let (graph, solved) = engine::planned_graph(&specs);
+    let plan = graph.execution_plan().expect("planned");
+    assert_eq!(
+        plan.regions().len(),
+        1,
+        "pipeline must fuse into one SourceRegion"
+    );
+
+    let profiling = Profiling {
+        sync: Arc::new(|| Ok(())),
+        warmup: 2,
+    };
+    let settings = Settings {
+        profiling: Some(profiling),
+        ..Settings::default()
+    };
+    let report = engine::run_with_watchdog(engine::engine_from(&graph, &solved, settings), property);
+
+    assert_eq!(report.frames, 8);
+    assert_eq!(engine::recorded_indices(), (0..8).collect::<Vec<_>>());
+    assert_eq!(
+        engine::SOURCE_BUDGET_PEAK.load(Ordering::SeqCst),
+        frame,
+        "profiling must disable depth-2 async unload on SourceRegion",
+    );
+    assert_eq!(report.timings.len(), graph.nodes().len());
+    for timing in &report.timings {
+        assert_eq!(
+            timing.frames, 6,
+            "every node must record exact post-warmup frame count"
+        );
+    }
     engine::assert_every_thread_exited(property);
 }

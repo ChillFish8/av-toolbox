@@ -137,11 +137,6 @@ impl HostPlanes {
             (StreamFormat::Mask(_), _) => None,
         }
     }
-
-    /// The format and the planes themselves, moved rather than copied.
-    pub(crate) fn into_parts(self) -> (StreamFormat, Vec<Vec<u8>>) {
-        (self.format, self.planes)
-    }
 }
 
 #[cfg(test)]
