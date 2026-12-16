@@ -449,6 +449,32 @@ pub fn eedi3_fields_with_check_capacity(
     run_fields(client, &passes, capacity.min(PERSISTENT_CAPACITY))
 }
 
+pub(super) fn same_plane(left: DevicePlane<'_>, right: DevicePlane<'_>) -> bool {
+    let left_range = left.range();
+    let right_range = right.range();
+    let same_buffer = left_range.buffer.id() == right_range.buffer.id();
+    let same_slice = left_range.offset == right_range.offset && left_range.bytes == right_range.bytes;
+    let same_size = left.width() == right.width() && left.height() == right.height();
+
+    same_buffer && same_slice && same_size
+}
+
+pub(super) fn same_optional_plane(left: Option<DevicePlane<'_>>, right: Option<DevicePlane<'_>>) -> bool {
+    match (left, right) {
+        (Some(left_plane), Some(right_plane)) => same_plane(left_plane, right_plane),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn share_path_sources(pass: &FieldPass<'_>, other: &FieldPass<'_>) -> bool {
+    let same_input = same_plane(pass.input, other.input);
+    let same_mask = same_optional_plane(pass.mclip, other.mclip);
+    let same_shape = pass.width == other.width && pass.height == other.height && pass.rows == other.rows;
+
+    same_input && same_mask && same_shape && pass.settings == other.settings
+}
+
 fn rebuild_field(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuError> {
     if pass.mclip.is_some() {
         mask::mark_active_edges(client, pass)?;
@@ -460,23 +486,42 @@ fn rebuild_field(client: &GpuClient, pass: &FieldPass<'_>) -> Result<(), GpuErro
     interpolate::interpolate(client, pass)
 }
 
+fn rebuild_fields(client: &GpuClient, pass: &FieldPass<'_>, other: &FieldPass<'_>) -> Result<(), GpuError> {
+    if pass.mclip.is_some() {
+        mask::mark_active_edges(client, pass)?;
+        mask::find_lenders(client, pass)?;
+        mask::mark_active_edges(client, other)?;
+        mask::find_lenders(client, other)?;
+    }
+
+    path::search_paths_both(client, pass, other)?;
+    interpolate::backtrack_both(client, pass, other)?;
+    interpolate::interpolate_both(client, pass, other)
+}
+
 fn run_fields(client: &GpuClient, passes: &[FieldPass<'_>], capacity: u32) -> Result<Eedi3Check, GpuError> {
     assert!(!passes.is_empty(), "an EEDI3 run needs at least one field pass");
 
     let first_pass = &passes[0];
     let chosen = chosen_check(&first_pass.settings, first_pass.width, capacity);
 
-    if chosen == Eedi3Check::Persistent {
-        for pass in passes {
-            rebuild_field(client, pass)?;
-        }
+    match passes {
+        [pass, other] if share_path_sources(pass, other) => {
+            rebuild_fields(client, pass, other)?;
+        },
+        _ => {
+            for pass in passes {
+                rebuild_field(client, pass)?;
+            }
+        },
+    }
 
+    if chosen == Eedi3Check::Persistent {
         check::persistent_check(client, passes, capacity)?;
         return Ok(chosen);
     }
 
     for pass in passes {
-        rebuild_field(client, pass)?;
         check::assemble(client, pass)?;
 
         if chosen == Eedi3Check::PerRow {

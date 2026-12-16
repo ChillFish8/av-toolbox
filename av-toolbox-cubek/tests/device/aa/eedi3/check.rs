@@ -163,3 +163,33 @@ fn both_parities_in_one_launch_match_two_single_passes() {
         assert_together_matches_single(case, Some(1));
     }
 }
+
+#[test]
+fn max_tiled_window_and_vcheck_edges_match_reference() {
+    let mut tally = CloseDecisionTally::new();
+
+    for vcheck in [1, 2, 3] {
+        let label = format!("mdis 31 nrad 3 vcheck {vcheck}");
+        let mut case = noisy_bands_case(&label, 256, 40);
+        case.parameters.mdis = 31;
+        case.parameters.nrad = 3;
+        case.parameters.vcheck = vcheck;
+
+        let passes = on_device(&case);
+        compare_passes(&mut tally, &case, &passes);
+        assert_checks_agree(&case, None, 1);
+        assert_together_matches_single(&case, None);
+    }
+
+    let mut wide = noisy_bands_case("1025 wide mdis 31 nrad 3", 1025, 24);
+    wide.parameters.mdis = 31;
+    wide.parameters.nrad = 3;
+    wide.parameters.vcheck = 2;
+
+    let wide_passes = on_device(&wide);
+    compare_passes(&mut tally, &wide, &wide_passes);
+    assert_checks_agree(&wide, None, 1);
+    assert_together_matches_single(&wide, None);
+
+    assert_tally(&tally, "max tiled window and vcheck edges");
+}

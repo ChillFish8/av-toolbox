@@ -9,7 +9,6 @@ use super::{plane_row, row_start, sample_at};
 
 pub const PERSISTENT_CAPACITY: u32 = 4096;
 const PERSISTENT_WRITTEN_LEN: usize = (2 * PERSISTENT_CAPACITY) as usize;
-const PERSISTENT_THREADS: u32 = 256;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -18,6 +17,16 @@ pub struct Eedi3AssemblePush {
     pub row_stride: u32,
     pub width: u32,
     pub offset: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CopyKeptPush {
+    pub samples: u32,
+    pub row_stride: u32,
+    pub width: u32,
+    pub offset: u32,
+    pub other_offset: u32,
 }
 
 #[repr(C)]
@@ -42,9 +51,7 @@ pub struct PersistentCheckPush {
     pub width: u32,
     pub height: u32,
     pub rows: u32,
-    pub offset: u32,
     pub first_rebuilt: u32,
-    pub other_offset: u32,
     pub other_first_rebuilt: u32,
     pub peak: u32,
     pub vcheck: u32,
@@ -82,6 +89,54 @@ pub fn eedi3_assemble_kernel(
     }
 }
 
+#[spirv(compute(threads(256)))]
+pub fn eedi3_copy_kept_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &CopyKeptPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f32],
+) {
+    let position = linear_id_2d(gid.x, gid.y, push.row_stride);
+    if position >= push.samples {
+        return;
+    }
+
+    let field_row = position / push.width;
+    let column = position % push.width;
+    let kept_index = ((2 * field_row + push.offset) * push.width + column) as usize;
+    let value = unsafe { *input.index_unchecked(kept_index) };
+
+    unsafe {
+        *output.index_unchecked_mut(kept_index) = value;
+    }
+}
+
+#[spirv(compute(threads(256)))]
+pub fn eedi3_copy_kept_both_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &CopyKeptPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] other_output: &mut [f32],
+) {
+    let position = linear_id_2d(gid.x, gid.y, push.row_stride);
+    if position >= push.samples {
+        return;
+    }
+
+    let field_row = position / push.width;
+    let column = position % push.width;
+    let kept_index = ((2 * field_row + push.offset) * push.width + column) as usize;
+    let other_kept_index = ((2 * field_row + push.other_offset) * push.width + column) as usize;
+    let value = unsafe { *input.index_unchecked(kept_index) };
+    let other_value = unsafe { *input.index_unchecked(other_kept_index) };
+
+    unsafe {
+        *output.index_unchecked_mut(kept_index) = value;
+        *other_output.index_unchecked_mut(other_kept_index) = other_value;
+    }
+}
+
 #[inline(always)]
 fn combine(first: i32, second: i32, vcheck: u32) -> i32 {
     if vcheck == 1 {
@@ -115,13 +170,7 @@ struct CheckReads {
 }
 
 #[inline(always)]
-fn blend_check(
-    reads: &CheckReads,
-    fallback: i32,
-    direction: i32,
-    vcheck: u32,
-    weights: &CheckWeights,
-) -> i32 {
+fn blend_strength(reads: &CheckReads, direction: i32, vcheck: u32, weights: &CheckWeights) -> f32 {
     let top = (reads.checked_above + reads.here_behind + 1) >> 1;
     let bottom = (reads.here_ahead + reads.unchecked_below + 1) >> 1;
     let top_variation = (reads.checked_above - reads.kept_above_ahead).abs()
@@ -140,23 +189,42 @@ fn blend_check(
     let change_weight = change as f32 * weights.reciprocal1;
     let lean_left = weights.vthresh2 - direction.abs() as f32;
     let lean_weight = (lean_left * weights.reciprocal2).max(0.0);
-    let strongest = offset_weight.max(change_weight).max(lean_weight);
-    let weight = strongest.min(1.0);
-    let keep = 1.0 - weight;
-    let here_sample = reads.here as f32;
-    let fallback_sample = fallback as f32;
 
-    let kept_part = mul_exact(keep, here_sample);
-    let fallback_part = mul_exact(weight, fallback_sample);
-    let blended = kept_part + fallback_part;
-
-    blended as i32
+    offset_weight.max(change_weight).max(lean_weight)
 }
 
 #[inline(always)]
 fn shifted(column: u32, shift: i32, width: u32) -> u32 {
     let moved = column as i32 + shift;
     moved.clamp(0, width as i32 - 1) as u32
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "EEDI3 fallback helper")]
+fn fallback_with_near(
+    input: &[f32],
+    sclip: &[f32],
+    row: u32,
+    column: u32,
+    width: u32,
+    height: u32,
+    peak: u32,
+    has_sclip: bool,
+    near_above: i32,
+    near_below: i32,
+) -> i32 {
+    if has_sclip {
+        unsafe { *sclip.index_unchecked((row * width + column) as usize) as i32 }
+    } else {
+        let signed_row = row as i32;
+        let signed_column = column as i32;
+        let far_above_start = row_start(signed_row - 3, width, height);
+        let far_below_start = row_start(signed_row + 3, width, height);
+        let far_above = sample_at(input, far_above_start, signed_column, width);
+        let far_below = sample_at(input, far_below_start, signed_column, width);
+        let numerator = 9 * (near_above + near_below) - (far_above + far_below) + 8;
+        clamped_sixteenth(numerator, peak)
+    }
 }
 
 #[inline(always)]
@@ -174,18 +242,11 @@ fn fallback_value(
     if has_sclip {
         unsafe { *sclip.index_unchecked((row * width + column) as usize) as i32 }
     } else {
-        let signed_row = row as i32;
-        let signed_column = column as i32;
-        let near_above_start = (row - 1) * width;
-        let near_below_start = (row + 1) * width;
-        let far_above_start = row_start(signed_row - 3, width, height);
-        let far_below_start = row_start(signed_row + 3, width, height);
-        let near_above = sample_at(input, near_above_start, signed_column, width);
-        let near_below = sample_at(input, near_below_start, signed_column, width);
-        let far_above = sample_at(input, far_above_start, signed_column, width);
-        let far_below = sample_at(input, far_below_start, signed_column, width);
-        let numerator = 9 * (near_above + near_below) - (far_above + far_below) + 8;
-        clamped_sixteenth(numerator, peak)
+        let near_above = unsafe { *input.index_unchecked(((row - 1) * width + column) as usize) as i32 };
+        let near_below = unsafe { *input.index_unchecked(((row + 1) * width + column) as usize) as i32 };
+        fallback_with_near(
+            input, sclip, row, column, width, height, peak, false, near_above, near_below,
+        )
     }
 }
 
@@ -208,19 +269,22 @@ fn check_direction(directions: &[i32], here_start: u32, width: u32, column: u32)
 
 #[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "EEDI3 reliability check blend helper")]
-fn blend_checked(
+fn resolve_nonzero_direction(
     input: &[f32],
     rebuilt: &[f32],
+    sclip: &[f32],
     checked_above: i32,
-    fallback: i32,
     direction: i32,
     column: u32,
     ahead: u32,
     field_row: u32,
     width: u32,
+    height: u32,
     row: u32,
+    peak: u32,
     vcheck: u32,
     weights: &CheckWeights,
+    has_sclip: bool,
 ) -> i32 {
     let here_start = field_row * width;
     let below_start = here_start + width;
@@ -239,7 +303,33 @@ fn blend_checked(
         kept_below_behind: unsafe { *input.index_unchecked((kept_below_start + behind) as usize) as i32 },
     };
 
-    blend_check(&reads, fallback, direction, vcheck, weights)
+    let strongest = blend_strength(&reads, direction, vcheck, weights);
+    if strongest <= 0.0 {
+        return reads.here;
+    }
+
+    let fallback = fallback_with_near(
+        input,
+        sclip,
+        row,
+        column,
+        width,
+        height,
+        peak,
+        has_sclip,
+        reads.kept_above,
+        reads.kept_below,
+    );
+    if strongest >= 1.0 {
+        return fallback;
+    }
+
+    let keep = 1.0 - strongest;
+    let kept_part = mul_exact(keep, reads.here as f32);
+    let fallback_part = mul_exact(strongest, fallback as f32);
+    let blended = kept_part + fallback_part;
+
+    blended as i32
 }
 
 #[spirv(compute(threads(256)))]
@@ -264,6 +354,7 @@ pub fn eedi3_check_row_kernel(
 
     let row = plane_row(push.field_row, push.first_rebuilt);
     let checked_start = (row - 2) * push.width;
+    let has_sclip = has_sclip_flag != 0;
     let weights = CheckWeights {
         reciprocal0: push.reciprocal0,
         reciprocal1: push.reciprocal1,
@@ -271,36 +362,38 @@ pub fn eedi3_check_row_kernel(
         vthresh2: push.vthresh2,
     };
 
-    let fallback = fallback_value(
-        input,
-        sclip,
-        row,
-        column,
-        push.width,
-        push.height,
-        push.peak,
-        has_sclip_flag != 0,
-    );
     let direction = check_direction(directions, push.field_row * push.width, push.width, column);
     let value = if direction != 0 {
         let ahead = shifted(column, direction, push.width);
         let checked_above = unsafe { *output.index_unchecked((checked_start + ahead) as usize) as i32 };
-        blend_checked(
+        resolve_nonzero_direction(
             input,
             rebuilt,
+            sclip,
             checked_above,
-            fallback,
             direction,
             column,
             ahead,
             push.field_row,
             push.width,
+            push.height,
             row,
+            push.peak,
             push.vcheck,
             &weights,
+            has_sclip,
         )
     } else {
-        fallback
+        fallback_value(
+            input,
+            sclip,
+            row,
+            column,
+            push.width,
+            push.height,
+            push.peak,
+            has_sclip,
+        )
     };
 
     unsafe {
@@ -310,18 +403,17 @@ pub fn eedi3_check_row_kernel(
 
 #[inline(always)]
 #[expect(clippy::too_many_arguments, reason = "EEDI3 persistent parity helper")]
-fn check_parity(
+fn check_parity<const THREADS: u32>(
     input: &[f32],
     rebuilt: &[f32],
     directions: &[i32],
     sclip: &[f32],
     output: &mut [f32],
-    written: &mut [f32; PERSISTENT_WRITTEN_LEN],
+    written: &mut [i32; PERSISTENT_WRITTEN_LEN],
     lid_x: u32,
     width: u32,
     height: u32,
     rows: u32,
-    offset: u32,
     first_rebuilt: u32,
     peak: u32,
     vcheck: u32,
@@ -330,60 +422,162 @@ fn check_parity(
 ) {
     let mut field_row = 0u32;
     while field_row < rows {
-        let kept_start = (2 * field_row + offset) * width;
         let row = plane_row(field_row, first_rebuilt);
         let rebuilt_start = row * width;
         let here_start = field_row * width;
-        let here_half = (field_row % 2) * PERSISTENT_CAPACITY;
+        let here_half = (field_row & 1) * PERSISTENT_CAPACITY;
         let above_half = PERSISTENT_CAPACITY - here_half;
         let is_checked = row >= 2 && row + 3 <= height;
 
         let mut column = lid_x;
         while column < width {
-            let kept_index = (kept_start + column) as usize;
-            let kept_value = unsafe { *input.index_unchecked(kept_index) };
-            unsafe {
-                *output.index_unchecked_mut(kept_index) = kept_value;
-            }
-
             let value = if is_checked {
-                let fallback = fallback_value(input, sclip, row, column, width, height, peak, has_sclip);
                 let direction = check_direction(directions, here_start, width, column);
-                let checked_value = if direction != 0 {
+                if direction != 0 {
                     let ahead = shifted(column, direction, width);
-                    let checked_above =
-                        unsafe { *written.index_unchecked((above_half + ahead) as usize) as i32 };
-                    blend_checked(
+                    let checked_above = unsafe { *written.index_unchecked((above_half + ahead) as usize) };
+                    resolve_nonzero_direction(
                         input,
                         rebuilt,
+                        sclip,
                         checked_above,
-                        fallback,
                         direction,
                         column,
                         ahead,
                         field_row,
                         width,
+                        height,
                         row,
+                        peak,
                         vcheck,
                         weights,
+                        has_sclip,
                     )
                 } else {
-                    fallback
-                };
-                checked_value as f32
+                    fallback_value(input, sclip, row, column, width, height, peak, has_sclip)
+                }
             } else {
-                unsafe { *rebuilt.index_unchecked((here_start + column) as usize) }
+                unsafe { *rebuilt.index_unchecked((here_start + column) as usize) as i32 }
             };
 
             unsafe {
                 *written.index_unchecked_mut((here_half + column) as usize) = value;
-                *output.index_unchecked_mut((rebuilt_start + column) as usize) = value;
+                *output.index_unchecked_mut((rebuilt_start + column) as usize) = value as f32;
             }
-            column += PERSISTENT_THREADS;
+            column += THREADS;
         }
 
         workgroup_memory_barrier_with_group_sync();
         field_row += 1;
+    }
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared persistent single-parity entry helper"
+)]
+fn persistent_check_one_entry<const THREADS: u32>(
+    lid: UVec3,
+    push: &PersistentCheckPush,
+    has_sclip_flag: u32,
+    input: &[f32],
+    rebuilt: &[f32],
+    directions: &[i32],
+    sclip: &[f32],
+    output: &mut [f32],
+    written: &mut [i32; PERSISTENT_WRITTEN_LEN],
+) {
+    let weights = CheckWeights {
+        reciprocal0: push.reciprocal0,
+        reciprocal1: push.reciprocal1,
+        reciprocal2: push.reciprocal2,
+        vthresh2: push.vthresh2,
+    };
+
+    check_parity::<THREADS>(
+        input,
+        rebuilt,
+        directions,
+        sclip,
+        output,
+        written,
+        lid.x,
+        push.width,
+        push.height,
+        push.rows,
+        push.first_rebuilt,
+        push.peak,
+        push.vcheck,
+        &weights,
+        has_sclip_flag != 0,
+    );
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared persistent dual-parity entry helper"
+)]
+fn persistent_check_two_entry<const THREADS: u32>(
+    wg_id: UVec3,
+    lid: UVec3,
+    push: &PersistentCheckPush,
+    has_sclip_flag: u32,
+    input: &[f32],
+    sclip: &[f32],
+    rebuilt: &[f32],
+    directions: &[i32],
+    output: &mut [f32],
+    other_rebuilt: &[f32],
+    other_directions: &[i32],
+    other_output: &mut [f32],
+    written: &mut [i32; PERSISTENT_WRITTEN_LEN],
+) {
+    let weights = CheckWeights {
+        reciprocal0: push.reciprocal0,
+        reciprocal1: push.reciprocal1,
+        reciprocal2: push.reciprocal2,
+        vthresh2: push.vthresh2,
+    };
+    let has_sclip = has_sclip_flag != 0;
+
+    if wg_id.x == 0 {
+        check_parity::<THREADS>(
+            input,
+            rebuilt,
+            directions,
+            sclip,
+            output,
+            written,
+            lid.x,
+            push.width,
+            push.height,
+            push.rows,
+            push.first_rebuilt,
+            push.peak,
+            push.vcheck,
+            &weights,
+            has_sclip,
+        );
+    } else {
+        check_parity::<THREADS>(
+            input,
+            other_rebuilt,
+            other_directions,
+            sclip,
+            other_output,
+            written,
+            lid.x,
+            push.width,
+            push.height,
+            push.rows,
+            push.other_first_rebuilt,
+            push.peak,
+            push.vcheck,
+            &weights,
+            has_sclip,
+        );
     }
 }
 
@@ -401,32 +595,18 @@ pub fn eedi3_persistent_check_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] directions: &[i32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] sclip: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
-    #[spirv(workgroup)] written: &mut [f32; PERSISTENT_WRITTEN_LEN],
+    #[spirv(workgroup)] written: &mut [i32; PERSISTENT_WRITTEN_LEN],
 ) {
-    let weights = CheckWeights {
-        reciprocal0: push.reciprocal0,
-        reciprocal1: push.reciprocal1,
-        reciprocal2: push.reciprocal2,
-        vthresh2: push.vthresh2,
-    };
-
-    check_parity(
+    persistent_check_one_entry::<256>(
+        lid,
+        push,
+        has_sclip_flag,
         input,
         rebuilt,
         directions,
         sclip,
         output,
         written,
-        lid.x,
-        push.width,
-        push.height,
-        push.rows,
-        push.offset,
-        push.first_rebuilt,
-        push.peak,
-        push.vcheck,
-        &weights,
-        has_sclip_flag != 0,
     );
 }
 
@@ -448,53 +628,153 @@ pub fn eedi3_persistent_checks_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] other_rebuilt: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] other_directions: &[i32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] other_output: &mut [f32],
-    #[spirv(workgroup)] written: &mut [f32; PERSISTENT_WRITTEN_LEN],
+    #[spirv(workgroup)] written: &mut [i32; PERSISTENT_WRITTEN_LEN],
 ) {
-    let weights = CheckWeights {
-        reciprocal0: push.reciprocal0,
-        reciprocal1: push.reciprocal1,
-        reciprocal2: push.reciprocal2,
-        vthresh2: push.vthresh2,
-    };
-    let has_sclip = has_sclip_flag != 0;
+    persistent_check_two_entry::<256>(
+        wg_id,
+        lid,
+        push,
+        has_sclip_flag,
+        input,
+        sclip,
+        rebuilt,
+        directions,
+        output,
+        other_rebuilt,
+        other_directions,
+        other_output,
+        written,
+    );
+}
 
-    if wg_id.x == 0 {
-        check_parity(
-            input,
-            rebuilt,
-            directions,
-            sclip,
-            output,
-            written,
-            lid.x,
-            push.width,
-            push.height,
-            push.rows,
-            push.offset,
-            push.first_rebuilt,
-            push.peak,
-            push.vcheck,
-            &weights,
-            has_sclip,
-        );
-    } else {
-        check_parity(
-            input,
-            other_rebuilt,
-            other_directions,
-            sclip,
-            other_output,
-            written,
-            lid.x,
-            push.width,
-            push.height,
-            push.rows,
-            push.other_offset,
-            push.other_first_rebuilt,
-            push.peak,
-            push.vcheck,
-            &weights,
-            has_sclip,
-        );
-    }
+#[spirv(compute(threads(512)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup state and buffers"
+)]
+pub fn eedi3_persistent_check_w512_kernel(
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &PersistentCheckPush,
+    #[spirv(spec_constant(id = 0, default = 0))] has_sclip_flag: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] directions: &[i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] sclip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+    #[spirv(workgroup)] written: &mut [i32; PERSISTENT_WRITTEN_LEN],
+) {
+    persistent_check_one_entry::<512>(
+        lid,
+        push,
+        has_sclip_flag,
+        input,
+        rebuilt,
+        directions,
+        sclip,
+        output,
+        written,
+    );
+}
+
+#[spirv(compute(threads(512)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup state and buffers"
+)]
+pub fn eedi3_persistent_checks_w512_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &PersistentCheckPush,
+    #[spirv(spec_constant(id = 0, default = 0))] has_sclip_flag: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] sclip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] directions: &[i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] other_rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] other_directions: &[i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] other_output: &mut [f32],
+    #[spirv(workgroup)] written: &mut [i32; PERSISTENT_WRITTEN_LEN],
+) {
+    persistent_check_two_entry::<512>(
+        wg_id,
+        lid,
+        push,
+        has_sclip_flag,
+        input,
+        sclip,
+        rebuilt,
+        directions,
+        output,
+        other_rebuilt,
+        other_directions,
+        other_output,
+        written,
+    );
+}
+
+#[spirv(compute(threads(1024)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup state and buffers"
+)]
+pub fn eedi3_persistent_check_w1024_kernel(
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &PersistentCheckPush,
+    #[spirv(spec_constant(id = 0, default = 0))] has_sclip_flag: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] directions: &[i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] sclip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+    #[spirv(workgroup)] written: &mut [i32; PERSISTENT_WRITTEN_LEN],
+) {
+    persistent_check_one_entry::<1024>(
+        lid,
+        push,
+        has_sclip_flag,
+        input,
+        rebuilt,
+        directions,
+        sclip,
+        output,
+        written,
+    );
+}
+
+#[spirv(compute(threads(1024)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SPIR-V entry point binds workgroup state and buffers"
+)]
+pub fn eedi3_persistent_checks_w1024_kernel(
+    #[spirv(workgroup_id)] wg_id: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] push: &PersistentCheckPush,
+    #[spirv(spec_constant(id = 0, default = 0))] has_sclip_flag: u32,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] sclip: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] directions: &[i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] output: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] other_rebuilt: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] other_directions: &[i32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 7)] other_output: &mut [f32],
+    #[spirv(workgroup)] written: &mut [i32; PERSISTENT_WRITTEN_LEN],
+) {
+    persistent_check_two_entry::<1024>(
+        wg_id,
+        lid,
+        push,
+        has_sclip_flag,
+        input,
+        sclip,
+        rebuilt,
+        directions,
+        output,
+        other_rebuilt,
+        other_directions,
+        other_output,
+        written,
+    );
 }

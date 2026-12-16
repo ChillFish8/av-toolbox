@@ -3,12 +3,11 @@ pub mod exact;
 pub mod interpolate;
 pub mod mask;
 pub mod path;
+pub mod path_tiled;
 
 use spirv_std::arch::IndexUnchecked;
 
 pub(crate) const EEDI3_MAX_MDIS: u32 = 40;
-pub(crate) const BACKPOINTERS_PER_WORD: u32 = 16;
-pub(crate) const ACTIVE_PER_WORD: u32 = 32;
 pub(crate) const TO_ZERO_CODE: u32 = 3;
 
 #[inline(always)]

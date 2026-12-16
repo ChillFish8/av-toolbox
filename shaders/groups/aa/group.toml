@@ -2,3 +2,4 @@ slices = ["common", "eedi2", "eedi3", "sangnom"]
 
 [subgroup_sizes]
 eedi3_path_w64_kernel = 64
+eedi3_path_both_w64_kernel = 64

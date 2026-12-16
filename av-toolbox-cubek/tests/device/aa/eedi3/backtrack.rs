@@ -1,6 +1,12 @@
-use av_toolbox_cubek::testing::{CloseDecisionTally, Eedi3Parameters, SplitMix, random_eedi3_parameters};
+use av_toolbox_cubek::testing::{
+    CloseDecisionTally,
+    Eedi3Parameters,
+    SplitMix,
+    assert_same_plane,
+    random_eedi3_parameters,
+};
 
-use super::{Bands, PlaneCase, assert_tally, compare_passes, diagonal_bands, on_device};
+use super::{Bands, PlaneCase, assert_tally, compare_passes, diagonal_bands, on_device, on_device_together};
 
 /// The columns of a mask set on single columns spaced `gap` apart.
 fn island_columns(width: u32, gap: u32) -> Vec<u32> {
@@ -66,4 +72,65 @@ fn inactive_columns_beside_active_ones_match() {
     }
 
     assert_tally(&tally, "islands");
+}
+
+#[test]
+fn wide_mdis_transposed_backpointers_match_reference() {
+    let input_bands = Bands {
+        slope: 3,
+        period: 48,
+        low: 40,
+        high: 210,
+        noise: 16,
+    };
+    let width = 240;
+    let height = 32;
+    let parameters = Eedi3Parameters {
+        mdis: 35,
+        nrad: 2,
+        vcheck: 2,
+        ..Eedi3Parameters::default()
+    };
+
+    let mut tally = CloseDecisionTally::new();
+
+    let unmasked = PlaneCase::new(
+        "wide mdis 35 unmasked",
+        width,
+        height,
+        parameters,
+        diagonal_bands(width, height, &input_bands),
+    );
+    let columns = island_columns(width, 23);
+    let mut masked = PlaneCase::new(
+        "wide mdis 35 masked",
+        width,
+        height,
+        parameters,
+        diagonal_bands(width, height, &input_bands),
+    );
+    masked.mclip = Some(islands(width, height, &columns));
+
+    for case in [&unmasked, &masked] {
+        let single_passes = on_device(case);
+        let together_passes = on_device_together(case, None);
+        compare_passes(&mut tally, case, &single_passes);
+        compare_passes(&mut tally, case, &together_passes);
+
+        let pairs = single_passes.iter().zip(&together_passes);
+        for (offset, (single_pass, together_pass)) in pairs.enumerate() {
+            let output_label = format!("{} offset {offset} output", case.label);
+            assert_same_plane(&together_pass.output, &single_pass.output, width, &output_label);
+
+            let directions_label = format!("{} offset {offset} directions", case.label);
+            assert_same_plane(
+                &together_pass.directions,
+                &single_pass.directions,
+                width,
+                &directions_label,
+            );
+        }
+    }
+
+    assert_tally(&tally, "wide mdis 35");
 }
