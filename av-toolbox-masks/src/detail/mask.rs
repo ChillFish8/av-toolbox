@@ -12,8 +12,6 @@ use av_toolbox_core::{
     StreamType,
 };
 use av_toolbox_cubek::blur::{BlurPlanes, Gaussian};
-use av_toolbox_cubek::edges::{EdgeLimits, Operator, binarize, edges};
-use av_toolbox_cubek::neighbourhood::NeighbourPlanes;
 use av_toolbox_cubek::rgvs::{GrainBorder, RemoveGrainMode, RemoveGrainPlanes, remove_grain};
 use av_toolbox_gpu::{
     BuildContext,
@@ -31,7 +29,7 @@ use av_toolbox_gpu::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{join_maximum, range};
+use super::{kirsch_binarize_join, range};
 use crate::dispatch::gpu_error;
 use crate::gauss::gaussian_for;
 use crate::luma::{Luma, accepts_luma, load_luma_code_values, produces_luma_mask, store_mask};
@@ -163,29 +161,17 @@ impl Mask for DetailMasker {
             self.radius,
         )
         .map_err(|error| gpu_error(NAME, error))?;
-        let range_planes = NeighbourPlanes {
-            input: third_plane,
-            output: first_plane,
-        };
-        binarize(&self.client, range_planes, self.range_threshold, peak)
-            .map_err(|error| gpu_error(NAME, error))?;
 
-        let open_limits = EdgeLimits::open(peak);
-        let kirsch_planes = NeighbourPlanes {
-            input: base_plane,
-            output: second_plane,
-        };
-        edges(&self.client, kirsch_planes, Operator::Kirsch, open_limits)
-            .map_err(|error| gpu_error(NAME, error))?;
-        let edge_planes = NeighbourPlanes {
-            input: second_plane,
-            output: third_plane,
-        };
-        binarize(&self.client, edge_planes, self.edge_threshold, peak)
-            .map_err(|error| gpu_error(NAME, error))?;
-
-        join_maximum(&self.client, first_plane, third_plane, second_plane)
-            .map_err(|error| gpu_error(NAME, error))?;
+        kirsch_binarize_join(
+            &self.client,
+            base_plane,
+            third_plane,
+            second_plane,
+            self.range_threshold,
+            self.edge_threshold,
+            peak,
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         let smooth_planes = RemoveGrainPlanes {
             input: second_plane,

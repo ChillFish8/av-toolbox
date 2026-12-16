@@ -31,7 +31,7 @@ use bytemuck::{Pod, Zeroable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
+use crate::dispatch::{gpu_error, launch_2d, launch_groups, row_stride_1d};
 use crate::luma::{Luma, accepts_luma, load_luma, produces_luma_mask};
 use crate::shaders::lines as lines_shaders;
 use crate::sizing::{Scratch, mask_plane};
@@ -87,6 +87,15 @@ struct SuppressPush {
     high: f32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct SobelSuppressPush {
+    width: u32,
+    height: u32,
+    low: f32,
+    high: f32,
+}
+
 struct CannyMask {
     client: GpuClient,
     luma: Luma,
@@ -125,37 +134,62 @@ impl Mask for CannyMask {
             .apply(&self.client, smooth_planes)
             .map_err(|error| gpu_error(NAME, error))?;
 
-        let horizontal = Scratch::new::<f32>(context, width, height);
-        let vertical = Scratch::new::<f32>(context, width, height);
-        let sobel_planes = SobelPlanes {
-            input: smoothed.plane(),
-            horizontal: horizontal.plane(),
-            vertical: vertical.plane(),
-        };
-        sobel(&self.client, sobel_planes).map_err(|error| gpu_error(NAME, error))?;
-
         let candidates = Scratch::new::<u8>(context, width, height);
         let strong = Scratch::new::<u8>(context, width, height);
-        let words = samples.div_ceil(4);
-        let kernel = &lines_shaders::SUPPRESS;
-        let max_workgroups = self.client.properties().max_workgroups;
-        let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
-        let push = SuppressPush {
-            samples: samples as u32,
-            width,
-            height,
-            row_stride,
-            low: self.low,
-            high: self.high,
-        };
-        let bindings = [
-            horizontal.plane().range(),
-            vertical.plane().range(),
-            candidates.plane().range(),
-            strong.plane().range(),
-        ];
-        launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
+
+        if width.is_multiple_of(4) {
+            let push = SobelSuppressPush {
+                width,
+                height,
+                low: self.low,
+                high: self.high,
+            };
+            let bindings = [
+                smoothed.plane().range(),
+                candidates.plane().range(),
+                strong.plane().range(),
+            ];
+            launch_2d(
+                &self.client,
+                &lines_shaders::SOBEL_SUPPRESS_TILED,
+                &[],
+                &push,
+                &bindings,
+                width,
+                height,
+            )
             .map_err(|error| gpu_error(NAME, error))?;
+        } else {
+            let horizontal = Scratch::new::<f32>(context, width, height);
+            let vertical = Scratch::new::<f32>(context, width, height);
+            let sobel_planes = SobelPlanes {
+                input: smoothed.plane(),
+                horizontal: horizontal.plane(),
+                vertical: vertical.plane(),
+            };
+            sobel(&self.client, sobel_planes).map_err(|error| gpu_error(NAME, error))?;
+
+            let words = samples.div_ceil(4);
+            let kernel = &lines_shaders::SUPPRESS;
+            let max_workgroups = self.client.properties().max_workgroups;
+            let (groups, row_stride) = row_stride_1d(words, kernel.workgroup[0], max_workgroups);
+            let push = SuppressPush {
+                samples: samples as u32,
+                width,
+                height,
+                row_stride,
+                low: self.low,
+                high: self.high,
+            };
+            let bindings = [
+                horizontal.plane().range(),
+                vertical.plane().range(),
+                candidates.plane().range(),
+                strong.plane().range(),
+            ];
+            launch_groups(&self.client, kernel, &[], &push, &bindings, groups)
+                .map_err(|error| gpu_error(NAME, error))?;
+        }
 
         let labels = Scratch::new::<u32>(context, width, height);
         let label_planes = LabelPlanes {

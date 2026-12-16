@@ -30,7 +30,7 @@ pub const BELOW_LOCAL_MEAN: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2ebde30e1116746d,
+    source_hash: 0xc219284d5eb28e28,
 };
 
 pub const BILATERAL: KernelEntry = KernelEntry {
@@ -55,157 +55,132 @@ pub const BILATERAL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x1954721d143e044f,
+    source_hash: 0x9c184f36411acf36,
 };
 
-pub const BUILD_TABLES: KernelEntry = KernelEntry {
-    name: "build_tables",
+pub const CLAHE_TABLES_FROM_LIGHT: KernelEntry = KernelEntry {
+    name: "clahe_tables_from_light",
     #[cfg(feature = "vulkan")]
-    entry: "clahe::build_tables",
+    entry: "clahe::clahe_tables_from_light",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/lines/build_tables.spv.zst"),
+    spirv: include_bytes!("../../shaders/lines/clahe_tables_from_light.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "clahe_build_tables",
+    msl_entry: "clahe_clahe_tables_from_light",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/lines/build_tables.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
-    push_bytes: 8,
-    workgroup: [64, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0x1a0e230cde5491b7,
-};
-
-pub const CLEAR_HISTOGRAMS: KernelEntry = KernelEntry {
-    name: "clear_histograms",
-    #[cfg(feature = "vulkan")]
-    entry: "clahe::clear_histograms",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/lines/clear_histograms.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "clahe_clear_histograms",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/lines/clear_histograms.msl.zst"),
+    msl: include_bytes!("../../shaders/lines/clahe_tables_from_light.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
-    bindings: &[0],
-    writable_bindings: 0x00000001,
-    push_bytes: 8,
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 24,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xf0bb0722eab786ee,
+    source_hash: 0x30e3d19c691c5193,
 };
 
-pub const COUNT_LEVELS: KernelEntry = KernelEntry {
-    name: "count_levels",
+pub const DOG_AND_REDUCE: KernelEntry = KernelEntry {
+    name: "dog_and_reduce",
     #[cfg(feature = "vulkan")]
-    entry: "clahe::count_levels",
+    entry: "xdog::dog_and_reduce",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/lines/count_levels.spv.zst"),
+    spirv: include_bytes!("../../shaders/lines/dog_and_reduce.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "clahe_count_levels",
+    msl_entry: "xdog_dog_and_reduce",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/lines/count_levels.msl.zst"),
+    msl: include_bytes!("../../shaders/lines/dog_and_reduce.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000002,
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x0000000c,
+    push_bytes: 16,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x8ccc2179c96e61f7,
+};
+
+pub const EQUALISE_FROM_LIGHT: KernelEntry = KernelEntry {
+    name: "equalise_from_light",
+    #[cfg(feature = "vulkan")]
+    entry: "clahe::equalise_from_light",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/lines/equalise_from_light.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "clahe_equalise_from_light",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/lines/equalise_from_light.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x00000008,
     push_bytes: 20,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xf51488fc0b3124de,
+    source_hash: 0x995dcefba7b1507e,
 };
 
-pub const DIFFERENCE_OF_GAUSSIANS: KernelEntry = KernelEntry {
-    name: "difference_of_gaussians",
+pub const FINALIZE_DOG_STATS: KernelEntry = KernelEntry {
+    name: "finalize_dog_stats",
     #[cfg(feature = "vulkan")]
-    entry: "xdog::difference_of_gaussians",
+    entry: "xdog::finalize_dog_stats",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/lines/difference_of_gaussians.spv.zst"),
+    spirv: include_bytes!("../../shaders/lines/finalize_dog_stats.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "xdog_difference_of_gaussians",
+    msl_entry: "xdog_finalize_dog_stats",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/lines/difference_of_gaussians.msl.zst"),
+    msl: include_bytes!("../../shaders/lines/finalize_dog_stats.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
     bindings: &[0, 1, 2],
-    writable_bindings: 0x00000004,
-    push_bytes: 12,
+    writable_bindings: 0x00000006,
+    push_bytes: 4,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xe9c3896f0374bf84,
+    source_hash: 0xdb6a629dbec2bf46,
 };
 
-pub const DIVIDE_OUT_LIGHT: KernelEntry = KernelEntry {
-    name: "divide_out_light",
+pub const FINALIZE_EXTREMES: KernelEntry = KernelEntry {
+    name: "finalize_extremes",
     #[cfg(feature = "vulkan")]
-    entry: "shadows::divide_out_light",
+    entry: "xdog::finalize_extremes",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/lines/divide_out_light.spv.zst"),
+    spirv: include_bytes!("../../shaders/lines/finalize_extremes.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "shadows_divide_out_light",
+    msl_entry: "xdog_finalize_extremes",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/lines/divide_out_light.msl.zst"),
+    msl: include_bytes!("../../shaders/lines/finalize_extremes.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
-    bindings: &[0, 1, 2],
-    writable_bindings: 0x00000004,
-    push_bytes: 8,
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 4,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x8b9aed0818497931,
-};
-
-pub const EQUALISE_SAMPLES: KernelEntry = KernelEntry {
-    name: "equalise_samples",
-    #[cfg(feature = "vulkan")]
-    entry: "clahe::equalise_samples",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/lines/equalise_samples.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "clahe_equalise_samples",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/lines/equalise_samples.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0, 1, 2],
-    writable_bindings: 0x00000004,
-    push_bytes: 20,
-    workgroup: [256, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0x70fdba5d55da98ad,
+    source_hash: 0x5fbd9a6beb8fe4f5,
 };
 
 pub const RESOLVE_PARAMETERS: KernelEntry = KernelEntry {
@@ -230,32 +205,57 @@ pub const RESOLVE_PARAMETERS: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xd9dd8295b2246698,
+    source_hash: 0x2155421c23a97a0a,
 };
 
-pub const SOFT_THRESHOLD: KernelEntry = KernelEntry {
-    name: "soft_threshold",
+pub const SOBEL_SUPPRESS_TILED: KernelEntry = KernelEntry {
+    name: "sobel_suppress_tiled",
     #[cfg(feature = "vulkan")]
-    entry: "xdog::soft_threshold",
+    entry: "canny::sobel_suppress_tiled",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/lines/soft_threshold.spv.zst"),
+    spirv: include_bytes!("../../shaders/lines/sobel_suppress_tiled.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "xdog_soft_threshold",
+    msl_entry: "canny_sobel_suppress_tiled",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/lines/soft_threshold.msl.zst"),
+    msl: include_bytes!("../../shaders/lines/sobel_suppress_tiled.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
     bindings: &[0, 1, 2],
-    writable_bindings: 0x00000004,
-    push_bytes: 8,
+    writable_bindings: 0x00000006,
+    push_bytes: 16,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x51f4c742ae71e3e9,
+};
+
+pub const SOFT_THRESHOLD_AND_REDUCE: KernelEntry = KernelEntry {
+    name: "soft_threshold_and_reduce",
+    #[cfg(feature = "vulkan")]
+    entry: "xdog::soft_threshold_and_reduce",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/lines/soft_threshold_and_reduce.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "xdog_soft_threshold_and_reduce",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/lines/soft_threshold_and_reduce.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2, 3],
+    writable_bindings: 0x0000000c,
+    push_bytes: 12,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x657aedb6d96b41e9,
+    source_hash: 0xe63e48a04b00215f,
 };
 
 pub const STRETCH_INTO_MASK: KernelEntry = KernelEntry {
@@ -280,7 +280,7 @@ pub const STRETCH_INTO_MASK: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x00e2960bf3bfe2f7,
+    source_hash: 0x8be4b05f0b55a3bb,
 };
 
 pub const SUPPRESS: KernelEntry = KernelEntry {
@@ -305,20 +305,20 @@ pub const SUPPRESS: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x8b1758afd73884ca,
+    source_hash: 0x9ea91228c4bdb3ad,
 };
 
 pub const ALL: &[&KernelEntry] = &[
     &BELOW_LOCAL_MEAN,
     &BILATERAL,
-    &BUILD_TABLES,
-    &CLEAR_HISTOGRAMS,
-    &COUNT_LEVELS,
-    &DIFFERENCE_OF_GAUSSIANS,
-    &DIVIDE_OUT_LIGHT,
-    &EQUALISE_SAMPLES,
+    &CLAHE_TABLES_FROM_LIGHT,
+    &DOG_AND_REDUCE,
+    &EQUALISE_FROM_LIGHT,
+    &FINALIZE_DOG_STATS,
+    &FINALIZE_EXTREMES,
     &RESOLVE_PARAMETERS,
-    &SOFT_THRESHOLD,
+    &SOBEL_SUPPRESS_TILED,
+    &SOFT_THRESHOLD_AND_REDUCE,
     &STRETCH_INTO_MASK,
     &SUPPRESS,
 ];

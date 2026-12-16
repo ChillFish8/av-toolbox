@@ -145,3 +145,18 @@ fn canny_gives_the_same_mask_when_a_frame_comes_round_again() {
     assert_eq!(masks[0], masks[2]);
     assert!(masks[0].contains(&255), "the square's edges were not found");
 }
+
+#[test]
+fn canny_matches_the_reference_on_odd_width() {
+    let width = 37;
+    let height = 29;
+    let luma = square(width, height);
+    let normalised = normalise_u8(&luma);
+    let expected = canny(&normalised, width, height, 50.0, 150.0);
+
+    let format = grey(width, height);
+    let masks = run(json!({}), format, vec![vec![luma]]);
+
+    assert_masks_close(&masks[0], &expected, 0, 0.02);
+    assert!(masks[0].contains(&255), "the square's edges were not found");
+}

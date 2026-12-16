@@ -5,8 +5,8 @@ use av_toolbox_gpu::{FrameContext, GpuClient, GpuError};
 use bytemuck::{Pod, Zeroable};
 
 use super::Shadows;
-use super::clahe::{EqualisePlanes, equalise};
-use crate::dispatch::{launch_2d, launch_groups, row_stride_1d};
+use super::clahe::{EqualiseLightPlanes, equalise_from_light};
+use crate::dispatch::launch_2d;
 use crate::shaders::lines as lines_shaders;
 use crate::sizing::Scratch;
 
@@ -16,13 +16,6 @@ struct ShadowBilateralPush {
     width: u32,
     height: u32,
     colour_sigma: f32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct DivideOutLightPush {
-    samples: u32,
-    row_stride: u32,
 }
 
 /// Evens out the lighting of a luma plane.
@@ -53,7 +46,6 @@ impl ShadowRecovery {
     ) -> Result<(), GpuError> {
         let width = luma.width();
         let height = luma.height();
-        let samples = luma.samples();
 
         let denoised = Scratch::new::<f32>(context, width, height);
         let bilateral_push = ShadowBilateralPush {
@@ -81,34 +73,12 @@ impl ShadowRecovery {
         };
         self.light.apply(client, light_planes)?;
 
-        let evened = Scratch::new::<f32>(context, width, height);
-        let divide_kernel = &lines_shaders::DIVIDE_OUT_LIGHT;
-        let max_workgroups = client.properties().max_workgroups;
-        let (divide_groups, divide_stride) =
-            row_stride_1d(samples, divide_kernel.workgroup[0], max_workgroups);
-        let divide_push = DivideOutLightPush {
-            samples: samples as u32,
-            row_stride: divide_stride,
-        };
-        let divide_bindings = [
-            denoised.plane().range(),
-            blurred.plane().range(),
-            evened.plane().range(),
-        ];
-        launch_groups(
-            client,
-            divide_kernel,
-            &[],
-            &divide_push,
-            &divide_bindings,
-            divide_groups,
-        )?;
-
-        let equalise_planes = EqualisePlanes {
-            input: evened.plane(),
+        let equalise_planes = EqualiseLightPlanes {
+            denoised: denoised.plane(),
+            blurred: blurred.plane(),
             output,
         };
-        equalise(client, context, equalise_planes, self.clip)
+        equalise_from_light(client, context, equalise_planes, self.clip)
     }
 }
 

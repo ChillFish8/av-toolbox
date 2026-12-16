@@ -1,6 +1,6 @@
 use av_toolbox_shader_common::border::mirror_index;
 use av_toolbox_shader_common::coords::linear_id_2d;
-use spirv_std::arch::{IndexUnchecked, atomic_i_add};
+use spirv_std::arch::{IndexUnchecked, atomic_i_add, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::memory::{Scope, Semantics};
 use spirv_std::spirv;
@@ -12,36 +12,31 @@ const TOP_LEVEL: f32 = (LEVELS - 1) as f32;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct ClearHistogramsPush {
-    pub entries: u32,
-    pub row_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct CountLevelsPush {
+pub struct ClaheTablesPush {
     pub width: u32,
     pub height: u32,
     pub tile_width: u32,
     pub tile_height: u32,
-    pub row_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct BuildTablesPush {
     pub limit: f32,
     pub tile_samples: f32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct EqualiseSamplesPush {
+pub struct EqualiseFromLightPush {
     pub samples: u32,
     pub width: u32,
     pub tile_width: u32,
     pub tile_height: u32,
     pub row_stride: u32,
+}
+
+#[inline(always)]
+fn divide_light_sample(denoised_value: f32, blurred_value: f32) -> f32 {
+    let epsilon = 1.0_f32 / 255.0_f32;
+    let target = 128.0_f32 / 255.0_f32;
+    let evened = denoised_value / (blurred_value + epsilon) * target;
+    evened.clamp(0.0, 1.0)
 }
 
 #[inline(always)]
@@ -66,91 +61,86 @@ fn tile_before(position: f32) -> u32 {
 }
 
 #[spirv(compute(threads(256, 1, 1)))]
-pub fn clear_histograms(
-    #[spirv(global_invocation_id)] global_id: UVec3,
-    #[spirv(push_constant)] push: &ClearHistogramsPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] histograms: &mut [u32],
+pub fn clahe_tables_from_light(
+    #[spirv(local_invocation_id)] local_id: UVec3,
+    #[spirv(workgroup_id)] workgroup_id: UVec3,
+    #[spirv(push_constant)] push: &ClaheTablesPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] denoised: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] blurred: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] tables: &mut [f32],
+    #[spirv(workgroup)] shared_hist: &mut [u32; LEVELS as usize],
 ) {
-    let index = linear_id_2d(global_id.x, global_id.y, push.row_stride);
-    if index >= push.entries {
-        return;
-    }
+    let tile = workgroup_id.x;
+    let lane = local_id.x;
 
     unsafe {
-        *histograms.index_unchecked_mut(index as usize) = 0;
-    }
-}
-
-#[spirv(compute(threads(256, 1, 1)))]
-pub fn count_levels(
-    #[spirv(global_invocation_id)] global_id: UVec3,
-    #[spirv(push_constant)] push: &CountLevelsPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] histograms: &mut [u32],
-) {
-    let extended_width = push.tile_width * TILES;
-    let extended_samples = extended_width * push.tile_height * TILES;
-    let position = linear_id_2d(global_id.x, global_id.y, push.row_stride);
-    if position >= extended_samples {
-        return;
+        *shared_hist.index_unchecked_mut(lane as usize) = 0;
     }
 
-    let column = position % extended_width;
-    let row = position / extended_width;
-    let source_column = mirror_index(column as i32, push.width);
-    let source_row = mirror_index(row as i32, push.height);
-    let source = source_row * push.width + source_column;
-    let tile = (row / push.tile_height) * TILES + column / push.tile_width;
-    let sample = unsafe { *input.index_unchecked(source as usize) };
-    let level = level_of(sample);
+    workgroup_memory_barrier_with_group_sync();
 
-    unsafe {
-        let slot = histograms.index_unchecked_mut((tile * LEVELS + level) as usize);
-        atomic_i_add::<u32, { Scope::Device as u32 }, { Semantics::NONE.bits() }>(slot, 1);
-    }
-}
+    let tile_x = tile % TILES;
+    let tile_y = tile / TILES;
+    let origin_x = tile_x * push.tile_width;
+    let origin_y = tile_y * push.tile_height;
+    let tile_pixel_count = push.tile_width * push.tile_height;
 
-#[spirv(compute(threads(64, 1, 1)))]
-pub fn build_tables(
-    #[spirv(global_invocation_id)] global_id: UVec3,
-    #[spirv(push_constant)] push: &BuildTablesPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] histograms: &[u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] tables: &mut [f32],
-) {
-    let tile = global_id.x;
-    if tile >= TILES * TILES {
-        return;
-    }
+    let mut pixel_index = lane;
+    while pixel_index < tile_pixel_count {
+        let local_x = pixel_index % push.tile_width;
+        let local_y = pixel_index / push.tile_width;
+        let source_column = mirror_index((origin_x + local_x) as i32, push.width);
+        let source_row = mirror_index((origin_y + local_y) as i32, push.height);
+        let source = (source_row * push.width + source_column) as usize;
+        let denoised_value = unsafe { *denoised.index_unchecked(source) };
+        let blurred_value = unsafe { *blurred.index_unchecked(source) };
+        let evened = divide_light_sample(denoised_value, blurred_value);
+        let level = level_of(evened);
 
-    let base = tile * LEVELS;
-    let mut excess = 0.0f32;
-    let mut level = 0u32;
-    while level < LEVELS {
-        let count = unsafe { *histograms.index_unchecked((base + level) as usize) } as f32;
-        excess += (count - push.limit).max(0.0);
-        level += 1;
-    }
-
-    let share = excess / LEVEL_COUNT;
-    let mut running = 0.0f32;
-    level = 0;
-    while level < LEVELS {
-        let count = unsafe { *histograms.index_unchecked((base + level) as usize) } as f32;
-        running += count.min(push.limit) + share;
         unsafe {
-            *tables.index_unchecked_mut((base + level) as usize) = running / push.tile_samples;
+            let slot = shared_hist.index_unchecked_mut(level as usize);
+            atomic_i_add::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(slot, 1);
         }
-        level += 1;
+
+        pixel_index += 256;
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    if lane == 0 {
+        let base = tile * LEVELS;
+        let mut excess = 0.0f32;
+        let mut level = 0u32;
+        while level < LEVELS {
+            let count = unsafe { *shared_hist.index_unchecked(level as usize) } as f32;
+            excess += (count - push.limit).max(0.0);
+            level += 1;
+        }
+
+        let share = excess / LEVEL_COUNT;
+        let mut running = 0.0f32;
+        level = 0;
+        while level < LEVELS {
+            let count = unsafe { *shared_hist.index_unchecked(level as usize) } as f32;
+            running += count.min(push.limit) + share;
+
+            unsafe {
+                *tables.index_unchecked_mut((base + level) as usize) = running / push.tile_samples;
+            }
+
+            level += 1;
+        }
     }
 }
 
 #[spirv(compute(threads(256, 1, 1)))]
-pub fn equalise_samples(
+pub fn equalise_from_light(
     #[spirv(global_invocation_id)] global_id: UVec3,
-    #[spirv(push_constant)] push: &EqualiseSamplesPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] tables: &[f32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] output: &mut [f32],
+    #[spirv(push_constant)] push: &EqualiseFromLightPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] denoised: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] blurred: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] tables: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] output: &mut [f32],
 ) {
     let position = linear_id_2d(global_id.x, global_id.y, push.row_stride);
     if position >= push.samples {
@@ -159,8 +149,10 @@ pub fn equalise_samples(
 
     let column = position % push.width;
     let row = position / push.width;
-    let sample = unsafe { *input.index_unchecked(position as usize) };
-    let level = level_of(sample);
+    let denoised_value = unsafe { *denoised.index_unchecked(position as usize) };
+    let blurred_value = unsafe { *blurred.index_unchecked(position as usize) };
+    let evened = divide_light_sample(denoised_value, blurred_value);
+    let level = level_of(evened);
 
     let across = (column as f32 + 0.5) / (push.tile_width as f32) - 0.5;
     let down = (row as f32 + 0.5) / (push.tile_height as f32) - 0.5;

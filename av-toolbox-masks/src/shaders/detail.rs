@@ -8,54 +8,104 @@ const SPIRV_DICTIONARY: &[u8] = include_bytes!("../../shaders/detail/spirv.dict"
 #[cfg(feature = "metal")]
 const MSL_DICTIONARY: &[u8] = include_bytes!("../../shaders/detail/msl.dict");
 
-pub const EXCESS_OVER: KernelEntry = KernelEntry {
-    name: "excess_over",
+pub const BINARIZE_ADD_CAPPED_FUSED: KernelEntry = KernelEntry {
+    name: "binarize_add_capped_fused",
     #[cfg(feature = "vulkan")]
-    entry: "detail::excess_over",
+    entry: "fused::binarize_add_capped_fused",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/detail/excess_over.spv.zst"),
+    spirv: include_bytes!("../../shaders/detail/binarize_add_capped_fused.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "detail_excess_over",
+    msl_entry: "fused_binarize_add_capped_fused",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/detail/excess_over.msl.zst"),
+    msl: include_bytes!("../../shaders/detail/binarize_add_capped_fused.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
-    push_bytes: 8,
+    push_bytes: 28,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xf2aac33bfbcbd7f2,
+    source_hash: 0x5baf8918bc39b82a,
 };
 
-pub const JOIN_MAXIMUM: KernelEntry = KernelEntry {
-    name: "join_maximum",
+pub const EXCESS_DEFLATE_FUSED: KernelEntry = KernelEntry {
+    name: "excess_deflate_fused",
     #[cfg(feature = "vulkan")]
-    entry: "detail::join_maximum",
+    entry: "fused::excess_deflate_fused",
     #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/detail/join_maximum.spv.zst"),
+    spirv: include_bytes!("../../shaders/detail/excess_deflate_fused.spv.zst"),
     #[cfg(feature = "vulkan")]
     spirv_dict: Some(SPIRV_DICTIONARY),
     #[cfg(feature = "metal")]
-    msl_entry: "detail_join_maximum",
+    msl_entry: "fused_excess_deflate_fused",
     #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/detail/join_maximum.msl.zst"),
+    msl: include_bytes!("../../shaders/detail/excess_deflate_fused.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
     spec_ids: &[],
     bindings: &[0, 1, 2],
     writable_bindings: 0x00000004,
     push_bytes: 8,
-    workgroup: [256, 1, 1],
+    workgroup: [16, 16, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x4d0786997c1d36bb,
+    source_hash: 0x39ef9624f85108ef,
+};
+
+pub const INFLATE_2X_FUSED: KernelEntry = KernelEntry {
+    name: "inflate_2x_fused",
+    #[cfg(feature = "vulkan")]
+    entry: "fused::inflate_2x_fused",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/detail/inflate_2x_fused.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fused_inflate_2x_fused",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/detail/inflate_2x_fused.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 8,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xef20b5b3dd59e840,
+};
+
+pub const KIRSCH_BINARIZE_JOIN_FUSED: KernelEntry = KernelEntry {
+    name: "kirsch_binarize_join_fused",
+    #[cfg(feature = "vulkan")]
+    entry: "fused::kirsch_binarize_join_fused",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/detail/kirsch_binarize_join_fused.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fused_kirsch_binarize_join_fused",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/detail/kirsch_binarize_join_fused.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1, 2],
+    writable_bindings: 0x00000004,
+    push_bytes: 20,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x87fa61d44f5d04c6,
 };
 
 pub const NORMALISE_U16: KernelEntry = KernelEntry {
@@ -106,6 +156,56 @@ pub const NORMALISE_U8: KernelEntry = KernelEntry {
     subgroup_size: None,
     needs_f16: false,
     source_hash: 0xed19eb95ae5865c8,
+};
+
+pub const PREWITT_DEFLATE_INFLATE_FUSED: KernelEntry = KernelEntry {
+    name: "prewitt_deflate_inflate_fused",
+    #[cfg(feature = "vulkan")]
+    entry: "fused::prewitt_deflate_inflate_fused",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/detail/prewitt_deflate_inflate_fused.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fused_prewitt_deflate_inflate_fused",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/detail/prewitt_deflate_inflate_fused.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 12,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x72cac66bd8d519c3,
+};
+
+pub const RANGE_ELLIPSE_FUSED: KernelEntry = KernelEntry {
+    name: "range_ellipse_fused",
+    #[cfg(feature = "vulkan")]
+    entry: "fused::range_ellipse_fused",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/detail/range_ellipse_fused.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "fused_range_ellipse_fused",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/detail/range_ellipse_fused.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 16,
+    workgroup: [16, 16, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xfe2e29038600854f,
 };
 
 pub const SCALE_IN_PLACE: KernelEntry = KernelEntry {
@@ -209,10 +309,14 @@ pub const SUBTRACT: KernelEntry = KernelEntry {
 };
 
 pub const ALL: &[&KernelEntry] = &[
-    &EXCESS_OVER,
-    &JOIN_MAXIMUM,
+    &BINARIZE_ADD_CAPPED_FUSED,
+    &EXCESS_DEFLATE_FUSED,
+    &INFLATE_2X_FUSED,
+    &KIRSCH_BINARIZE_JOIN_FUSED,
     &NORMALISE_U16,
     &NORMALISE_U8,
+    &PREWITT_DEFLATE_INFLATE_FUSED,
+    &RANGE_ELLIPSE_FUSED,
     &SCALE_IN_PLACE,
     &SCALE_OUT,
     &STORE_MASK,

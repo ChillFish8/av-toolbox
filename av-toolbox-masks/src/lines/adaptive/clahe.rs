@@ -16,38 +16,26 @@ const LEVELS: u32 = 256;
 const LEVEL_COUNT: f32 = LEVELS as f32;
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct EqualisePlanes<'a> {
-    pub(super) input: DevicePlane<'a>,
+pub(super) struct EqualiseLightPlanes<'a> {
+    pub(super) denoised: DevicePlane<'a>,
+    pub(super) blurred: DevicePlane<'a>,
     pub(super) output: DevicePlane<'a>,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct ClearHistogramsPush {
-    entries: u32,
-    row_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct CountLevelsPush {
+struct ClaheTablesPush {
     width: u32,
     height: u32,
     tile_width: u32,
     tile_height: u32,
-    row_stride: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct BuildTablesPush {
     limit: f32,
     tile_samples: f32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct EqualiseSamplesPush {
+struct EqualiseFromLightPush {
     samples: u32,
     width: u32,
     tile_width: u32,
@@ -55,76 +43,56 @@ struct EqualiseSamplesPush {
     row_stride: u32,
 }
 
-/// Equalises contrast tile by tile.
+/// Divides `denoised` by `blurred` lighting and equalises contrast tile by tile.
 ///
 /// The image is split into an 8 by 8 grid of equal tiles, extended with reflect-101 samples on the
 /// right and bottom until each side divides by the grid. Each tile's histogram is clipped at `clip`
 /// times its average bin, rounded down and at least 1.
-pub(super) fn equalise(
+pub(super) fn equalise_from_light(
     client: &GpuClient,
     context: &FrameContext,
-    planes: EqualisePlanes<'_>,
+    planes: EqualiseLightPlanes<'_>,
     clip: f32,
 ) -> Result<(), GpuError> {
-    let width = planes.input.width();
-    let height = planes.input.height();
-    let samples = planes.input.samples();
+    let width = planes.denoised.width();
+    let height = planes.denoised.height();
+    let samples = planes.denoised.samples();
     let tile_width = width.div_ceil(TILES);
     let tile_height = height.div_ceil(TILES);
-    let extended_samples = (tile_width * TILES * tile_height * TILES) as usize;
     let tile_samples = (tile_width * tile_height) as f32;
     let limit = (clip * tile_samples / LEVEL_COUNT).floor().max(1.0);
 
     let entries = (TILES * TILES * LEVELS) as usize;
-    let histograms = Scratch::line::<u32>(context, entries);
     let tables = Scratch::line::<f32>(context, entries);
     let max_workgroups = client.properties().max_workgroups;
 
-    let clear_kernel = &lines_shaders::CLEAR_HISTOGRAMS;
-    let (clear_groups, clear_stride) = row_stride_1d(entries, clear_kernel.workgroup[0], max_workgroups);
-    let clear_push = ClearHistogramsPush {
-        entries: entries as u32,
-        row_stride: clear_stride,
-    };
-    let clear_bindings = [histograms.plane().range()];
-    launch_groups(
-        client,
-        clear_kernel,
-        &[],
-        &clear_push,
-        &clear_bindings,
-        clear_groups,
-    )?;
-
-    let count_kernel = &lines_shaders::COUNT_LEVELS;
-    let (count_groups, count_stride) =
-        row_stride_1d(extended_samples, count_kernel.workgroup[0], max_workgroups);
-    let count_push = CountLevelsPush {
+    let tables_kernel = &lines_shaders::CLAHE_TABLES_FROM_LIGHT;
+    let tables_push = ClaheTablesPush {
         width,
         height,
         tile_width,
         tile_height,
-        row_stride: count_stride,
+        limit,
+        tile_samples,
     };
-    let count_bindings = [planes.input.range(), histograms.plane().range()];
+    let tables_bindings = [
+        planes.denoised.range(),
+        planes.blurred.range(),
+        tables.plane().range(),
+    ];
     launch_groups(
         client,
-        count_kernel,
+        tables_kernel,
         &[],
-        &count_push,
-        &count_bindings,
-        count_groups,
+        &tables_push,
+        &tables_bindings,
+        [TILES * TILES, 1, 1],
     )?;
 
-    let build_kernel = &lines_shaders::BUILD_TABLES;
-    let build_push = BuildTablesPush { limit, tile_samples };
-    let build_bindings = [histograms.plane().range(), tables.plane().range()];
-    launch_groups(client, build_kernel, &[], &build_push, &build_bindings, [1, 1, 1])?;
-
-    let equalise_kernel = &lines_shaders::EQUALISE_SAMPLES;
+    let equalise_kernel = &lines_shaders::EQUALISE_FROM_LIGHT;
     let (equalise_groups, equalise_stride) =
         row_stride_1d(samples, equalise_kernel.workgroup[0], max_workgroups);
-    let equalise_push = EqualiseSamplesPush {
+    let equalise_push = EqualiseFromLightPush {
         samples: samples as u32,
         width,
         tile_width,
@@ -132,7 +100,8 @@ pub(super) fn equalise(
         row_stride: equalise_stride,
     };
     let equalise_bindings = [
-        planes.input.range(),
+        planes.denoised.range(),
+        planes.blurred.range(),
         tables.plane().range(),
         planes.output.range(),
     ];

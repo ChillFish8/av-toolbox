@@ -14,7 +14,6 @@ use av_toolbox_core::{
 use av_toolbox_cubek::DevicePlane;
 use av_toolbox_cubek::blur::{BlurPlanes, Gaussian};
 use av_toolbox_cubek::histogram::{BINS, PercentilePlanes, percentile};
-use av_toolbox_cubek::reduce::{extremes, sums};
 use av_toolbox_gpu::{
     BuildContext,
     Capabilities,
@@ -37,7 +36,7 @@ use super::arguments::{finite_positive, reachable_sigma};
 use crate::dispatch::{gpu_error, launch_groups, row_stride_1d};
 use crate::luma::{Luma, accepts_luma, load_luma, produces_luma_mask};
 use crate::shaders::lines as lines_shaders;
-use crate::sizing::{Reduction, Scratch, mask_plane};
+use crate::sizing::{Scratch, mask_plane};
 
 const NAME: &str = "lines/xdog";
 
@@ -113,10 +112,17 @@ impl XdogArgs {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct DogPush {
+struct DogReducePush {
     samples: u32,
     row_stride: u32,
+    wg_row_stride: u32,
     tau: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct FinalizeReducePush {
+    wg_count: u32,
 }
 
 #[repr(C)]
@@ -131,9 +137,10 @@ struct ResolveParametersPush {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct SoftThresholdPush {
+struct SoftThresholdReducePush {
     samples: u32,
     row_stride: u32,
+    wg_row_stride: u32,
 }
 
 #[repr(C)]
@@ -160,19 +167,33 @@ struct XdogMask {
 
 impl XdogMask {
     /// Finds `eps` and `phi` for this frame's response, leaving them on the device.
-    fn parameters(&self, context: &FrameContext, difference: DevicePlane<'_>) -> Result<Scratch, GpuError> {
+    fn parameters(
+        &self,
+        context: &FrameContext,
+        difference: DevicePlane<'_>,
+        partials: DevicePlane<'_>,
+        wg_count: u32,
+    ) -> Result<Scratch, GpuError> {
         let samples = difference.samples();
         let found_eps = Scratch::line::<f32>(context, 1);
+        let range = Scratch::line::<f32>(context, 2);
         let totals = Scratch::line::<f32>(context, 2);
-        let reduction = Reduction::new(context, samples);
+
+        if self.eps.is_none() || self.phi.is_none() {
+            let finalize_push = FinalizeReducePush { wg_count };
+            let finalize_bindings = [partials.range(), range.plane().range(), totals.plane().range()];
+            launch_groups(
+                &self.client,
+                &lines_shaders::FINALIZE_DOG_STATS,
+                &[],
+                &finalize_push,
+                &finalize_bindings,
+                [1, 1, 1],
+            )?;
+        }
 
         if self.eps.is_none() {
-            let range = Scratch::line::<f32>(context, 2);
             let bins = Scratch::line::<u32>(context, BINS as usize);
-
-            let range_planes = reduction.planes(difference, &range);
-            extremes(&self.client, range_planes)?;
-
             let percentile_planes = PercentilePlanes {
                 input: difference,
                 range: range.plane(),
@@ -180,11 +201,6 @@ impl XdogMask {
                 result: found_eps.plane(),
             };
             percentile(&self.client, percentile_planes, self.eps_percentile)?;
-        }
-
-        if self.phi.is_none() {
-            let totals_planes = reduction.planes(difference, &totals);
-            sums(&self.client, totals_planes)?;
         }
 
         let parameters = Scratch::line::<f32>(context, 2);
@@ -251,17 +267,21 @@ impl Mask for XdogMask {
             .map_err(|error| gpu_error(NAME, error))?;
 
         let difference = Scratch::new::<f32>(context, width, height);
-        let dog_kernel = &lines_shaders::DIFFERENCE_OF_GAUSSIANS;
+        let dog_kernel = &lines_shaders::DOG_AND_REDUCE;
         let (dog_groups, dog_stride) = row_stride_1d(samples, dog_kernel.workgroup[0], max_workgroups);
-        let dog_push = DogPush {
+        let dog_wg_count = dog_groups[0] * dog_groups[1];
+        let dog_partials = Scratch::line::<f32>(context, dog_wg_count as usize * 4);
+        let dog_push = DogReducePush {
             samples: samples as u32,
             row_stride: dog_stride,
+            wg_row_stride: dog_groups[0],
             tau: self.tau,
         };
         let dog_bindings = [
             near.plane().range(),
             far.plane().range(),
             difference.plane().range(),
+            dog_partials.plane().range(),
         ];
         launch_groups(
             &self.client,
@@ -275,20 +295,24 @@ impl Mask for XdogMask {
 
         let difference_plane = difference.plane();
         let parameters = self
-            .parameters(context, difference_plane)
+            .parameters(context, difference_plane, dog_partials.plane(), dog_wg_count)
             .map_err(|error| gpu_error(NAME, error))?;
 
         let edges = Scratch::new::<f32>(context, width, height);
-        let soft_kernel = &lines_shaders::SOFT_THRESHOLD;
+        let soft_kernel = &lines_shaders::SOFT_THRESHOLD_AND_REDUCE;
         let (soft_groups, soft_stride) = row_stride_1d(samples, soft_kernel.workgroup[0], max_workgroups);
-        let soft_push = SoftThresholdPush {
+        let soft_wg_count = soft_groups[0] * soft_groups[1];
+        let edge_partials = Scratch::line::<f32>(context, soft_wg_count as usize * 2);
+        let soft_push = SoftThresholdReducePush {
             samples: samples as u32,
             row_stride: soft_stride,
+            wg_row_stride: soft_groups[0],
         };
         let soft_bindings = [
             difference.plane().range(),
             parameters.plane().range(),
             edges.plane().range(),
+            edge_partials.plane().range(),
         ];
         launch_groups(
             &self.client,
@@ -301,10 +325,19 @@ impl Mask for XdogMask {
         .map_err(|error| gpu_error(NAME, error))?;
 
         let range = Scratch::line::<f32>(context, 2);
-        let reduction = Reduction::new(context, samples);
-        let edges_plane = edges.plane();
-        let range_planes = reduction.planes(edges_plane, &range);
-        extremes(&self.client, range_planes).map_err(|error| gpu_error(NAME, error))?;
+        let finalize_extremes_push = FinalizeReducePush {
+            wg_count: soft_wg_count,
+        };
+        let finalize_extremes_bindings = [edge_partials.plane().range(), range.plane().range()];
+        launch_groups(
+            &self.client,
+            &lines_shaders::FINALIZE_EXTREMES,
+            &[],
+            &finalize_extremes_push,
+            &finalize_extremes_bindings,
+            [1, 1, 1],
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         let meta = frame.meta().clone();
         let format = self.luma.mask_format();

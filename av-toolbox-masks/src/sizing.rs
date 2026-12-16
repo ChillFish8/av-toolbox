@@ -1,5 +1,4 @@
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_cubek::reduce::{ReducePlanes, scratch_len};
 use av_toolbox_gpu::{FrameContext, Mask as GpuMask, PlaneBuffer};
 
 /// Working memory for one frame, returned to the pool when it drops.
@@ -31,31 +30,6 @@ impl Scratch {
 
     pub(crate) fn plane(&self) -> DevicePlane<'_> {
         DevicePlane::new(self.buffer.as_range(), self.width, self.height)
-    }
-}
-
-/// The two scratch planes a reduction passes through.
-pub(crate) struct Reduction {
-    first: Scratch,
-    second: Scratch,
-}
-
-impl Reduction {
-    pub(crate) fn new(context: &FrameContext, samples: usize) -> Self {
-        let len = scratch_len(samples);
-        let first = Scratch::line::<f32>(context, len);
-        let second = Scratch::line::<f32>(context, len);
-
-        Self { first, second }
-    }
-
-    pub(crate) fn planes<'a>(&'a self, input: DevicePlane<'a>, result: &'a Scratch) -> ReducePlanes<'a> {
-        ReducePlanes {
-            input,
-            first: self.first.plane(),
-            second: self.second.plane(),
-            result: result.plane(),
-        }
     }
 }
 

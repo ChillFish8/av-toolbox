@@ -13,8 +13,6 @@ use av_toolbox_core::{
 };
 use av_toolbox_cubek::bilateral::{BilateralPlanes, BilateralSettings, bilateral};
 use av_toolbox_cubek::blur::{BlurPlanes, Gaussian};
-use av_toolbox_cubek::edges::{EdgeLimits, Operator, add_capped, binarize, edges};
-use av_toolbox_cubek::neighbourhood::{ChainPlanes, NeighbourPlanes, Spread, Step, chain};
 use av_toolbox_cubek::rgvs::{GrainBorder, RemoveGrainMode, RemoveGrainPlanes, remove_grain};
 use av_toolbox_gpu::{
     BuildContext,
@@ -32,7 +30,7 @@ use av_toolbox_gpu::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::excess_over;
+use super::{binarize_add_capped, excess_deflate, inflate_2x, prewitt_deflate_inflate};
 use crate::dispatch::gpu_error;
 use crate::gauss::gaussian_for;
 use crate::luma::{
@@ -48,8 +46,6 @@ use crate::sizing::{Scratch, mask_plane};
 const NAME: &str = "detail/neo";
 
 const BILATERAL_SIGMA_R: f32 = 0.02;
-
-const DETAIL_INFLATIONS: usize = 4;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -182,64 +178,25 @@ impl Mask for NeoMasker {
         };
         bilateral(&self.client, bilateral_planes, settings).map_err(|error| gpu_error(NAME, error))?;
 
-        excess_over(&self.client, guided_plane, luma_plane, first_plane)
+        excess_deflate(&self.client, guided_plane, luma_plane, first_plane)
             .map_err(|error| gpu_error(NAME, error))?;
+        inflate_2x(&self.client, first_plane, second_plane).map_err(|error| gpu_error(NAME, error))?;
+        inflate_2x(&self.client, second_plane, third_plane).map_err(|error| gpu_error(NAME, error))?;
 
-        let mut detail_steps = vec![Step::Spread(Spread::Deflate)];
-        detail_steps.extend([Step::Spread(Spread::Inflate); DETAIL_INFLATIONS]);
-        let detail_chain_planes = ChainPlanes {
-            input: first_plane,
-            scratch: second_plane,
-            output: third_plane,
-        };
-        chain(&self.client, detail_chain_planes, &detail_steps).map_err(|error| gpu_error(NAME, error))?;
-
-        let detail_plane = match self.detail_threshold {
-            Some(threshold) => {
-                let binary_planes = NeighbourPlanes {
-                    input: third_plane,
-                    output: first_plane,
-                };
-                binarize(&self.client, binary_planes, threshold, peak)
-                    .map_err(|error| gpu_error(NAME, error))?;
-
-                first_plane
-            },
-            None => third_plane,
-        };
-
-        let open_limits = EdgeLimits::open(peak);
-        let prewitt_planes = NeighbourPlanes {
-            input: luma_plane,
-            output: second_plane,
-        };
-        edges(&self.client, prewitt_planes, Operator::Prewitt, open_limits)
+        prewitt_deflate_inflate(&self.client, luma_plane, first_plane, peak)
             .map_err(|error| gpu_error(NAME, error))?;
-        let lines_steps = [Step::Spread(Spread::Deflate), Step::Spread(Spread::Inflate)];
-        let lines_chain_planes = ChainPlanes {
-            input: second_plane,
-            scratch: guide_plane,
-            output: guided_plane,
-        };
-        chain(&self.client, lines_chain_planes, &lines_steps).map_err(|error| gpu_error(NAME, error))?;
-
-        let lines_plane = match self.lines_threshold {
-            Some(threshold) => {
-                let binary_planes = NeighbourPlanes {
-                    input: guided_plane,
-                    output: second_plane,
-                };
-                binarize(&self.client, binary_planes, threshold, peak)
-                    .map_err(|error| gpu_error(NAME, error))?;
-
-                second_plane
-            },
-            None => guided_plane,
-        };
 
         let joined_plane = guide_plane;
-        add_capped(&self.client, detail_plane, lines_plane, joined_plane, peak)
-            .map_err(|error| gpu_error(NAME, error))?;
+        binarize_add_capped(
+            &self.client,
+            third_plane,
+            first_plane,
+            joined_plane,
+            self.detail_threshold,
+            self.lines_threshold,
+            peak,
+        )
+        .map_err(|error| gpu_error(NAME, error))?;
 
         let clean_planes = RemoveGrainPlanes {
             input: joined_plane,
