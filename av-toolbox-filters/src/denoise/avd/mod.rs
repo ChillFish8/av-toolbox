@@ -1,5 +1,6 @@
 mod args;
 mod grain;
+mod grain_merge;
 mod planes;
 mod runner;
 #[cfg(test)]
@@ -61,17 +62,27 @@ fn invalid_spec(stage: &str, error: av_denoise_core::Error) -> StageError {
 
 /// Refuses `input` when `args` cannot run on it, short of building the engine.
 fn checked_stage<A: AvdArgs>(args: &A, input: &FrameFormat) -> Result<(), StageError> {
-    let spec = stage_spec(args, input)?;
+    let spec = stage_spec_with_output(args, input, SampleFormat::F32)?;
 
     spec.validate().map_err(|error| invalid_spec(A::STAGE, error))
 }
 
-/// The engine `args` denoises `input` with.
-fn stage_spec<A: AvdArgs>(args: &A, input: &FrameFormat) -> Result<EngineSpec, StageError> {
+/// The engine `args` denoises `input` with, writing `output_sample`.
+fn stage_spec_with_output<A: AvdArgs>(
+    args: &A,
+    input: &FrameFormat,
+    output_sample: SampleFormat,
+) -> Result<EngineSpec, StageError> {
     let groups = plane_groups(A::STAGE, args.planes(), input)?;
-    let geometry = stage_geometry(input, groups);
+    let geometry = stage_geometry(input, output_sample, groups);
 
     engine_spec(args, groups, geometry)
+}
+
+fn unsupported_output(stage: &str, input: SampleFormat, output: SampleFormat) -> StageError {
+    let message = format!("{stage} cannot write {output} from {input} input");
+
+    StageError::msg(message)
 }
 
 /// Denoises frames with one of av-denoise's engines, chosen by the arguments type.
@@ -117,7 +128,10 @@ impl<A: AvdArgs> StageDefinition for Denoise<A> {
     // A format the stage refuses never builds, so it holds nothing.
     fn held_frames(args: &Self::Args, formats: &ResolvedFormats) -> usize {
         let input = checked_input(A::STAGE, formats.inputs());
-        let spec = input.and_then(|input| stage_spec(args, &input));
+        let output_sample = formats
+            .output()
+            .map_or(SampleFormat::F32, |format| format.sample());
+        let spec = input.and_then(|input| stage_spec_with_output(args, &input, output_sample));
 
         spec.map_or(0, |spec| spec.max_held_frames())
     }
@@ -164,6 +178,22 @@ impl<A: AvdArgs> FilterDefinition for Denoise<A> {
         })
     }
 
+    fn direct_integer_output(args: &Self::Args, formats: &ResolvedFormats) -> Option<SampleFormat> {
+        let offered = formats.input(0)?;
+        let input = offered.as_frames()?;
+        let SampleFormat::U16 { depth } = input.sample else {
+            return None;
+        };
+        if depth.bits() < 10 {
+            return None;
+        }
+
+        let spec = stage_spec_with_output(args, input, input.sample).ok()?;
+        spec.validate().ok()?;
+
+        Some(input.sample)
+    }
+
     fn build(
         context: &BuildContext,
         args: Self::Args,
@@ -171,7 +201,19 @@ impl<A: AvdArgs> FilterDefinition for Denoise<A> {
         formats: &ResolvedFormats,
     ) -> Result<Box<dyn Filter>, StageError> {
         let input = checked_input(A::STAGE, formats.inputs())?;
-        let filter = AvdFilter::new(context, &args, input)?;
+        let output = match formats.output() {
+            Some(StreamFormat::Frames(frame)) => frame,
+            Some(StreamFormat::Mask(_)) => return Err(not_frames(A::STAGE)),
+            None => FrameFormat {
+                sample: SampleFormat::F32,
+                ..input
+            },
+        };
+        if output.sample != SampleFormat::F32 && output.sample != input.sample {
+            return Err(unsupported_output(A::STAGE, input.sample, output.sample));
+        }
+
+        let filter = AvdFilter::new(context, &args, input, output)?;
 
         Ok(Box::new(filter))
     }

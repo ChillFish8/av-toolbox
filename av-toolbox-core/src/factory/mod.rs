@@ -11,6 +11,7 @@ use av_toolbox_gpu::{
     Offered,
     OutputFormats,
     ResolvedFormats,
+    SampleFormat,
     StreamFormat,
     StreamTemplate,
 };
@@ -57,6 +58,7 @@ pub struct StageInfo<'a> {
     inputs: &'static InputSignature,
     artefacts: StageArtefacts,
     wants_output_depth: bool,
+    preserves_samples: bool,
 }
 
 impl<'a> StageInfo<'a> {
@@ -83,6 +85,11 @@ impl<'a> StageInfo<'a> {
     /// Whether the graph converts this stage's input to the output depth before it.
     pub fn wants_output_depth(&self) -> bool {
         self.wants_output_depth
+    }
+
+    /// Whether this stage copies or rearranges samples without modifying their numeric values.
+    pub fn preserves_samples(&self) -> bool {
+        self.preserves_samples
     }
 
     /// What this stage does, its summary line then any explanation.
@@ -262,6 +269,14 @@ impl PreparedStage {
             Self::Sink(prepared) => prepared.held_frames(formats),
             Self::MetaSink(prepared) => prepared.held_frames(formats),
             Self::Crossing(_) => 0,
+        }
+    }
+
+    /// An integer sample format this stage can emit directly when downstream stages accept it.
+    pub fn direct_integer_output(&self, formats: &ResolvedFormats) -> Option<SampleFormat> {
+        match self {
+            Self::Filter(prepared) => prepared.direct_integer_output(formats),
+            _ => None,
         }
     }
 

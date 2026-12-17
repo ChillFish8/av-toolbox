@@ -7,10 +7,14 @@ repository.workspace = true
 description = "Filters that change the frames of av-toolbox pipelines."
 
 [dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 bytemuck = { workspace = true }
+parquet = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 
 av-toolbox-core = { workspace = true }
@@ -23,7 +27,6 @@ avtbx-vship = { workspace = true, optional = true }
 
 [dev-dependencies]
 half = { workspace = true }
-tempfile = { workspace = true }
 
 av-toolbox-cubek = { workspace = true, features = ["test-support"] }
 av-toolbox-filters = { path = ".", features = ["test-support"] }

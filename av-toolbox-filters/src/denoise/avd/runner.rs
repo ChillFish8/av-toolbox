@@ -28,14 +28,7 @@ use av_toolbox_gpu::{
 use super::args::{AvdArgs, engine_spec};
 use super::grain::{GRAIN_DATA, GrainLog, GrainMeta};
 use super::planes::{PlaneGroups, needs_padding, normalises, plane_groups, stage_geometry};
-use super::tuning::{
-    guarded_tuning,
-    needs_tuning_pass,
-    tune_once,
-    tuning_config,
-    tuning_prefix,
-    tuning_store,
-};
+use super::tuning::{guarded_tuning, needs_tuning_pass, resolve_tuning, tune_once, tuning_prefix};
 use crate::bits::bits_of;
 use crate::codes::sample_range;
 use crate::dispatch::gpu_error;
@@ -175,6 +168,9 @@ fn grain_exporting(stage: &str, spec: EngineSpec) -> Result<EngineSpec, StageErr
 /// The offset between unsigned `0..=1` chroma and av-denoise's centred `-0.5..=0.5` F32 chroma.
 const CHROMA_CENTRE: f32 = 0.5;
 
+/// Emitted frames between incremental GPU grain chunk drains.
+const GRAIN_DRAIN_INTERVAL: usize = 240;
+
 /// How one plane reaches the engine.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum Ingress {
@@ -188,11 +184,13 @@ enum Ingress {
     Normalised,
 }
 
-/// How one plane comes back from the engine as F32.
+/// How one plane comes back from the engine.
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum Egress {
     /// The engine writes the output plane itself.
     Direct,
+    /// The output plane falls short of whole words, so the engine writes into word-rounded scratch first.
+    Padded,
     /// The engine writes integer input as `code / max` (shifted by `-0.5` for chroma), which these codes map
     /// onto full range samples.
     Rescaled { codes: FloatCodes, chroma: bool },
@@ -211,37 +209,44 @@ struct PlanePath {
 }
 
 impl PlanePath {
-    /// The path of the plane at `plane_index` of `format`.
+    /// The path of the plane at `plane_index` of `input`.
     fn new(
         stage: &str,
-        format: &FrameFormat,
+        input: &FrameFormat,
+        output: &FrameFormat,
         groups: PlaneGroups,
         plane_index: usize,
     ) -> Result<Self, StageError> {
-        let channel = format.channels()[plane_index];
-        let Some((width, height)) = format.channel_dimensions(channel) else {
+        let channel = input.channels()[plane_index];
+        let Some((width, height)) = input.channel_dimensions(channel) else {
             return Err(missing_channel(stage, channel));
         };
 
         let chroma = matches!(channel, Channel::U | Channel::V);
         let denoised = if chroma { groups.chroma } else { groups.luma };
-        let float = format.sample == SampleFormat::F32;
+        let input_float = input.sample == SampleFormat::F32;
 
-        let ingress = if normalises(format, groups) {
+        let ingress = if normalises(input, output.sample, groups) {
             Ingress::Normalised
-        } else if needs_padding(format.sample, width, height) {
+        } else if needs_padding(input.sample, width, height) {
             Ingress::Padded
         } else {
             Ingress::Direct
         };
 
-        let egress = if !float {
-            let bits = bits_of(format.sample);
-            let range = sample_range(format.colour.range);
-            let codes = FloatCodes::new(bits, range, chroma);
-            Egress::Rescaled { codes, chroma }
-        } else if !denoised {
-            Egress::Held
+        let egress = if output.sample == SampleFormat::F32 {
+            if !input_float {
+                let bits = bits_of(input.sample);
+                let range = sample_range(input.colour.range);
+                let codes = FloatCodes::new(bits, range, chroma);
+                Egress::Rescaled { codes, chroma }
+            } else if !denoised {
+                Egress::Held
+            } else {
+                Egress::Direct
+            }
+        } else if needs_padding(output.sample, width, height) {
+            Egress::Padded
         } else {
             Egress::Direct
         };
@@ -304,6 +309,8 @@ pub(crate) struct AvdFilter {
     held: VecDeque<Frame>,
     /// What the engine measured, when grain data is wanted.
     grain: Option<GrainLog>,
+    /// Emitted frames since the last grain chunk drain.
+    grain_frames_since_drain: usize,
     /// How many frames to hold for a tuning pass before the engine sees any, while one is due.
     tuning_prefix: Option<usize>,
 }
@@ -313,28 +320,23 @@ impl AvdFilter {
         context: &BuildContext,
         args: &A,
         input: FrameFormat,
+        output: FrameFormat,
     ) -> Result<Self, StageError> {
-        let output = FrameFormat {
-            sample: SampleFormat::F32,
-            ..input
-        };
-
         let groups = plane_groups(A::STAGE, args.planes(), &input)?;
-        let geometry = stage_geometry(&input, groups);
+        let geometry = stage_geometry(&input, output.sample, groups);
         let spec = engine_spec(args, groups, geometry)?;
 
         let plane_count = input.channels().len();
         let mut paths = Vec::with_capacity(plane_count);
         for plane_index in 0..plane_count {
-            let path = PlanePath::new(A::STAGE, &input, groups, plane_index)?;
+            let path = PlanePath::new(A::STAGE, &input, &output, groups, plane_index)?;
             paths.push(path);
         }
 
         let client = context.client();
         let mode = context.tuning();
         let retune = context.retune();
-        let store = tuning_store();
-        let tuning = tuning_config(mode, retune, store);
+        let tuning = resolve_tuning(A::STAGE, client, spec, mode, retune);
         let built = build_engine(client, spec, &tuning);
         let engine = built.map_err(|error| unbuildable(A::STAGE, error))?;
 
@@ -351,6 +353,7 @@ impl AvdFilter {
             paths,
             held: VecDeque::new(),
             grain: None,
+            grain_frames_since_drain: 0,
             tuning_prefix: None,
         };
         filter.tuning_prefix = filter.planned_prefix();
@@ -391,6 +394,7 @@ impl AvdFilter {
         // The original engine is dropped before the exporting one is built, so only one holds the GPU.
         drop(self.engine.take());
 
+        self.tuning = resolve_tuning(self.stage, &self.client, spec, self.mode, self.retune);
         let built = build_engine(&self.client, spec, &self.tuning);
         let engine = built.map_err(|error| unbuildable(self.stage, error))?;
         self.engine = Some(engine);
@@ -418,7 +422,7 @@ impl AvdFilter {
         Ok(())
     }
 
-    /// Keeps the grain the engine measured over the stream that just ended.
+    /// Keeps the grain the engine measured since the last drain.
     fn keep_grain(&mut self) -> Result<(), StageError> {
         if self.grain.is_none() {
             return Ok(());
@@ -429,7 +433,7 @@ impl AvdFilter {
         let chunks = drained.map_err(|error| refused(stage, error))?;
 
         if let Some(grain) = self.grain.as_mut() {
-            grain.keep(chunks);
+            grain.keep(chunks)?;
         }
 
         Ok(())
@@ -518,13 +522,17 @@ impl AvdFilter {
         }
     }
 
-    /// Empty F32 scratch for the engine to write a plane into before it is restored, if it needs any.
-    fn staged_output(context: &FrameContext, path: &PlanePath) -> Option<PlaneBuffer> {
-        if path.egress == Egress::Direct {
-            return None;
-        }
-
-        let bytes = path.samples() * SampleFormat::F32.bytes();
+    /// Empty scratch for the engine to write a plane into before it is restored, if it needs any.
+    fn staged_output(
+        context: &FrameContext,
+        path: &PlanePath,
+        output_sample: SampleFormat,
+    ) -> Option<PlaneBuffer> {
+        let bytes = match path.egress {
+            Egress::Direct => return None,
+            Egress::Padded => path.padded_bytes(output_sample),
+            Egress::Rescaled { .. } | Egress::Held => path.samples() * SampleFormat::F32.bytes(),
+        };
 
         Some(context.scratch(bytes))
     }
@@ -634,7 +642,16 @@ impl AvdFilter {
         let ready = self.push(context, &frame)?;
         self.held.push_back(frame);
 
-        self.emit(context, ready)
+        let frames = self.emit(context, ready)?;
+        if self.grain.is_some() {
+            self.grain_frames_since_drain += frames.len();
+            if self.grain_frames_since_drain >= GRAIN_DRAIN_INTERVAL {
+                self.grain_frames_since_drain = 0;
+                self.keep_grain()?;
+            }
+        }
+
+        Ok(frames)
     }
 
     /// A fresh F32 plane of `width` by `height`.
@@ -686,7 +703,7 @@ impl AvdFilter {
 
         let mut staged = Vec::with_capacity(outputs.len());
         for path in &self.paths {
-            let scratch = Self::staged_output(context, path);
+            let scratch = Self::staged_output(context, path, self.output.sample);
             staged.push(scratch);
         }
 
@@ -712,12 +729,23 @@ impl AvdFilter {
         Ok(outputs)
     }
 
-    /// Writes an F32 scratch plane into its output plane, mapped onto full range samples.
+    /// Writes a staged scratch plane into its output plane.
     fn restore(&self, egress: Egress, scratch: &PlaneBuffer, output: &Plane) -> Result<(), StageError> {
         match egress {
             Egress::Direct | Egress::Held => Ok(()),
+            Egress::Padded => self.unpadded_copy(scratch, output),
             Egress::Rescaled { codes, chroma } => self.rescaled(scratch, output, codes, chroma),
         }
+    }
+
+    /// Copies the valid samples of word-rounded integer `scratch` into `output`.
+    fn unpadded_copy(&self, scratch: &PlaneBuffer, output: &Plane) -> Result<(), StageError> {
+        let samples = output.samples() as u32;
+        let element = element_of(self.output.sample);
+        let source = av_toolbox_cubek::DevicePlane::new(scratch.as_range(), samples, 1);
+        let target = av_toolbox_cubek::DevicePlane::new(output.as_range(), samples, 1);
+
+        copy_plane(&self.client, source, target, element).map_err(|error| gpu_error(self.stage, error))
     }
 
     /// Maps the engine's F32 output in `scratch` onto full range samples in `output`.
@@ -769,9 +797,10 @@ impl StageInstance for AvdFilter {
     fn start_of_stream(&mut self, _context: &mut FrameContext) -> Result<(), StageError> {
         self.engine()?.reset();
         self.held.clear();
+        self.grain_frames_since_drain = 0;
 
         if let Some(grain) = self.grain.as_mut() {
-            grain.restart();
+            grain.restart()?;
         }
 
         Ok(())
@@ -832,6 +861,9 @@ impl Filter for AvdFilter {
         }
 
         self.keep_grain()?;
+        if let Some(grain) = self.grain.as_mut() {
+            grain.finish_scene()?;
+        }
 
         Ok(frames)
     }

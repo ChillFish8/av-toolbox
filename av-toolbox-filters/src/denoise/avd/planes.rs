@@ -86,8 +86,8 @@ fn chroma_siting(location: ChromaLocation) -> ChromaSiting {
     }
 }
 
-/// The frame an av-denoise engine is built for, reading `input` and writing F32.
-pub(crate) fn engine_geometry(input: &FrameFormat) -> Geometry {
+/// The frame an av-denoise engine is built for, reading `input` and writing `output`.
+pub(crate) fn engine_geometry(input: &FrameFormat, output: SampleFormat) -> Geometry {
     let chroma = chroma_layout(input.layout);
     let chroma_siting = chroma_siting(input.colour.chroma_location);
 
@@ -96,7 +96,7 @@ pub(crate) fn engine_geometry(input: &FrameFormat) -> Geometry {
         height: input.height,
         chroma,
         input: engine_sample(input.sample),
-        output: av_denoise_core::SampleFormat::F32,
+        output: engine_sample(output),
         chroma_siting,
         full_range: input.colour.range == ColourRange::Full,
     }
@@ -104,18 +104,17 @@ pub(crate) fn engine_geometry(input: &FrameFormat) -> Geometry {
 
 /// Whether integer `input` reaches the engine as `code / max` floats.
 ///
-/// av-denoise copies a plane group it leaves out word for word, which needs the same format in and out, and the
-/// engine always writes F32.
-pub(crate) fn normalises(input: &FrameFormat, groups: PlaneGroups) -> bool {
+/// av-denoise copies a plane group it leaves out word for word, which needs the same format in and out.
+pub(crate) fn normalises(input: &FrameFormat, output: SampleFormat, groups: PlaneGroups) -> bool {
     let passes_through = input.layout != FrameLayout::Grey && groups.luma != groups.chroma;
 
-    passes_through && input.sample != SampleFormat::F32
+    passes_through && input.sample != output
 }
 
 /// The frame the engine for `groups` of `input` is built for, reading normalised floats when [normalises] says so.
-pub(crate) fn stage_geometry(input: &FrameFormat, groups: PlaneGroups) -> Geometry {
-    let geometry = engine_geometry(input);
-    if !normalises(input, groups) {
+pub(crate) fn stage_geometry(input: &FrameFormat, output: SampleFormat, groups: PlaneGroups) -> Geometry {
+    let geometry = engine_geometry(input, output);
+    if !normalises(input, output, groups) {
         return geometry;
     }
 

@@ -65,6 +65,7 @@ pub use self::artefact::{
     MergeArtefactFn,
     MergedArtefact,
     StageArtefacts,
+    TempArtefact,
     WantedArtefacts,
     merge_single,
 };

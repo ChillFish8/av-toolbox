@@ -1,3 +1,4 @@
+mod direct_output;
 mod grain;
 mod parity;
 mod quality;

@@ -8,6 +8,7 @@ use av_toolbox_gpu::{
     Offered,
     OutputFormats,
     ResolvedFormats,
+    SampleFormat,
     StreamFormat,
 };
 use schemars::JsonSchema;
@@ -253,6 +254,11 @@ pub trait StageDefinition: 'static {
         false
     }
 
+    /// Whether this stage copies or rearranges samples without modifying their numeric values.
+    fn preserves_samples() -> bool {
+        false
+    }
+
     /// The smallest unit of a stream this stage can be given on its own.
     ///
     /// The whole stream is always safe, so that is the default. A stage that can take less
@@ -380,6 +386,11 @@ pub trait FilterDefinition: StageDefinition {
         args: &Self::Args,
         chosen: &[Option<StreamFormat>],
     ) -> Result<OutputFormats, StageError>;
+
+    /// An integer sample format this filter can emit directly when downstream stages accept it.
+    fn direct_integer_output(_args: &Self::Args, _formats: &ResolvedFormats) -> Option<SampleFormat> {
+        None
+    }
 
     fn build(
         context: &BuildContext,

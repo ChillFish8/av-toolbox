@@ -47,6 +47,10 @@ impl StageDefinition for Manual {
         Parallelism::Frame
     }
 
+    fn preserves_samples() -> bool {
+        true
+    }
+
     fn inputs() -> &'static InputSignature {
         const SIGNATURE: &InputSignature =
             &InputSignature::new(&[InputParam::required("input").accepting(StreamType::Frames)]);

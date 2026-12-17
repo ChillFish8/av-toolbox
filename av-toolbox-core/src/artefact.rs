@@ -1,6 +1,32 @@
 use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use tempfile::TempPath;
 
 use crate::{StageDefinition, StageError};
+
+/// A temporary file carrying artefact data until every reader drops it.
+#[derive(Debug, Clone)]
+pub struct TempArtefact {
+    path: Arc<TempPath>,
+}
+
+impl TempArtefact {
+    pub fn new(path: TempPath) -> Self {
+        Self { path: Arc::new(path) }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.path.as_ref()
+    }
+}
+
+impl PartialEq for TempArtefact {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.path, &other.path) || self.path() == other.path()
+    }
+}
 
 /// What an artefact holds.
 #[derive(Debug, Clone, PartialEq)]
@@ -9,6 +35,8 @@ pub enum ArtefactData {
     Structured(serde_json::Value),
     /// Bytes written as they are, such as an image or a film-grain table.
     Opaque(Vec<u8>),
+    /// Opaque bytes backed by a temporary file on disk.
+    File(TempArtefact),
 }
 
 impl ArtefactData {
@@ -16,7 +44,9 @@ impl ArtefactData {
     pub fn is_kind(&self, kind: ArtefactKind) -> bool {
         matches!(
             (self, kind),
-            (Self::Structured(_), ArtefactKind::Structured) | (Self::Opaque(_), ArtefactKind::Opaque { .. })
+            (Self::Structured(_), ArtefactKind::Structured)
+                | (Self::Opaque(_), ArtefactKind::Opaque { .. })
+                | (Self::File(_), ArtefactKind::Opaque { .. })
         )
     }
 }

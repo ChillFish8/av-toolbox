@@ -90,6 +90,7 @@ impl<D: StageDefinition> Definition<D> {
             inputs: D::inputs(),
             artefacts: StageArtefacts::of::<D>(),
             wants_output_depth: D::wants_output_depth(),
+            preserves_samples: D::preserves_samples(),
         }
     }
 

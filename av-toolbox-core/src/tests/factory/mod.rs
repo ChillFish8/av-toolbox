@@ -191,3 +191,110 @@ pub(crate) fn frame_format() -> FrameFormat {
         field_order: None,
     }
 }
+
+struct PreservingDirectFilter;
+
+impl StageDefinition for PreservingDirectFilter {
+    type Args = ExampleArgs;
+
+    fn package() -> &'static str {
+        "example"
+    }
+
+    fn identifier() -> &'static str {
+        "direct"
+    }
+
+    fn description() -> &'static str {
+        "A test filter that preserves samples and supports direct integer output."
+    }
+
+    fn preserves_samples() -> bool {
+        true
+    }
+
+    fn inputs() -> &'static InputSignature {
+        const SIGNATURE: &InputSignature = &InputSignature::new(&[InputParam::required("reference")]);
+        SIGNATURE
+    }
+}
+
+impl FilterDefinition for PreservingDirectFilter {
+    type Side = DeviceSide;
+
+    fn accepts_input(
+        _capabilities: &Capabilities,
+        _args: &Self::Args,
+        _index: usize,
+        offered: StreamFormat,
+        _inputs: &[Offered],
+    ) -> Result<FormatSet, StageError> {
+        Ok(FormatSet::of([offered.sample()]))
+    }
+
+    fn produces(
+        _capabilities: &Capabilities,
+        _args: &Self::Args,
+        chosen: &[Option<StreamFormat>],
+    ) -> Result<OutputFormats, StageError> {
+        let format = chosen.iter().flatten().next().copied().expect("an input");
+        Ok(OutputFormats {
+            template: StreamTemplate::from_format(&format),
+            samples: FormatSet::of([SampleFormat::F32]),
+        })
+    }
+
+    fn direct_integer_output(_args: &Self::Args, formats: &ResolvedFormats) -> Option<SampleFormat> {
+        let offered = formats.input(0)?;
+        let input = offered.as_frames()?;
+        Some(input.sample)
+    }
+
+    fn build(
+        _context: &BuildContext,
+        _args: Self::Args,
+        _inputs: BoundInputs,
+        _formats: &ResolvedFormats,
+    ) -> Result<Box<dyn Filter>, StageError> {
+        Ok(Box::new(ExampleFilter))
+    }
+}
+
+#[test]
+fn stage_info_and_prepared_stage_expose_preserves_samples_and_direct_integer_output() {
+    let mut registry = registry_with_example();
+    registry
+        .register_filter::<PreservingDirectFilter>()
+        .expect("registers direct");
+
+    let default_info = registry
+        .stages()
+        .find(|info| info.full_identifier() == "av-denoise/nl4d")
+        .expect("default info");
+    let direct_info = registry
+        .stages()
+        .find(|info| info.full_identifier() == "example/direct")
+        .expect("direct info");
+    assert!(!default_info.preserves_samples());
+    assert!(direct_info.preserves_samples());
+
+    let args = serde_json::json!({ "sigma_scale": 1.0 });
+    let inputs = reference_input();
+    let default_stage = registry
+        .prepare(StageKind::Filter, "av-denoise/nl4d", &args, &inputs)
+        .expect("prepares default");
+    let direct_stage = registry
+        .prepare(StageKind::Filter, "example/direct", &args, &inputs)
+        .expect("prepares direct");
+
+    let ten_bit = FrameFormat {
+        sample: SampleFormat::U16 {
+            depth: av_toolbox_gpu::Depth::TEN,
+        },
+        ..frame_format()
+    };
+    let formats = ResolvedFormats::new(vec![Some(StreamFormat::Frames(ten_bit))], None);
+
+    assert_eq!(default_stage.direct_integer_output(&formats), None);
+    assert_eq!(direct_stage.direct_integer_output(&formats), Some(ten_bit.sample));
+}

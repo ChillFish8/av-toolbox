@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::fs::File;
 
 use av_denoise_core::avds::{AvdsFrame, AvdsMeta, PlanesMeasured, read_avds};
 use av_denoise_core::{ChromaLayout, ChromaSiting};
@@ -153,12 +153,11 @@ fn merged_avds(pieces: Vec<ArtefactPiece>) -> (AvdsMeta, Vec<AvdsFrame>) {
         .expect("nl4d is registered");
 
     let merged = info.artefacts().merge("grain_data", pieces).expect("merges");
-    let ArtefactData::Opaque(bytes) = merged else {
-        panic!("the grain data is opaque");
+    let ArtefactData::File(temp) = merged else {
+        panic!("the grain data is backed by a temporary file");
     };
 
-    let mut file = tempfile::tempfile().expect("a temp file");
-    file.write_all(&bytes).expect("writes bytes");
+    let file = File::open(temp.path()).expect("opens merged avds");
 
     read_avds(file).expect("the avds file decodes")
 }
@@ -212,24 +211,17 @@ fn each_scene_hands_over_a_piece_starting_at_its_first_frame() {
         let artefact = artefacts.into_iter().next().expect("one artefact");
         assert_eq!(artefact.name, "grain_data");
 
-        let ArtefactData::Structured(value) = &artefact.data else {
-            panic!("a piece is structured");
+        let ArtefactData::File(temp) = &artefact.data else {
+            panic!("a piece is backed by a temporary file");
         };
         let first_frame = scene as u64 * SCENE_LENGTH;
-        assert_eq!(value["frame_rate"], json!([25, 1]));
-        assert_eq!(value["scenes"][0]["first_frame"], json!(first_frame), "{value}");
-        assert!(
-            !value["scenes"][0]["chunks"]
-                .as_array()
-                .expect("chunks")
-                .is_empty()
-        );
-        assert!(
-            !value["scenes"][0]["chroma_chunks"]
-                .as_array()
-                .expect("chroma_chunks")
-                .is_empty()
-        );
+        let file = File::open(temp.path()).expect("opens piece avds");
+        let (piece_meta, piece_rows) = read_avds(file).expect("decodes piece avds");
+        assert_eq!(piece_meta.frame_rate, (25, 1));
+        assert_eq!(piece_meta.writer, format!("av-toolbox-piece:{first_frame}"));
+        assert_eq!(piece_rows.len(), SCENE_LENGTH as usize);
+        assert!(piece_rows[0].table.is_some());
+        assert!(piece_rows[0].chroma_table.is_some());
 
         pieces.push(ArtefactPiece {
             chunk: Some(scene as u64),
@@ -293,4 +285,34 @@ fn a_grey_clip_exports_luma_only_grain_data() {
     assert_eq!(rows.len(), 30);
     assert!(rows[0].table.is_some());
     assert!(rows[0].chroma_table.is_none());
+}
+
+#[test]
+fn a_long_single_scene_drains_incrementally_past_the_drain_interval() {
+    let format = at_25_fps(yuv420(64, 32, SampleFormat::U8));
+    let long_scene = noisy_clip(&format, 260);
+
+    let taken = run_wanting(format, json!({}), &grain_wanted(), vec![long_scene]);
+
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].len(), 1);
+
+    let artefact = taken
+        .into_iter()
+        .next()
+        .expect("one chunk")
+        .into_iter()
+        .next()
+        .expect("one artefact");
+    let piece = ArtefactPiece {
+        chunk: Some(0),
+        data: artefact.data,
+    };
+    let (meta, rows) = merged_avds(vec![piece]);
+
+    assert_eq!(meta.frames, 260);
+    assert_eq!(rows.len(), 260);
+    assert!(rows[0].first_of_scene);
+    assert!(rows.iter().skip(1).all(|row| !row.first_of_scene));
+    assert!(rows.iter().all(|row| row.scene == 0));
 }

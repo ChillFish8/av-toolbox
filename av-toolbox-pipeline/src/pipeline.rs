@@ -14,6 +14,7 @@ use av_toolbox_graph::{
     StageSpec,
     default_passes,
     demands_waiting_on_fill,
+    elide_terminal_float_round_trips,
     fill_references,
     inject_output_depth,
     insert_widens,
@@ -133,6 +134,7 @@ impl<'r> Pipeline<'r> {
         inject_output_depth(&mut graph, registry, capabilities)?;
 
         let mut formats = solve(&graph, registry, capabilities)?;
+        elide_terminal_float_round_trips(&graph, registry, capabilities, &mut formats);
         insert_widens(&mut graph, &mut formats);
         settle_mask_planes(&graph, registry, &mut formats)?;
 

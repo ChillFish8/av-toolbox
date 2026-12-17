@@ -34,6 +34,7 @@ mod build;
 mod chroma;
 mod demands;
 mod diagnostic;
+mod direct_output;
 mod fill;
 mod graph;
 mod instantiate;
@@ -66,6 +67,7 @@ pub use self::demands::{
     satisfy_demands_for,
 };
 pub use self::diagnostic::{Diagnostic, DiagnosticCode, Diagnostics, Note, Severity};
+pub use self::direct_output::elide_terminal_float_round_trips;
 pub use self::fill::fill_references;
 pub use self::graph::{CompiledGraph, Edge, EdgeId, Node, NodeId, NodeRole, Reference, Sharing};
 pub use self::instantiate::StageBox;

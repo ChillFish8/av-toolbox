@@ -6,6 +6,7 @@ use av_toolbox_gpu::{
     Offered,
     OutputFormats,
     ResolvedFormats,
+    SampleFormat,
     StreamFormat,
 };
 
@@ -86,6 +87,11 @@ pub trait PreparedFilter: Send + Sync {
 
     /// The most frames this stage may hold back at once, given its resolved formats.
     fn held_frames(&self, formats: &ResolvedFormats) -> usize;
+
+    /// An integer sample format this filter can emit directly when downstream stages accept it.
+    fn direct_integer_output(&self, _formats: &ResolvedFormats) -> Option<SampleFormat> {
+        None
+    }
 
     fn accepts_input(
         &self,

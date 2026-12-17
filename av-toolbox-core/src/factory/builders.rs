@@ -6,6 +6,7 @@ use av_toolbox_gpu::{
     Offered,
     OutputFormats,
     ResolvedFormats,
+    SampleFormat,
     StreamFormat,
 };
 use serde_json::Value;
@@ -47,6 +48,7 @@ macro_rules! impl_stage_factory {
         $built:ty,
         $wrap:ident,
         $finish:path
+        $(, direct_integer_output => $direct:ident)?
     ) => {
         /// Carries a stage's pieces into whichever runtime the backend opened.
         struct $task<'a, D: $definition_trait> {
@@ -94,6 +96,12 @@ macro_rules! impl_stage_factory {
             fn held_frames(&self, formats: &ResolvedFormats) -> usize {
                 D::held_frames(&self.args, formats)
             }
+
+            $(
+                fn direct_integer_output(&self, formats: &ResolvedFormats) -> Option<SampleFormat> {
+                    D::$direct(&self.args, formats)
+                }
+            )?
 
             fn accepts_input(
                 &self,
@@ -371,7 +379,8 @@ impl_stage_factory!(
     BuildFilter,
     BuiltFilter,
     filter,
-    keep
+    keep,
+    direct_integer_output => direct_integer_output
 );
 impl_stage_factory!(
     Mask,

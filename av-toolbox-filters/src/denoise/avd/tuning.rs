@@ -15,12 +15,15 @@ use av_denoise_core::tune::{
 };
 use av_denoise_core::{EngineSpec, SearchMode, TuningConfig, TuningMode};
 use av_toolbox_gpu::tune::DeviceIdentity;
-use av_toolbox_gpu::{GpuClient, Retune, Tuning, av_denoise_tune_dir};
+use av_toolbox_gpu::{GpuClient, Retune, Tuning, av_denoise_fallback_tune_dir, av_denoise_tune_dir};
 
 /// Every device, store and spec this process has run a tuning pass for.
 ///
 /// Holding it while tuning keeps passes one at a time, so they never time each other's kernels.
 static TUNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Every `(device, spec)` cache miss already warned about under `--tune cached`.
+static WARNED_MISSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The av-denoise tuning settings for `tuning`, keeping results in `store` when given.
 ///
@@ -43,6 +46,82 @@ pub(crate) fn tuning_config(tuning: Tuning, retune: Retune, store: Option<PathBu
 /// Where tuning results are stored, or `None` to keep them for this process only.
 pub(crate) fn tuning_store() -> Option<PathBuf> {
     av_denoise_tune_dir()
+}
+
+/// Resolves the tuning configuration for `spec`, falling back to the legacy cache and warning once on misses.
+pub(crate) fn resolve_tuning(
+    stage: &str,
+    client: &GpuClient,
+    spec: EngineSpec,
+    mode: Tuning,
+    retune: Retune,
+) -> TuningConfig {
+    let primary = tuning_store();
+    if mode != Tuning::Cached || retune != Retune::No {
+        return tuning_config(mode, retune, primary);
+    }
+
+    let fallback = av_denoise_fallback_tune_dir();
+    let identity = DeviceIdentity::from_gpu_client(client);
+    let miss_key = format!("{identity:?} {spec:?}");
+    let specs = [spec];
+
+    let probe = |store: &Option<PathBuf>| {
+        let probe_config = TuningConfig {
+            mode: TuningMode::Auto,
+            store: store.clone(),
+            ..TuningConfig::default()
+        };
+        is_tuned(client, &specs, &probe_config)
+    };
+
+    let (resolved, _) = resolve_cached_tuning(stage, &miss_key, primary, fallback, probe);
+    resolved
+}
+
+pub(crate) fn resolve_cached_tuning(
+    stage: &str,
+    miss_key: &str,
+    primary: Option<PathBuf>,
+    fallback: Option<PathBuf>,
+    is_store_tuned: impl Fn(&Option<PathBuf>) -> bool,
+) -> (TuningConfig, bool) {
+    if is_store_tuned(&primary) {
+        return (tuning_config(Tuning::Cached, Retune::No, primary), false);
+    }
+
+    if let Some(fallback_dir) = fallback {
+        let fallback_store = Some(fallback_dir.clone());
+        if is_store_tuned(&fallback_store) {
+            tracing::info!(
+                stage,
+                directory = %fallback_dir.display(),
+                "using fallback av-denoise tuning cache directory"
+            );
+            return (tuning_config(Tuning::Cached, Retune::No, fallback_store), false);
+        }
+    }
+
+    let warned = record_cache_miss(miss_key);
+    if warned {
+        tracing::warn!(
+            stage,
+            "cached av-denoise tuning results were not found under --tune cached, running untuned baseline \
+             kernels (run with --tune auto or `av-toolbox profile --retune` to populate cache)"
+        );
+    }
+
+    (tuning_config(Tuning::Cached, Retune::No, primary), warned)
+}
+
+fn record_cache_miss(miss_key: &str) -> bool {
+    let mut warned = WARNED_MISSES.lock().unwrap_or_else(PoisonError::into_inner);
+    if warned.iter().any(|existing| existing == miss_key) {
+        return false;
+    }
+
+    warned.push(miss_key.to_owned());
+    true
 }
 
 /// Whether a stage must tune on its first frames before it builds its engine.

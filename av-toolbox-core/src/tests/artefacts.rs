@@ -40,6 +40,7 @@ use crate::{
     StageInstance,
     StageKind,
     StreamType,
+    TempArtefact,
     WantedArtefacts,
     merge_single,
 };
@@ -73,12 +74,37 @@ fn the_default_merge_refuses_two_pieces() {
 fn data_matches_only_its_own_kind() {
     let structured = ArtefactData::Structured(json!({}));
     let opaque = ArtefactData::Opaque(vec![1, 2, 3]);
+    let temp = tempfile::NamedTempFile::new().expect("a temp file");
+    let file = ArtefactData::File(TempArtefact::new(temp.into_temp_path()));
     let table = ArtefactKind::Opaque { extension: "tbl" };
 
     assert!(structured.is_kind(ArtefactKind::Structured));
     assert!(!structured.is_kind(table));
     assert!(opaque.is_kind(table));
     assert!(!opaque.is_kind(ArtefactKind::Structured));
+    assert!(file.is_kind(table));
+    assert!(!file.is_kind(ArtefactKind::Structured));
+}
+
+#[test]
+fn temp_artefact_clones_and_compares_by_path() {
+    let first_file = tempfile::NamedTempFile::new().expect("first temp file");
+    let second_file = tempfile::NamedTempFile::new().expect("second temp file");
+    let first = TempArtefact::new(first_file.into_temp_path());
+    let cloned = first.clone();
+    let second = TempArtefact::new(second_file.into_temp_path());
+
+    assert_eq!(first, cloned);
+    assert_eq!(first.path(), cloned.path());
+    assert_ne!(first, second);
+    assert!(first.path().exists());
+
+    let path = first.path().to_path_buf();
+    drop(first);
+    assert!(path.exists());
+
+    drop(cloned);
+    assert!(!path.exists());
 }
 
 #[test]

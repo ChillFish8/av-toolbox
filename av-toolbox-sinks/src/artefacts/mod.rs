@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use av_toolbox_core::{
@@ -83,6 +83,10 @@ impl FilesSink {
         let file_name = format!("{key}.{extension}");
         let path = self.directory.join(file_name);
 
+        if let ArtefactData::File(temp) = &artefact.data {
+            return copy_temp_file(&self.directory, &path, &key, extension, temp.path());
+        }
+
         let file = File::create(&path).map_err(|error| write_error(&path, error))?;
         let mut writer = BufWriter::new(file);
 
@@ -95,10 +99,42 @@ impl FilesSink {
                 let written = writer.write_all(bytes);
                 written.map_err(|error| write_error(&path, error))?;
             },
+            ArtefactData::File(_) => unreachable!("handled above"),
         }
 
         writer.flush().map_err(|error| write_error(&path, error))
     }
+}
+
+fn copy_temp_file(
+    directory: &Path,
+    path: &Path,
+    key: &str,
+    extension: &str,
+    source: &Path,
+) -> Result<(), StageError> {
+    let partial_name = format!("{key}.{extension}.partial");
+    let partial = directory.join(partial_name);
+
+    let result = stream_into_partial(source, &partial).and_then(|()| std::fs::rename(&partial, path));
+
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&partial);
+        return Err(write_error(path, error));
+    }
+
+    Ok(())
+}
+
+fn stream_into_partial(source: &Path, partial: &Path) -> Result<(), std::io::Error> {
+    let input = File::open(source)?;
+    let mut reader = BufReader::new(input);
+    let output = File::create(partial)?;
+    let mut writer = BufWriter::new(output);
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.flush()?;
+
+    Ok(())
 }
 
 impl ArtefactSink for FilesSink {
@@ -149,7 +185,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use av_toolbox_core::{ArtefactData, ArtefactKind, ArtefactSinkDefinition, MergedArtefact};
+    use av_toolbox_core::{ArtefactData, ArtefactKind, ArtefactSinkDefinition, MergedArtefact, TempArtefact};
     use serde_json::json;
 
     use super::*;
@@ -292,5 +328,69 @@ mod tests {
         assert!(selection.keeps("cuts"));
         assert!(!selection.keeps("grain_debug"));
         assert!(!selection.keeps("frames"));
+    }
+
+    fn file_artefact(contents: &[u8]) -> MergedArtefact {
+        let mut temp = tempfile::NamedTempFile::new().expect("a temp file");
+        temp.write_all(contents).expect("writes temp");
+        let temp_path = temp.into_temp_path();
+        let temp_artefact = TempArtefact::new(temp_path);
+
+        MergedArtefact {
+            stage: String::from("filter.grain"),
+            name: "grain_data",
+            kind: ArtefactKind::Opaque { extension: "avds" },
+            data: ArtefactData::File(temp_artefact),
+        }
+    }
+
+    #[test]
+    fn a_file_artefact_is_streamed_to_its_target_path() {
+        let folder = tempfile::tempdir().expect("a temp dir");
+        let mut sink = Files::build(args(folder.path())).expect("builds");
+        let artefact = file_artefact(b"parquet-bytes");
+
+        let written = sink.write(&[&artefact]).expect("writes");
+        let path = folder.path().join("filter.grain.grain_data.avds");
+        let partial = folder.path().join("filter.grain.grain_data.avds.partial");
+        let bytes = std::fs::read(&path).expect("the file exists");
+
+        assert_eq!(written, 1);
+        assert_eq!(bytes, b"parquet-bytes");
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn a_file_artefact_overwrites_an_existing_file() {
+        let folder = tempfile::tempdir().expect("a temp dir");
+        let path = folder.path().join("filter.grain.grain_data.avds");
+        std::fs::write(&path, b"older longer grain data").expect("writes existing file");
+        let mut sink = Files::build(args(folder.path())).expect("builds");
+        let artefact = file_artefact(b"fresh");
+
+        sink.write(&[&artefact]).expect("writes");
+        let bytes = std::fs::read(&path).expect("the file exists");
+
+        assert_eq!(bytes, b"fresh");
+    }
+
+    #[test]
+    fn multiple_sinks_can_write_the_same_file_artefact() {
+        let first_dir = tempfile::tempdir().expect("first dir");
+        let second_dir = tempfile::tempdir().expect("second dir");
+        let mut first_sink = Files::build(args(first_dir.path())).expect("builds first");
+        let mut second_sink = Files::build(args(second_dir.path())).expect("builds second");
+        let artefact = file_artefact(b"shared-stream");
+
+        first_sink.write(&[&artefact]).expect("writes first");
+        second_sink.write(&[&artefact]).expect("writes second");
+
+        let first_bytes =
+            std::fs::read(first_dir.path().join("filter.grain.grain_data.avds")).expect("first exists");
+        let second_bytes =
+            std::fs::read(second_dir.path().join("filter.grain.grain_data.avds")).expect("second exists");
+
+        assert_eq!(first_bytes, b"shared-stream");
+        assert_eq!(second_bytes, b"shared-stream");
     }
 }

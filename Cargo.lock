@@ -352,6 +352,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
@@ -373,6 +374,8 @@ dependencies = [
 name = "av-toolbox-filters"
 version = "0.4.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "av-denoise-core",
  "av-toolbox-core",
  "av-toolbox-cubek",
@@ -383,6 +386,7 @@ dependencies = [
  "avtbx-vship",
  "bytemuck",
  "half",
+ "parquet",
  "schemars",
  "serde",
  "serde_json",
