@@ -381,4 +381,33 @@ mod tests {
         assert_eq!(lanes.lane(gpu_b, 0), WorkerLane::Dedicated { lane: 1 });
         assert_eq!(lanes.lane(gpu_b, 1), WorkerLane::Dedicated { lane: 2 });
     }
+
+    #[test]
+    fn promoted_upload_frame_filter_before_widened_stage_assigns_dedicated_lanes() {
+        let specs = vec![
+            host_source_spec("input", &[0; 4], 0),
+            filter_spec("chroma", "input", None),
+            filter_spec("denoise", "chroma", Some(3)),
+            host_sink_spec("out", "denoise"),
+        ];
+        let (graph, _) = planned_graph(&specs);
+        let plan = graph.execution_plan().expect("planned");
+        let lanes = plan_lanes(&graph, plan);
+
+        let upload_region = region_of(&graph, "upload(input)");
+        let chroma_region = region_of(&graph, "chroma");
+        let denoise_region = region_of(&graph, "denoise");
+
+        assert_eq!(upload_region, chroma_region);
+        assert_eq!(chroma_region, denoise_region);
+        assert_eq!(lanes.total_lane_slots(), 3);
+        assert_eq!(lanes.requested_queues(), 3);
+
+        for worker in 0..3 {
+            assert_eq!(
+                lanes.lane(denoise_region, worker),
+                WorkerLane::Dedicated { lane: worker }
+            );
+        }
+    }
 }

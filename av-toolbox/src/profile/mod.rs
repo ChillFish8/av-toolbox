@@ -30,6 +30,7 @@ use crate::load;
 struct Outcome {
     measured: Pass,
     baseline: Pass,
+    confirmed: Pass,
     counted: u64,
     costs: Vec<NodeCost>,
     tuned: Vec<Width>,
@@ -89,7 +90,7 @@ pub(crate) fn run(args: &Args, profile: &ProfileArgs) -> ExitCode {
 
     let kept_tuned = model::keeps_tuned(outcome.baseline_fps, outcome.tuned_fps);
     let workers = if kept_tuned {
-        worker_map(&outcome.tuned)
+        summary::planned_workers(&outcome.confirmed.nodes)
     } else {
         summary::planned_workers(&outcome.baseline.nodes)
     };
@@ -213,6 +214,7 @@ fn profile_passes(
     Ok(Outcome {
         measured,
         baseline,
+        confirmed,
         counted,
         costs,
         tuned,
@@ -243,7 +245,7 @@ fn confirm(
     stderr: &mut dyn WriteColor,
 ) -> Result<Pass, ExitCode> {
     loop {
-        let workers = worker_map(tuned);
+        let workers = widened_worker_map(tuned);
         let mut widened = written.to_vec();
         file::apply(&workers, &mut widened);
 
@@ -350,9 +352,10 @@ fn max_workers(profile: &ProfileArgs) -> usize {
     usize::try_from(given).unwrap_or(usize::MAX)
 }
 
-fn worker_map(widths: &[Width]) -> BTreeMap<String, usize> {
+fn widened_worker_map(widths: &[Width]) -> BTreeMap<String, usize> {
     widths
         .iter()
+        .filter(|width| width.workers > 1)
         .map(|width| (width.key.clone(), width.workers))
         .collect()
 }
@@ -370,4 +373,34 @@ fn output_path(profile: &ProfileArgs) -> PathBuf {
     name.push(".profile.toml");
 
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn widened_worker_map_omits_single_worker_suggestions() {
+        let widths = vec![
+            Width {
+                key: "filter.left_chroma".to_string(),
+                workers: 1,
+                host: Duration::ZERO,
+                declared: false,
+            },
+            Width {
+                key: "filter.denoise".to_string(),
+                workers: 3,
+                host: Duration::ZERO,
+                declared: false,
+            },
+        ];
+
+        let map = widened_worker_map(&widths);
+
+        assert!(!map.contains_key("filter.left_chroma"));
+        assert_eq!(map.get("filter.denoise"), Some(&3));
+    }
 }

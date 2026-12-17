@@ -1074,3 +1074,112 @@ fn queue_estimate_propagates_widths_handles_deferred_stages_and_avoids_double_co
         }
     );
 }
+
+#[test]
+fn upload_chain_promotes_stateless_gpu_frame_filters_into_downstream_region() {
+    let source = testing::spec(StageKind::Source, "input", "test/host-file");
+    let first = temporal("first", "input", 0);
+    let second = temporal("second", "first", 0);
+    let mut denoise = temporal("denoise", "second", 2);
+    denoise.workers = Some(3);
+    let mut out = testing::spec(StageKind::Sink, "out", "test/host-stdout");
+    out.inputs = vec![testing::positional("denoise")];
+
+    let (graph, plan) = placed_graph_and_plan_of(&[source, first, second, denoise, out]);
+
+    let upload_id = node_named(&graph, "upload(input)");
+    let first_id = node_named(&graph, "first");
+    let second_id = node_named(&graph, "second");
+    let denoise_id = node_named(&graph, "denoise");
+    let unload_id = node_named(&graph, "unload(denoise)");
+    let region_id = plan.node(denoise_id).region();
+    let region = plan.region(region_id);
+
+    assert_eq!(plan.node(upload_id).width(), 3);
+    assert_eq!(plan.node(first_id).width(), 3);
+    assert_eq!(plan.node(second_id).width(), 3);
+    assert_eq!(region.head(), upload_id);
+    assert_eq!(region.routing(), Routing::ByChunk);
+    assert_eq!(
+        region.nodes(),
+        &[upload_id, first_id, second_id, denoise_id, unload_id]
+    );
+}
+
+#[test]
+fn upload_chain_refuses_fan_out_declared_workers_and_chunk_intermediates() {
+    let host_source = || testing::spec(StageKind::Source, "input", "test/host-file");
+    let host_sink = |name: &str, from: &str| {
+        let mut spec = testing::spec(StageKind::Sink, name, "test/host-stdout");
+        spec.inputs = vec![testing::positional(from)];
+        spec
+    };
+
+    let fan_mid = temporal("mid", "input", 0);
+    let fan_left = widened("left", "mid", 3);
+    let fan_right = widened("right", "mid", 3);
+    let (fan_graph, fan_plan) = placed_graph_and_plan_of(&[
+        host_source(),
+        fan_mid,
+        fan_left,
+        fan_right,
+        host_sink("out_l", "left"),
+        host_sink("out_r", "right"),
+    ]);
+    assert_eq!(fan_plan.node(node_named(&fan_graph, "mid")).width(), 1);
+    assert_eq!(fan_plan.node(node_named(&fan_graph, "upload(input)")).width(), 1);
+
+    let mut pinned_mid = temporal("mid", "input", 0);
+    pinned_mid.workers = Some(1);
+    let (pinned_graph, pinned_plan) = placed_graph_and_plan_of(&[
+        host_source(),
+        pinned_mid,
+        widened("wide", "mid", 3),
+        host_sink("out", "wide"),
+    ]);
+    assert_eq!(pinned_plan.node(node_named(&pinned_graph, "mid")).width(), 1);
+    assert_eq!(
+        pinned_plan
+            .node(node_named(&pinned_graph, "upload(input)"))
+            .width(),
+        1
+    );
+
+    let chunk_mid = temporal("mid", "input", 2);
+    let (chunk_graph, chunk_plan) = placed_graph_and_plan_of(&[
+        host_source(),
+        chunk_mid,
+        widened("wide", "mid", 3),
+        host_sink("out", "wide"),
+    ]);
+    assert_eq!(chunk_plan.node(node_named(&chunk_graph, "mid")).width(), 1);
+    assert_eq!(
+        chunk_plan.node(node_named(&chunk_graph, "upload(input)")).width(),
+        1
+    );
+}
+
+#[test]
+fn queue_estimate_agrees_pre_and_post_transfer_for_upload_filter_chains() {
+    use crate::QueueEstimate;
+
+    let registry = testing::registry();
+    let source = testing::spec(StageKind::Source, "input", "test/host-file");
+    let first = temporal("first", "input", 0);
+    let second = temporal("second", "first", 0);
+    let mut denoise = temporal("denoise", "second", 2);
+    denoise.workers = Some(3);
+    let mut out = testing::spec(StageKind::Sink, "out", "test/host-stdout");
+    out.inputs = vec![testing::positional("denoise")];
+    let specs = [source, first, second, denoise, out];
+
+    let pre = build(&registry, &specs).expect("should build").into_graph();
+    let (post, _) = placed_graph_and_plan_of(&specs);
+    let expected = QueueEstimate {
+        requested_queues: 3,
+        widenable_gpu_heads: 1,
+    };
+
+    assert_eq!(pre.queue_estimate(&registry), expected);
+    assert_eq!(post.queue_estimate(&registry), expected);
+}

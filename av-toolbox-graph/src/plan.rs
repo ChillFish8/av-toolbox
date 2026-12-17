@@ -382,8 +382,8 @@ impl Planner<'_> {
         self.nodes[id.index()].as_ref().map(NodePlan::width).unwrap_or(1)
     }
 
-    /// Pulls a sole-consumer upload into its consumer's widened region when the consumer reads
-    /// only from that upload.
+    /// Pulls a sole-consumer upload and any intermediate stateless GPU frame filters into a
+    /// downstream widened region.
     fn promote_uploads(&mut self) {
         for &id in self.graph.order() {
             let node = self.graph.node(id);
@@ -391,22 +391,35 @@ impl Planner<'_> {
                 continue;
             }
 
-            let Some(consumer_id) = sole_upload_consumer(self.graph, id) else {
-                continue;
-            };
+            let mut current = id;
+            let mut chain = vec![id];
 
-            if runs_alone(self.graph.node(consumer_id), &self.prepared) {
-                continue;
-            }
+            while let Some(next_id) = sole_upload_consumer(self.graph, current) {
+                let next_node = self.graph.node(next_id);
+                if runs_alone(next_node, &self.prepared) {
+                    break;
+                }
 
-            let consumer_width = self.width_of(consumer_id);
-            let current_width = self.width_of(id);
-            if consumer_width > 1
-                && consumer_width != current_width
-                && let Some(plan) = self.nodes[id.index()].as_mut()
-            {
-                plan.width = consumer_width;
-                plan.narrowed = None;
+                let next_width = self.width_of(next_id);
+                if next_width > 1 {
+                    for member in chain {
+                        if let Some(plan) = self.nodes[member.index()].as_mut() {
+                            plan.width = next_width;
+                            plan.narrowed = None;
+                        }
+                    }
+
+                    break;
+                }
+
+                let stage = self.prepared[next_id.index()].as_ref();
+                if is_promotable_upload_filter(next_node, stage, next_width) {
+                    chain.push(next_id);
+                    current = next_id;
+                    continue;
+                }
+
+                break;
             }
         }
     }
@@ -786,6 +799,32 @@ fn clamp_to_granularity(
     (1, Some(Narrowed::Granularity))
 }
 
+/// Whether `node` is a stateless GPU frame filter eligible to widen with an upload chain.
+fn is_promotable_upload_filter(node: &Node, stage: Option<&PreparedStage>, width: usize) -> bool {
+    if width != 1 {
+        return false;
+    }
+
+    if *node.role() != NodeRole::Stage || node.kind() != StageKind::Filter {
+        return false;
+    }
+
+    if node.workers().is_some() || node.route().is_some() {
+        return false;
+    }
+
+    let Some(stage) = stage else {
+        return false;
+    };
+
+    let has_suggested = stage.suggested_workers().is_some_and(|count| count > 0);
+    if has_suggested {
+        return false;
+    }
+
+    stage.residency() == Residency::Device && stage.parallelism().granularity() == Granularity::Frame
+}
+
 /// The single consumer of `upload` when every input of that consumer comes from `upload`.
 fn sole_upload_consumer(graph: &CompiledGraph, upload: NodeId) -> Option<NodeId> {
     let consumers = graph.node(upload).consumers();
@@ -800,6 +839,65 @@ fn sole_upload_consumer(graph: &CompiledGraph, upload: NodeId) -> Option<NodeId>
         .iter()
         .all(|edge| edge.source() == upload);
     all_from_upload.then_some(first)
+}
+
+fn is_sole_host_upload_entry(graph: &CompiledGraph, node: &Node, sides: &[Residency]) -> bool {
+    let inputs = node.inputs();
+    let Some(first) = inputs.first() else {
+        return false;
+    };
+
+    let host_source = first.source();
+    if sides[host_source.index()] != Residency::Host {
+        return false;
+    }
+
+    let all_from_source = inputs.iter().all(|edge| edge.source() == host_source);
+    if !all_from_source {
+        return false;
+    }
+
+    graph
+        .node(host_source)
+        .consumers()
+        .iter()
+        .filter(|&&consumer| sides[consumer.index()] == Residency::Device)
+        .all(|&consumer| consumer == node.id())
+}
+
+fn promote_chain_widths(
+    graph: &CompiledGraph,
+    start: NodeId,
+    prepared: &[Option<PreparedStage>],
+    widths: &mut [usize],
+) {
+    let mut current = start;
+    let mut chain = vec![start];
+
+    while let Some(next_id) = sole_upload_consumer(graph, current) {
+        let next_node = graph.node(next_id);
+        if runs_alone(next_node, prepared) {
+            break;
+        }
+
+        let next_width = widths[next_id.index()];
+        if next_width > 1 {
+            for member in chain {
+                widths[member.index()] = next_width;
+            }
+
+            break;
+        }
+
+        let stage = prepared[next_id.index()].as_ref();
+        if is_promotable_upload_filter(next_node, stage, next_width) {
+            chain.push(next_id);
+            current = next_id;
+            continue;
+        }
+
+        break;
+    }
 }
 
 fn follow_inputs(node: &Node, authority: Option<usize>, sides: &[Residency]) -> Residency {
@@ -817,10 +915,8 @@ impl CompiledGraph {
         let prepared = self.prepare_stages(registry, &mut diagnostics);
 
         let mut sides = vec![Residency::Device; self.len()];
+        let mut can_widen = vec![false; self.len()];
         let mut widths = vec![1usize; self.len()];
-        let mut gpu_head: Vec<Option<NodeId>> = vec![None; self.len()];
-        let mut total_slots = 0usize;
-        let mut widenable_gpu_heads = 0usize;
 
         for &id in self.order() {
             let node = self.node(id);
@@ -848,26 +944,54 @@ impl CompiledGraph {
             };
             sides[id.index()] = side;
 
-            let can_widen = match stage {
+            let widenable = match stage {
                 Some(stage) => stage.parallelism().granularity() != Granularity::Stream,
                 None => matches!(node.kind(), StageKind::Filter | StageKind::Mask),
             };
+            can_widen[id.index()] = widenable;
 
-            let width = if !can_widen {
+            let width = if !widenable {
                 1
             } else if let Some(workers) = node.workers() {
                 workers.max(1)
             } else if let Some(suggested) = stage
                 .and_then(PreparedStage::suggested_workers)
-                .filter(|w| *w > 0)
+                .filter(|workers| *workers > 0)
             {
                 suggested
             } else {
                 inherited_width(node, &widths)
             };
             widths[id.index()] = width;
+        }
 
-            if side == Residency::Host || *node.role() == NodeRole::Crossing(Crossing::Upload) {
+        let has_uploads = self
+            .nodes()
+            .iter()
+            .any(|node| *node.role() == NodeRole::Crossing(Crossing::Upload));
+
+        for &id in self.order() {
+            let node = self.node(id);
+
+            if has_uploads {
+                if *node.role() == NodeRole::Crossing(Crossing::Upload) {
+                    promote_chain_widths(self, id, &prepared, &mut widths);
+                }
+            } else if sides[id.index()] == Residency::Device
+                && is_promotable_upload_filter(node, prepared[id.index()].as_ref(), widths[id.index()])
+                && is_sole_host_upload_entry(self, node, &sides)
+            {
+                promote_chain_widths(self, id, &prepared, &mut widths);
+            }
+        }
+
+        let mut gpu_head: Vec<Option<NodeId>> = vec![None; self.len()];
+        let mut total_slots = 0usize;
+        let mut widenable_gpu_heads = 0usize;
+
+        for &id in self.order() {
+            let node = self.node(id);
+            if sides[id.index()] == Residency::Host || *node.role() == NodeRole::Crossing(Crossing::Upload) {
                 continue;
             }
 
@@ -875,8 +999,8 @@ impl CompiledGraph {
                 gpu_head[id.index()] = Some(head);
             } else {
                 gpu_head[id.index()] = Some(id);
-                total_slots = total_slots.saturating_add(width);
-                if can_widen {
+                total_slots = total_slots.saturating_add(widths[id.index()]);
+                if can_widen[id.index()] {
                     widenable_gpu_heads += 1;
                 }
             }
