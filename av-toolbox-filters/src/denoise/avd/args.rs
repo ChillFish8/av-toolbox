@@ -48,6 +48,34 @@ impl Preset {
     }
 }
 
+/// How strongly `av-denoise/nl4d` stabilizes low-frequency flicker across frames.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StabilizeStrength {
+    #[default]
+    Off,
+    #[serde(alias = "very_low")]
+    VeryLow,
+    Low,
+    Medium,
+    High,
+    #[serde(alias = "very_high")]
+    VeryHigh,
+}
+
+impl StabilizeStrength {
+    pub(crate) fn core(self) -> Option<av_denoise_core::StabilizeStrength> {
+        match self {
+            Self::Off => None,
+            Self::VeryLow => Some(av_denoise_core::StabilizeStrength::VeryLow),
+            Self::Low => Some(av_denoise_core::StabilizeStrength::Low),
+            Self::Medium => Some(av_denoise_core::StabilizeStrength::Medium),
+            Self::High => Some(av_denoise_core::StabilizeStrength::High),
+            Self::VeryHigh => Some(av_denoise_core::StabilizeStrength::VeryHigh),
+        }
+    }
+}
+
 /// The settings one plane group is denoised with.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(crate) enum EngineOptions {
@@ -322,6 +350,21 @@ pub(crate) struct NlmeansHqArgs {
     /// A multiplier on the measured noise level, 1 when not given.
     #[serde(default)]
     pub(crate) sigma_scale: Option<f32>,
+    /// Replaces `sigma_scale` for luma.
+    #[serde(default)]
+    pub(crate) luma_sigma_scale: Option<f32>,
+    /// Replaces `sigma_scale` for chroma.
+    #[serde(default)]
+    pub(crate) chroma_sigma_scale: Option<f32>,
+    /// Scales denoising strength automatically from the measured noise, av-denoise's default when not given.
+    #[serde(default)]
+    pub(crate) auto_strength: Option<bool>,
+    /// Applies a noise floor to suppress weak residual noise, av-denoise's default when not given.
+    #[serde(default)]
+    pub(crate) noise_floor: Option<bool>,
+    /// Uses temporal confidence weighting across frames, av-denoise's default when not given.
+    #[serde(default)]
+    pub(crate) temporal_confidence: Option<bool>,
 }
 
 impl NlmeansHqArgs {
@@ -352,10 +395,19 @@ impl AvdArgs for NlmeansHqArgs {
     fn options(&self, group: PlaneGroup) -> Result<EngineOptions, StageError> {
         let nlm = self.settings().options(Self::STAGE, group)?;
         let defaults = HqParams::default();
+        let sigma_scale = per_plane(
+            group,
+            self.luma_sigma_scale,
+            self.chroma_sigma_scale,
+            self.sigma_scale,
+        )
+        .unwrap_or(defaults.sigma_scale);
         let hq = HqParams {
             sigma_override: self.sigma,
-            sigma_scale: self.sigma_scale.unwrap_or(defaults.sigma_scale),
-            ..defaults
+            sigma_scale,
+            auto_strength: self.auto_strength.unwrap_or(defaults.auto_strength),
+            noise_floor: self.noise_floor.unwrap_or(defaults.noise_floor),
+            temporal_confidence: self.temporal_confidence.unwrap_or(defaults.temporal_confidence),
         };
         let options = NlmeansHqOptions { nlm, hq };
         let algorithm = NlmeansAlgorithm::Hq(options);
@@ -380,6 +432,12 @@ pub(crate) struct Nl4dArgs {
     /// A multiplier on the measured noise level, 1 when not given.
     #[serde(default)]
     pub(crate) sigma_scale: Option<f32>,
+    /// Replaces `sigma_scale` for luma.
+    #[serde(default)]
+    pub(crate) luma_sigma_scale: Option<f32>,
+    /// Replaces `sigma_scale` for chroma.
+    #[serde(default)]
+    pub(crate) chroma_sigma_scale: Option<f32>,
     /// How many noise deviations a coefficient must clear to survive, for every plane.
     ///
     /// av-denoise's calibrated value for each plane when not given.
@@ -394,12 +452,32 @@ pub(crate) struct Nl4dArgs {
     /// A multiplier on the resolved `lambda_ht`, 1 when not given.
     #[serde(default)]
     pub(crate) lambda_ht_scale: Option<f32>,
+    /// Replaces `lambda_ht_scale` for luma.
+    #[serde(default)]
+    pub(crate) luma_lambda_ht_scale: Option<f32>,
+    /// Replaces `lambda_ht_scale` for chroma.
+    #[serde(default)]
+    pub(crate) chroma_lambda_ht_scale: Option<f32>,
     /// The half-width of the search for similar patches in the centre frame, av-denoise's default when not given.
     #[serde(default)]
     pub(crate) spatial_radius: Option<u32>,
     /// Judges each coefficient together with its frequency neighbours, av-denoise's default when not given.
     #[serde(default)]
     pub(crate) pooled_threshold: Option<bool>,
+    /// Confidence floor below which a neighbour block is skipped, between 0 and 1. av-denoise's default when not given.
+    #[serde(default)]
+    pub(crate) c_min: Option<f32>,
+    /// Kaiser window beta for patch aggregation, between 0 and 8. av-denoise's default when not given.
+    #[serde(default)]
+    pub(crate) kaiser_beta: Option<f32>,
+    /// Raises the luma threshold per frequency band on frames with stronger grain than their neighbours.
+    ///
+    /// av-denoise's default when not given.
+    #[serde(default)]
+    pub(crate) frame_spectrum: Option<bool>,
+    /// Stabilizes low-frequency flicker across frames, `off` when not given.
+    #[serde(default, alias = "stabilise_strength")]
+    pub(crate) stabilize_strength: Option<StabilizeStrength>,
 }
 
 impl Nl4dArgs {
@@ -436,16 +514,35 @@ impl AvdArgs for Nl4dArgs {
 
     fn options(&self, group: PlaneGroup) -> Result<EngineOptions, StageError> {
         let defaults = Nl4dOptions::default();
+        let sigma_scale = per_plane(
+            group,
+            self.luma_sigma_scale,
+            self.chroma_sigma_scale,
+            self.sigma_scale,
+        )
+        .unwrap_or(defaults.sigma_scale);
         let lambda_ht = per_plane(group, self.luma_lambda_ht, self.chroma_lambda_ht, self.lambda_ht);
+        let lambda_ht_scale = per_plane(
+            group,
+            self.luma_lambda_ht_scale,
+            self.chroma_lambda_ht_scale,
+            self.lambda_ht_scale,
+        )
+        .unwrap_or(defaults.lambda_ht_scale);
+        let stabilize = self.stabilize_strength.and_then(StabilizeStrength::core);
 
         let options = Nl4dOptions {
             sigma: self.sigma,
-            sigma_scale: self.sigma_scale.unwrap_or(defaults.sigma_scale),
+            sigma_scale,
             lambda_ht,
-            lambda_ht_scale: self.lambda_ht_scale.unwrap_or(defaults.lambda_ht_scale),
+            lambda_ht_scale,
             spatial_radius: self.spatial_radius.unwrap_or(defaults.spatial_radius),
             pooled_threshold: self.pooled_threshold.unwrap_or(defaults.pooled_threshold),
             temporal_radius: self.temporal_radius(),
+            c_min: self.c_min.unwrap_or(defaults.c_min),
+            kaiser_beta: self.kaiser_beta.unwrap_or(defaults.kaiser_beta),
+            frame_spectrum: self.frame_spectrum.unwrap_or(defaults.frame_spectrum),
+            stabilize,
             ..defaults
         };
 

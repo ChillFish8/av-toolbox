@@ -192,6 +192,68 @@ fn nlmeans_hq_carries_sigma() {
 }
 
 #[test]
+fn nlmeans_hq_per_plane_sigma_scale_wins_over_shared() {
+    let args: NlmeansHqArgs = parsed(json!({
+        "sigma_scale": 1.2,
+        "luma_sigma_scale": 1.5,
+    }));
+
+    let NlmeansAlgorithm::Hq(luma) = nlmeans_algorithm(&args, PlaneGroup::Luma) else {
+        panic!("nlmeans-hq should run the hq variant");
+    };
+    let NlmeansAlgorithm::Hq(chroma) = nlmeans_algorithm(&args, PlaneGroup::Chroma) else {
+        panic!("nlmeans-hq should run the hq variant");
+    };
+
+    assert_eq!(luma.hq.sigma_scale, 1.5);
+    assert_eq!(chroma.hq.sigma_scale, 1.2);
+}
+
+#[test]
+fn nlmeans_hq_chroma_sigma_scale_falls_back_to_default_on_luma() {
+    let args: NlmeansHqArgs = parsed(json!({ "chroma_sigma_scale": 0.7 }));
+
+    let NlmeansAlgorithm::Hq(luma) = nlmeans_algorithm(&args, PlaneGroup::Luma) else {
+        panic!("nlmeans-hq should run the hq variant");
+    };
+    let NlmeansAlgorithm::Hq(chroma) = nlmeans_algorithm(&args, PlaneGroup::Chroma) else {
+        panic!("nlmeans-hq should run the hq variant");
+    };
+
+    assert_eq!(luma.hq.sigma_scale, HqParams::default().sigma_scale);
+    assert_eq!(chroma.hq.sigma_scale, 0.7);
+}
+
+#[test]
+fn nlmeans_hq_flags_default_and_override() {
+    let defaults = HqParams::default();
+    let default_args: NlmeansHqArgs = parsed(json!({}));
+    let NlmeansAlgorithm::Hq(default_options) = nlmeans_algorithm(&default_args, PlaneGroup::Luma) else {
+        panic!("nlmeans-hq should run the hq variant");
+    };
+
+    assert_eq!(default_options.hq.auto_strength, defaults.auto_strength);
+    assert_eq!(default_options.hq.noise_floor, defaults.noise_floor);
+    assert_eq!(
+        default_options.hq.temporal_confidence,
+        defaults.temporal_confidence
+    );
+
+    let toggled: NlmeansHqArgs = parsed(json!({
+        "auto_strength": !defaults.auto_strength,
+        "noise_floor": !defaults.noise_floor,
+        "temporal_confidence": !defaults.temporal_confidence,
+    }));
+    let NlmeansAlgorithm::Hq(options) = nlmeans_algorithm(&toggled, PlaneGroup::Luma) else {
+        panic!("nlmeans-hq should run the hq variant");
+    };
+
+    assert_eq!(options.hq.auto_strength, !defaults.auto_strength);
+    assert_eq!(options.hq.noise_floor, !defaults.noise_floor);
+    assert_eq!(options.hq.temporal_confidence, !defaults.temporal_confidence);
+}
+
+#[test]
 fn nlmeans_refuses_sigma() {
     let parsed: Result<NlmeansArgs, _> = serde_json::from_value(json!({ "sigma": 0.02 }));
 
@@ -275,6 +337,91 @@ fn per_plane_lambda_wins_over_lambda() {
 
     assert_eq!(luma.lambda_ht, Some(5.0));
     assert_eq!(chroma.lambda_ht, Some(3.0));
+}
+
+#[test]
+fn nl4d_per_plane_sigma_scale_and_lambda_ht_scale_override_shared() {
+    let args: Nl4dArgs = parsed(json!({
+        "sigma_scale": 1.1,
+        "luma_sigma_scale": 1.4,
+        "lambda_ht_scale": 0.9,
+        "chroma_lambda_ht_scale": 1.3,
+    }));
+
+    let luma = nl4d_options(&args, PlaneGroup::Luma);
+    let chroma = nl4d_options(&args, PlaneGroup::Chroma);
+
+    assert_eq!(luma.sigma_scale, 1.4);
+    assert_eq!(chroma.sigma_scale, 1.1);
+    assert_eq!(luma.lambda_ht_scale, 0.9);
+    assert_eq!(chroma.lambda_ht_scale, 1.3);
+}
+
+#[test]
+fn nl4d_per_plane_scales_fall_back_to_defaults_when_shared_is_unset() {
+    let defaults = Nl4dOptions::default();
+    let args: Nl4dArgs = parsed(json!({
+        "chroma_sigma_scale": 0.8,
+        "luma_lambda_ht_scale": 1.2,
+    }));
+
+    let luma = nl4d_options(&args, PlaneGroup::Luma);
+    let chroma = nl4d_options(&args, PlaneGroup::Chroma);
+
+    assert_eq!(luma.sigma_scale, defaults.sigma_scale);
+    assert_eq!(chroma.sigma_scale, 0.8);
+    assert_eq!(luma.lambda_ht_scale, 1.2);
+    assert_eq!(chroma.lambda_ht_scale, defaults.lambda_ht_scale);
+}
+
+#[test]
+fn nl4d_tuning_fields_default_and_override() {
+    let defaults = Nl4dOptions::default();
+    let default_args: Nl4dArgs = parsed(json!({}));
+    let default_options = nl4d_options(&default_args, PlaneGroup::Luma);
+
+    assert_eq!(default_options.c_min, defaults.c_min);
+    assert_eq!(default_options.kaiser_beta, defaults.kaiser_beta);
+    assert_eq!(default_options.frame_spectrum, defaults.frame_spectrum);
+    assert_eq!(default_options.stabilize, None);
+
+    let args: Nl4dArgs = parsed(json!({
+        "c_min": 0.25,
+        "kaiser_beta": 4.5,
+        "frame_spectrum": !defaults.frame_spectrum,
+    }));
+    let options = nl4d_options(&args, PlaneGroup::Luma);
+
+    assert_eq!(options.c_min, 0.25);
+    assert_eq!(options.kaiser_beta, 4.5);
+    assert_eq!(options.frame_spectrum, !defaults.frame_spectrum);
+}
+
+#[test]
+fn nl4d_stabilize_strength_variants_and_aliases() {
+    let cases = [
+        ("off", None),
+        ("verylow", Some(av_denoise_core::StabilizeStrength::VeryLow)),
+        ("very_low", Some(av_denoise_core::StabilizeStrength::VeryLow)),
+        ("low", Some(av_denoise_core::StabilizeStrength::Low)),
+        ("medium", Some(av_denoise_core::StabilizeStrength::Medium)),
+        ("high", Some(av_denoise_core::StabilizeStrength::High)),
+        ("veryhigh", Some(av_denoise_core::StabilizeStrength::VeryHigh)),
+        ("very_high", Some(av_denoise_core::StabilizeStrength::VeryHigh)),
+    ];
+
+    for (raw, expected) in cases {
+        let args: Nl4dArgs = parsed(json!({ "stabilize_strength": raw }));
+        let options = nl4d_options(&args, PlaneGroup::Luma);
+        assert_eq!(options.stabilize, expected, "variant {raw}");
+    }
+
+    let british: Nl4dArgs = parsed(json!({ "stabilise_strength": "high" }));
+    let options = nl4d_options(&british, PlaneGroup::Luma);
+    assert_eq!(options.stabilize, Some(av_denoise_core::StabilizeStrength::High));
+
+    let invalid: Result<Nl4dArgs, _> = serde_json::from_value(json!({ "stabilize_strength": "extreme" }));
+    assert!(invalid.is_err());
 }
 
 #[test]
