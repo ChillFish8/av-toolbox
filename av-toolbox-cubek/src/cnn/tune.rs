@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -93,6 +94,7 @@ pub struct CnnPlan {
     fixed: Option<Candidate>,
     plan: Mutex<KernelPlan>,
     winograd_scratch: Mutex<Option<WinogradScratch>>,
+    warned_misses: Mutex<HashSet<SiteKey>>,
 }
 
 impl Default for CnnPlan {
@@ -109,6 +111,7 @@ impl CnnPlan {
             fixed: Some(Candidate::TiledGemm32x32),
             plan: Mutex::new(KernelPlan::baseline()),
             winograd_scratch: Mutex::new(None),
+            warned_misses: Mutex::new(HashSet::new()),
         }
     }
 
@@ -119,6 +122,7 @@ impl CnnPlan {
             fixed: Some(candidate),
             plan: Mutex::new(KernelPlan::baseline()),
             winograd_scratch: Mutex::new(None),
+            warned_misses: Mutex::new(HashSet::new()),
         }
     }
 
@@ -142,6 +146,7 @@ impl CnnPlan {
             fixed: None,
             plan: Mutex::new(initial_plan),
             winograd_scratch: Mutex::new(None),
+            warned_misses: Mutex::new(HashSet::new()),
         }
     }
 
@@ -196,6 +201,7 @@ impl CnnPlan {
         }
 
         if self.config.mode == Tuning::Cached {
+            self.note_cached_miss(&key);
             return Ok(Candidate::TiledGemm32x32);
         }
 
@@ -206,6 +212,29 @@ impl CnnPlan {
         }
 
         Ok(winner)
+    }
+
+    fn note_cached_miss(&self, key: &SiteKey) -> bool {
+        if self.config.mode != Tuning::Cached {
+            return false;
+        }
+
+        let is_new = {
+            let mut warned = self
+                .warned_misses
+                .lock()
+                .expect("the CNN warned misses lock is not poisoned");
+            warned.insert(key.clone())
+        };
+
+        if is_new {
+            tracing::warn!(
+                site = %key.as_str(),
+                "cached CNN tuning result not found under --tune cached, using baseline TiledGemm32x32 kernel (run with --tune auto or `av-toolbox profile --retune` to populate cache)"
+            );
+        }
+
+        is_new
     }
 }
 
@@ -462,4 +491,52 @@ fn tune_and_store(
     }
 
     Ok(winner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached_plan(mode: Tuning) -> CnnPlan {
+        CnnPlan {
+            config: CnnTuneConfig {
+                mode,
+                retune: Retune::No,
+                store: None,
+            },
+            fixed: None,
+            plan: Mutex::new(KernelPlan::baseline()),
+            winograd_scratch: Mutex::new(None),
+            warned_misses: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn sample_site_key(width: u32, features: u32) -> SiteKey {
+        SiteKey::builder(Candidate::SITE, bucket_dim(width), bucket_dim(1080))
+            .param("precision", "f16")
+            .param("in", features)
+            .param("out", features)
+            .build()
+    }
+
+    #[test]
+    fn cached_miss_warns_once_per_site_key() {
+        let plan = cached_plan(Tuning::Cached);
+        let first_key = sample_site_key(1920, 64);
+        let second_key = sample_site_key(640, 96);
+
+        assert_ne!(first_key, second_key);
+        assert!(plan.note_cached_miss(&first_key));
+        assert!(!plan.note_cached_miss(&first_key));
+        assert!(plan.note_cached_miss(&second_key));
+        assert!(!plan.note_cached_miss(&second_key));
+    }
+
+    #[test]
+    fn tuning_off_never_records_cached_miss_warnings() {
+        let plan = cached_plan(Tuning::Off);
+        let key = sample_site_key(1920, 64);
+
+        assert!(!plan.note_cached_miss(&key));
+    }
 }

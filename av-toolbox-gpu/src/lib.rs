@@ -62,6 +62,7 @@ pub use self::batch::{PendingBatch, TryWait};
 pub use self::cache::{
     CACHE_ENV,
     CachePaths,
+    av_denoise_fallback_tune_dir,
     av_denoise_tune_dir,
     cache_disabled,
     cache_root,

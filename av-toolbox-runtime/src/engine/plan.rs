@@ -278,6 +278,12 @@ fn largest_item_bytes(formats: &SolvedFormats) -> usize {
 /// How many items a source may hold outstanding on top of the ones its own region holds.
 pub(crate) const HEADROOM_ITEMS_PER_WORKER: usize = 4;
 
+/// Extra lookahead items per worker in multi-worker chunk-routed regions.
+pub(crate) const CHUNK_HEADROOM_ITEMS_PER_WORKER: usize = 96;
+
+/// Upper bound on the extra chunk-parallel lookahead allowance, in bytes.
+const MAX_CHUNK_LOOKAHEAD_BYTES: usize = 1536 * 1024 * 1024;
+
 /// How many units a frame routed worker may hold that its aggregate has not drained.
 ///
 /// Matched to the budget's per worker headroom, so a frame routed region at full stretch holds
@@ -316,26 +322,87 @@ fn held_by_stages(regions: &[Region], held: &[usize]) -> usize {
     total
 }
 
+#[cfg(target_os = "linux")]
+fn parse_meminfo_bytes(contents: &str) -> Option<usize> {
+    let mut available_kib = None;
+    let mut total_kib = None;
+
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            available_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|val| val.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|val| val.parse::<u64>().ok());
+        }
+    }
+
+    let kib = available_kib.or(total_kib)?;
+    let bytes = kib.saturating_mul(1024);
+    let capped = usize::try_from(bytes).unwrap_or(usize::MAX);
+    Some(capped)
+}
+
+/// Byte ceiling for extra chunk-parallel lookahead, bounded by host memory and [MAX_CHUNK_LOOKAHEAD_BYTES].
+fn chunk_lookahead_cap_bytes() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(contents) = std::fs::read_to_string("/proc/meminfo")
+            && let Some(host_bytes) = parse_meminfo_bytes(&contents)
+        {
+            return (host_bytes / 4).min(MAX_CHUNK_LOOKAHEAD_BYTES);
+        }
+    }
+
+    MAX_CHUNK_LOOKAHEAD_BYTES
+}
+
 /// The frame memory one source may hold outstanding at once, derived from the plan.
 ///
-/// It covers three things. One item per node in the longest source region, so a region holding
-/// every one of its outputs still fits. Every frame a stage may hold back, once per worker, so
-/// a stage filling its window and a join waiting on it both fit. And four items per worker on
-/// top, so a source can run ahead of the workers reading from it rather than waiting on each
-/// item to come all the way back.
+/// It covers the longest source region, every frame a stage may hold back per worker, baseline
+/// per-worker headroom, and bounded extra lookahead for multi-worker chunk-routed regions.
 pub(super) fn default_source_share(
     graph: &CompiledGraph,
     formats: &SolvedFormats,
     regions: &[Region],
     held: &[usize],
 ) -> usize {
+    let cap_bytes = chunk_lookahead_cap_bytes();
+    default_source_share_with_cap(graph, formats, regions, held, cap_bytes)
+}
+
+pub(super) fn default_source_share_with_cap(
+    graph: &CompiledGraph,
+    formats: &SolvedFormats,
+    regions: &[Region],
+    held: &[usize],
+    chunk_cap_bytes: usize,
+) -> usize {
     let total_workers: usize = regions.iter().map(Region::width).sum();
     let region_holds = longest_source_region(graph, regions);
     let stages_hold = held_by_stages(regions, held);
-    let headroom = HEADROOM_ITEMS_PER_WORKER * total_workers;
-    let held_at_once = region_holds + stages_hold;
+    let item_bytes = largest_item_bytes(formats);
+    let held_bytes = (region_holds + stages_hold).saturating_mul(item_bytes);
+    let base_headroom_bytes = (HEADROOM_ITEMS_PER_WORKER * total_workers).saturating_mul(item_bytes);
+    let chunk_workers: usize = regions
+        .iter()
+        .filter(|region| region.routing() == Routing::ByChunk && region.width() > 1)
+        .map(Region::width)
+        .sum();
+    let raw_chunk_bytes = (CHUNK_HEADROOM_ITEMS_PER_WORKER * chunk_workers).saturating_mul(item_bytes);
+    let chunk_bytes = if chunk_workers > 0 {
+        raw_chunk_bytes.min(chunk_cap_bytes)
+    } else {
+        0
+    };
 
-    (held_at_once + headroom) * largest_item_bytes(formats)
+    held_bytes
+        .saturating_add(base_headroom_bytes)
+        .saturating_add(chunk_bytes)
 }
 
 /// The bytes one step of `region` may hold across every node it runs.

@@ -142,7 +142,12 @@ pub(crate) struct ExecuteArgs {
     /// `GiB` is 2^30.
     ///
     /// Left unset, the budget is worked out from the pipeline.
-    #[arg(long, value_name = "SIZE", value_parser = parse_frame_budget)]
+    #[arg(
+        long,
+        env = "AVTB_FRAME_BUDGET",
+        value_name = "SIZE",
+        value_parser = parse_frame_budget
+    )]
     pub(crate) frame_budget: Option<usize>,
 
     /// Worker counts written by `av-toolbox profile`, for every stage that declares none.
@@ -181,7 +186,12 @@ pub(crate) struct ProfileArgs {
     pub(crate) max_workers: Option<u64>,
 
     /// How much memory frames in flight may occupy, as for `execute`.
-    #[arg(long, value_name = "SIZE", value_parser = parse_frame_budget)]
+    #[arg(
+        long,
+        env = "AVTB_FRAME_BUDGET",
+        value_name = "SIZE",
+        value_parser = parse_frame_budget
+    )]
     pub(crate) frame_budget: Option<usize>,
 
     /// Where to write the profile, `<pipeline>.profile.toml` in the working directory by default.
@@ -522,5 +532,70 @@ mod tests {
         let checked = checked_retune(&args, profile_args(&args));
 
         assert!(checked.is_ok());
+    }
+
+    struct EnvGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(name);
+
+            // SAFETY: only this single test mutates `AVTB_FRAME_BUDGET` and nextest isolates tests per process.
+            unsafe { std::env::set_var(name, value) };
+
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => {
+                    // SAFETY: restoring `AVTB_FRAME_BUDGET` at the end of this single-process test.
+                    unsafe { std::env::set_var(self.name, value) };
+                },
+                None => {
+                    // SAFETY: removing `AVTB_FRAME_BUDGET` at the end of this single-process test.
+                    unsafe { std::env::remove_var(self.name) };
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn frame_budget_reads_env_and_cli_flag_overrides_it() {
+        let _guard = EnvGuard::set("AVTB_FRAME_BUDGET", "2GiB");
+        let expected_env = 2 * 1024 * 1024 * 1024;
+        let expected_cli = 512 * 1024 * 1024;
+
+        let exec_env = Args::try_parse_from(["av-toolbox", "execute", "pipeline.toml"])
+            .expect("execute should parse from env");
+        let Command::Execute(execute) = exec_env.command else {
+            panic!("expected execute command");
+        };
+        assert_eq!(execute.frame_budget, Some(expected_env));
+
+        let exec_cli = Args::try_parse_from([
+            "av-toolbox",
+            "execute",
+            "pipeline.toml",
+            "--frame-budget",
+            "512MiB",
+        ])
+        .expect("execute should parse with flag override");
+        let Command::Execute(execute) = exec_cli.command else {
+            panic!("expected execute command");
+        };
+        assert_eq!(execute.frame_budget, Some(expected_cli));
+
+        let prof_env = parsed_profile(&[]).expect("profile should parse from env");
+        assert_eq!(profile_args(&prof_env).frame_budget, Some(expected_env));
+
+        let prof_cli =
+            parsed_profile(&["--frame-budget", "512MiB"]).expect("profile should parse with flag override");
+        assert_eq!(profile_args(&prof_cli).frame_budget, Some(expected_cli));
     }
 }

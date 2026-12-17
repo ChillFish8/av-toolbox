@@ -12,6 +12,7 @@ bytemuck = { workspace = true }
 half = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 av-toolbox-cubek = { path = ".", features = ["test-support"] }

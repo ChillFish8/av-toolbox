@@ -366,6 +366,7 @@ dependencies = [
  "half",
  "serde",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

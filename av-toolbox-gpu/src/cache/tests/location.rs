@@ -118,3 +118,35 @@ fn a_non_utf8_override_is_carried_through_untrimmed() {
 
     assert_eq!(paths.root(), expected.as_path());
 }
+
+fn resolve_fallback(env: Option<&str>) -> Option<PathBuf> {
+    let env = env.map(OsString::from);
+    let default = Some(PathBuf::from(PLATFORM_CACHE));
+    CachePaths::fallback_av_denoise_tune(env.as_deref(), default)
+}
+
+#[test]
+fn fallback_av_denoise_tune_uses_platform_default_when_env_is_unset_or_blank() {
+    let expected = PathBuf::from("/home/u/.cache/av-denoise/tune");
+
+    assert_eq!(resolve_fallback(None), Some(expected.clone()));
+    assert_eq!(resolve_fallback(Some("")), Some(expected.clone()));
+    assert_eq!(resolve_fallback(Some("   ")), Some(expected));
+}
+
+#[test]
+fn fallback_av_denoise_tune_is_suppressed_by_explicit_override_or_disable_words() {
+    assert!(resolve_fallback(Some("/mnt/cache")).is_none());
+
+    for word in ["off", "0", "false", "none", " OFF "] {
+        assert!(
+            resolve_fallback(Some(word)).is_none(),
+            "{word:?} should suppress fallback tune dir"
+        );
+    }
+}
+
+#[test]
+fn fallback_av_denoise_tune_returns_none_without_platform_default() {
+    assert!(CachePaths::fallback_av_denoise_tune(None, None).is_none());
+}

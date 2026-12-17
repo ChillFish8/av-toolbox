@@ -4,7 +4,14 @@ use std::time::Duration;
 
 use av_toolbox_graph::{CompiledGraph, Diagnostic, DiagnosticCode, Diagnostics, RegionId, Routing};
 
-use crate::engine::plan::{default_source_share, holds_nothing_in_frame_region, inherited_budgets};
+use crate::engine::plan::{
+    CHUNK_HEADROOM_ITEMS_PER_WORKER,
+    HEADROOM_ITEMS_PER_WORKER,
+    default_source_share,
+    default_source_share_with_cap,
+    holds_nothing_in_frame_region,
+    inherited_budgets,
+};
 use crate::engine::tests::fixtures::gated::{SLOW_GATES, SLOW_PARKED};
 use crate::engine::tests::fixtures::sources::{SOURCE_BUDGET, SOURCE_BUDGETS, SOURCE_DONE};
 use crate::engine::tests::harness::{
@@ -282,7 +289,19 @@ fn frames_allocated_after_a_provider_are_charged_to_the_source_share() {
     *SLOW_GATES[0].lock().expect("not poisoned") = Some(gate_receiver);
     *SOURCE_DONE.lock().expect("not poisoned") = Some(done_sender);
 
-    let chunks: Vec<u64> = (0..48).collect();
+    let probe_specs = vec![
+        source_spec("input", &[0, 1], 0),
+        allocating_spec("fresh", "input"),
+        slow_spec("slow", "fresh", 2),
+        sink_spec("out", "slow"),
+    ];
+    let (probe_graph, probe_solved) = planned_graph(&probe_specs);
+    let probe_plan = probe_graph.execution_plan().expect("a planned graph");
+    let none_held = vec![0; probe_graph.len()];
+    let share_bytes = default_source_share(&probe_graph, &probe_solved, probe_plan.regions(), &none_held);
+    let share_items = share_bytes / format().total_bytes();
+    let chunk_count = share_items + 32;
+    let chunks: Vec<u64> = (0..chunk_count as u64).collect();
     let specs = vec![
         source_spec("input", &chunks, 0),
         allocating_spec("fresh", "input"),
@@ -326,7 +345,11 @@ fn frames_allocated_after_a_provider_are_charged_to_the_source_share() {
         budget.peak(),
         budget.limit(),
     );
-    assert_eq!(report.frames, 48, "{property}: not every chunk reached the sink");
+    assert_eq!(
+        report.frames,
+        chunks.len() as u64,
+        "{property}: not every chunk reached the sink"
+    );
     assert_every_thread_exited(property);
 }
 
@@ -387,4 +410,73 @@ fn a_region_fed_by_two_sources_does_not_inherit_a_budget() {
     let provider = region_of(&graph, "fixture-cuts(base)");
     let expected = HashMap::from([(provider, base)]);
     assert_eq!(inherited, expected);
+}
+
+#[test]
+fn multi_worker_chunk_regions_get_extra_lookahead_headroom() {
+    let specs = vec![
+        source_spec("input", &[0, 1], 0),
+        slow_spec("slow", "input", 2),
+        sink_spec("out", "slow"),
+    ];
+    let (graph, solved) = planned_graph(&specs);
+    let plan = graph.execution_plan().expect("a planned graph");
+    let regions = plan.regions();
+    let none_held = vec![0; graph.len()];
+    let item_bytes = format().total_bytes();
+    let total_workers: usize = regions.iter().map(|region| region.width()).sum();
+
+    assert_eq!(routing_of(&graph, "slow"), Routing::ByChunk);
+    assert_eq!(planned_width(&graph, "slow"), 2);
+
+    let share = default_source_share(&graph, &solved, regions, &none_held);
+    let base_share = (1 + HEADROOM_ITEMS_PER_WORKER * total_workers) * item_bytes;
+    let expected_extra = CHUNK_HEADROOM_ITEMS_PER_WORKER * 2 * item_bytes;
+
+    assert_eq!(share - base_share, expected_extra);
+}
+
+#[test]
+fn extra_chunk_lookahead_is_capped_by_byte_ceiling() {
+    let specs = vec![
+        source_spec("input", &[0, 1], 0),
+        slow_spec("slow", "input", 2),
+        sink_spec("out", "slow"),
+    ];
+    let (graph, solved) = planned_graph(&specs);
+    let plan = graph.execution_plan().expect("a planned graph");
+    let regions = plan.regions();
+    let none_held = vec![0; graph.len()];
+    let item_bytes = format().total_bytes();
+    let total_workers: usize = regions.iter().map(|region| region.width()).sum();
+    let ceiling = 10 * item_bytes;
+
+    let share = default_source_share_with_cap(&graph, &solved, regions, &none_held, ceiling);
+    let base_share = (1 + HEADROOM_ITEMS_PER_WORKER * total_workers) * item_bytes;
+
+    assert_eq!(share - base_share, ceiling);
+}
+
+#[test]
+fn single_worker_chunk_region_does_not_inflate_headroom() {
+    let specs = vec![
+        source_spec("input", &[0, 1], 0),
+        slow_spec("slow", "input", 1),
+        sink_spec("out", "slow"),
+    ];
+    let (graph, solved) = planned_graph(&specs);
+    let plan = graph.execution_plan().expect("a planned graph");
+    let regions = plan.regions();
+    let none_held = vec![0; graph.len()];
+    let item_bytes = format().total_bytes();
+    let total_workers: usize = regions.iter().map(|region| region.width()).sum();
+    let source_region = region_of(&graph, "input");
+    let source_nodes = plan.region(source_region).nodes().len();
+
+    assert_eq!(planned_width(&graph, "slow"), 1);
+
+    let share = default_source_share(&graph, &solved, regions, &none_held);
+    let expected = (source_nodes + HEADROOM_ITEMS_PER_WORKER * total_workers) * item_bytes;
+
+    assert_eq!(share, expected);
 }

@@ -16,6 +16,10 @@ const PIPELINES_SUBDIR: &str = "pipelines";
 const AV_DENOISE_TUNE_SUBDIR: &str = "av-denoise-tune";
 const CNN_TUNE_SUBDIR: &str = "cnn-tune";
 
+/// Legacy standalone av-denoise cache path components under the platform cache root.
+const AV_DENOISE_FALLBACK_DIR_NAME: &str = "av-denoise";
+const AV_DENOISE_FALLBACK_TUNE_SUBDIR: &str = "tune";
+
 /// The values of [CACHE_ENV] that turn caching off, compared without regard to case.
 const DISABLE_WORDS: [&str; 4] = ["off", "0", "false", "none"];
 
@@ -43,6 +47,25 @@ impl CachePaths {
     pub fn resolve(env: Option<&OsStr>, platform_default: Option<PathBuf>) -> Option<Self> {
         let root = resolve_root(env, platform_default)?;
         Some(Self { root })
+    }
+
+    /// Resolves the legacy standalone av-denoise tune directory when [CACHE_ENV] is unset or blank.
+    pub fn fallback_av_denoise_tune(
+        env: Option<&OsStr>,
+        platform_default: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if let Some(raw) = env {
+            let text = raw.to_string_lossy();
+            if !text.trim().is_empty() {
+                return None;
+            }
+        }
+
+        let base = platform_default?;
+        let dir = base
+            .join(AV_DENOISE_FALLBACK_DIR_NAME)
+            .join(AV_DENOISE_FALLBACK_TUNE_SUBDIR);
+        Some(dir)
     }
 
     /// The root cache directory.
@@ -88,6 +111,14 @@ pub fn pipelines_cache_dir() -> Option<PathBuf> {
 pub fn av_denoise_tune_dir() -> Option<PathBuf> {
     let paths = CachePaths::from_env()?;
     Some(paths.av_denoise_tune())
+}
+
+/// The legacy standalone av-denoise tune cache directory, or `None` when [CACHE_ENV] is set or no
+/// platform cache directory is available.
+pub fn av_denoise_fallback_tune_dir() -> Option<PathBuf> {
+    let env_override = std::env::var_os(CACHE_ENV);
+    let platform_cache = platform_cache_dir();
+    CachePaths::fallback_av_denoise_tune(env_override.as_deref(), platform_cache)
 }
 
 /// The resolved CNN tune cache directory, or `None` when caching is disabled or unavailable.
