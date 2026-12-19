@@ -53,6 +53,8 @@ impl VshipError {
     }
 
     fn from_buffer(code: sys::Vship_Exception, buffer: &[u8]) -> Self {
+        let code_bytes = code.to_ne_bytes();
+        let code = u32::from_ne_bytes(code_bytes);
         let text = message_from_buffer(buffer);
 
         if text.is_empty() {

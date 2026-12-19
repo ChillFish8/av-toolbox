@@ -101,8 +101,8 @@ impl ColorSpace {
             },
             chromaLocation: chroma_location,
             colorFamily: color_family,
-            YUVMatrix: self.matrix,
-            transferFunction: self.transfer,
+            YUVMatrix: self.matrix as sys::Vship_YUVMatrix_t,
+            transferFunction: self.transfer as sys::Vship_TransferFunction_t,
             primaries: self.primaries,
             crop: sys::Vship_CropRectangle_t {
                 top: 0,
