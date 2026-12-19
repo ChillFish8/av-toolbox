@@ -5,7 +5,10 @@ use av_toolbox_cubek::aa::{
     Eedi3DeviceClips,
     Eedi3Settings,
     Nnedi3Arguments,
+    Nnedi3Scratch,
     Nnedi3Weights,
+    nnedi3_double_height,
+    nnedi3_double_height_scratch,
     scatter_even_rows,
     transpose,
 };
@@ -29,13 +32,7 @@ use super::eedi3::{
     indexable,
     thresholds_for,
 };
-use super::nnedi3::{
-    Nnedi3FieldPass,
-    Nnedi3Tuning,
-    checked_nnedi3_tuning,
-    load_nnedi3_weights,
-    locate_nnedi3,
-};
+use super::nnedi3::{Nnedi3Tuning, checked_nnedi3_tuning, load_nnedi3_weights, locate_nnedi3};
 use crate::artcnn::{ModelName, Supersampler, locate};
 use crate::cnn::{PrecisionName, checked_precision};
 use crate::dispatch::gpu_error;
@@ -337,14 +334,65 @@ impl BasedSupersampler {
                 supersample_by_field(client, context, &pass, luma, output)
                     .map_err(|error| gpu_error(stage, error))
             },
-            Self::Nnedi3(weights) => {
-                let pass = Nnedi3FieldPass { client, weights };
-
-                supersample_by_field(client, context, &pass, luma, output)
-                    .map_err(|error| gpu_error(stage, error))
-            },
+            Self::Nnedi3(weights) => supersample_nnedi3(client, context, weights, luma, output)
+                .map_err(|error| gpu_error(stage, error)),
         }
     }
+}
+
+fn double_nnedi3_axis(
+    client: &GpuClient,
+    context: &FrameContext,
+    weights: &Nnedi3Weights,
+    input: DevicePlane<'_>,
+    output: DevicePlane<'_>,
+) -> Result<(), GpuError> {
+    let sizes = nnedi3_double_height_scratch(input.width(), input.height());
+    let rebuilt = context.scratch(sizes.rebuilt);
+    let queue = context.scratch(sizes.queue);
+    let counter = context.scratch(sizes.counter);
+    let scratch = Nnedi3Scratch {
+        rebuilt: rebuilt.gpu_buffer(),
+        queue: queue.gpu_buffer(),
+        counter: counter.gpu_buffer(),
+    };
+
+    nnedi3_double_height(client, input, output, scratch, weights)
+}
+
+fn supersample_nnedi3(
+    client: &GpuClient,
+    context: &FrameContext,
+    weights: &Nnedi3Weights,
+    input: DevicePlane<'_>,
+    output: DevicePlane<'_>,
+) -> Result<(), GpuError> {
+    let width = input.width();
+    let height = input.height();
+    let doubled_width = 2 * width;
+    let doubled_height = 2 * height;
+
+    let vertical = Scratch::new::<f32>(context, width, doubled_height);
+    let vertical_plane = vertical.plane();
+    double_nnedi3_axis(client, context, weights, input, vertical_plane)?;
+
+    let vertical_turned = Scratch::new::<f32>(context, doubled_height, width);
+    let vertical_turned_plane = vertical_turned.plane();
+    transpose(client, vertical_plane, vertical_turned_plane)?;
+    drop(vertical);
+
+    let doubled_turned = Scratch::new::<f32>(context, doubled_height, doubled_width);
+    let doubled_turned_plane = doubled_turned.plane();
+    double_nnedi3_axis(
+        client,
+        context,
+        weights,
+        vertical_turned_plane,
+        doubled_turned_plane,
+    )?;
+    drop(vertical_turned);
+
+    transpose(client, doubled_turned_plane, output)
 }
 
 /// Doubles `input` along both axes by scattering rows onto even indices and running `pass`.

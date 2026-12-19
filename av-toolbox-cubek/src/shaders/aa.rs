@@ -1805,7 +1805,7 @@ pub const NNEDI3_PREDICT_16X4_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2c160f7a8bedbce5,
+    source_hash: 0xb5bd75b0a5b52727,
 };
 
 pub const NNEDI3_PREDICT_16X6_KERNEL: KernelEntry = KernelEntry {
@@ -1830,7 +1830,7 @@ pub const NNEDI3_PREDICT_16X6_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x1ae2ba1a7caae7c0,
+    source_hash: 0xa72eef47a53a696b,
 };
 
 pub const NNEDI3_PREDICT_32X4_KERNEL: KernelEntry = KernelEntry {
@@ -1855,7 +1855,7 @@ pub const NNEDI3_PREDICT_32X4_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x14a2be9fa822fae9,
+    source_hash: 0x12bd0e49d3c3a873,
 };
 
 pub const NNEDI3_PREDICT_32X6_KERNEL: KernelEntry = KernelEntry {
@@ -1880,7 +1880,7 @@ pub const NNEDI3_PREDICT_32X6_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x2ff923413d52db15,
+    source_hash: 0x8ad9537334ece952,
 };
 
 pub const NNEDI3_PREDICT_48X6_KERNEL: KernelEntry = KernelEntry {
@@ -1905,7 +1905,7 @@ pub const NNEDI3_PREDICT_48X6_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xfc1b0f91de3afa9d,
+    source_hash: 0x91ec8ffdab0ec182,
 };
 
 pub const NNEDI3_PREDICT_8X4_KERNEL: KernelEntry = KernelEntry {
@@ -1930,7 +1930,7 @@ pub const NNEDI3_PREDICT_8X4_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x3fd30290b181e299,
+    source_hash: 0xdde0bbb21dc323f9,
 };
 
 pub const NNEDI3_PREDICT_8X6_KERNEL: KernelEntry = KernelEntry {
@@ -1955,7 +1955,7 @@ pub const NNEDI3_PREDICT_8X6_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x0357bbc5278ab82c,
+    source_hash: 0xfc027c54dbf19139,
 };
 
 pub const NNEDI3_PREPARE_INDIRECT_KERNEL: KernelEntry = KernelEntry {
@@ -1980,7 +1980,7 @@ pub const NNEDI3_PREPARE_INDIRECT_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xb6ba3761a43cab17,
+    source_hash: 0x292568dbb44b1317,
 };
 
 pub const NNEDI3_PRESCREEN_NEW_KERNEL: KernelEntry = KernelEntry {
@@ -2005,7 +2005,7 @@ pub const NNEDI3_PRESCREEN_NEW_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x4750512c679cf0e7,
+    source_hash: 0x7e9c4e2c60826f16,
 };
 
 pub const NNEDI3_PRESCREEN_OLD_KERNEL: KernelEntry = KernelEntry {
@@ -2030,7 +2030,7 @@ pub const NNEDI3_PRESCREEN_OLD_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x647aeaebfc873d46,
+    source_hash: 0x5b2af547fe799f50,
 };
 
 pub const PSCALE_BLEND_KERNEL: KernelEntry = KernelEntry {

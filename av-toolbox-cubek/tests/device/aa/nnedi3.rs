@@ -6,9 +6,12 @@ use av_toolbox_cubek::aa::{
     Nnedi3Scratch,
     Nnedi3Weights,
     PreparedNnedi3Weights,
+    nnedi3_double_height,
+    nnedi3_double_height_scratch,
     nnedi3_field,
     nnedi3_fields,
     nnedi3_scratch,
+    scatter_even_rows,
 };
 use av_toolbox_cubek::testing::{
     Nnedi3MatchSummary,
@@ -881,4 +884,149 @@ fn prescreen_tile_boundaries_match_reference() {
     }
 
     summary.assert_rates("prescreen_tile_boundaries");
+}
+
+#[test]
+fn nnedi3_double_height_matches_scatter_plus_field_across_modes() {
+    let backend = backend();
+    let client = backend.client();
+    let sizes = [(1u32, 1u32), (3, 2), (5, 3), (65, 17), (129, 35)];
+    let depths = [8u32, 10, 16];
+    let nsizes = [0u32, 3, 4, 6];
+    let sentinel = 12345.0f32;
+
+    for (depth_index, &bits) in depths.iter().enumerate() {
+        for &nsize in &nsizes {
+            for pscrn in 0..=4 {
+                let arguments = Nnedi3Arguments {
+                    nsize,
+                    nns: 0,
+                    qual: if pscrn % 2 == 0 { 2 } else { 1 },
+                    etype: 0,
+                    pscrn,
+                };
+                let seed_base =
+                    0x1800 + (depth_index as u64) * 1000 + u64::from(nsize) * 100 + u64::from(pscrn) * 10;
+                let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, seed_base);
+                let weights = Nnedi3Weights::upload(client, &prepared).expect("NNEDI3 weights should upload");
+
+                for (size_index, &(width, height)) in sizes.iter().enumerate() {
+                    let doubled_height = height * 2;
+                    let input = make_test_plane(width, height, bits, seed_base + size_index as u64 + 1);
+                    let input_buf = upload_f32(client, &input);
+                    let out_samples = (width * doubled_height) as usize;
+                    let out_bytes = out_samples * size_of::<f32>();
+
+                    // Reference path: scatter_even_rows + nnedi3_field(offset = 0, Peak).
+                    let scattered_buf = empty(client, out_bytes);
+                    let ref_output_buf = empty(client, out_bytes);
+                    let field_sizes = nnedi3_scratch(width, doubled_height, false);
+                    let field_rebuilt = empty(client, field_sizes.rebuilt);
+                    let field_queue = empty(client, field_sizes.queue);
+                    let field_counter = empty(client, field_sizes.counter);
+
+                    scatter_even_rows(
+                        client,
+                        plane(&input_buf, width, height),
+                        plane(&scattered_buf, width, doubled_height),
+                    )
+                    .expect("scatter_even_rows should succeed");
+                    let field_scratch = Nnedi3Scratch {
+                        rebuilt: &field_rebuilt,
+                        queue: &field_queue,
+                        counter: &field_counter,
+                    };
+                    nnedi3_field(
+                        client,
+                        plane(&scattered_buf, width, doubled_height),
+                        plane(&ref_output_buf, width, doubled_height),
+                        field_scratch,
+                        0,
+                        &weights,
+                        Nnedi3Clamp::Peak,
+                    )
+                    .expect("nnedi3_field should succeed");
+                    let expected = read_f32(client, &ref_output_buf);
+
+                    // Compact dh path: nnedi3_double_height(input -> output).
+                    let dh_output_buf = upload_f32(client, &vec![f32::NAN; out_samples]);
+                    let dh_sizes = nnedi3_double_height_scratch(width, height);
+                    let dh_rebuilt = upload_f32(client, &vec![sentinel; dh_sizes.rebuilt / size_of::<f32>()]);
+                    let dh_queue = empty(client, dh_sizes.queue);
+                    let dh_counter = empty(client, dh_sizes.counter);
+                    let dh_scratch = Nnedi3Scratch {
+                        rebuilt: &dh_rebuilt,
+                        queue: &dh_queue,
+                        counter: &dh_counter,
+                    };
+                    nnedi3_double_height(
+                        client,
+                        plane(&input_buf, width, height),
+                        plane(&dh_output_buf, width, doubled_height),
+                        dh_scratch,
+                        &weights,
+                    )
+                    .expect("nnedi3_double_height should succeed");
+
+                    let found = read_f32(client, &dh_output_buf);
+                    assert_eq!(
+                        found.len(),
+                        expected.len(),
+                        "dh output length mismatch for {width}x{height} bits={bits} nsize={nsize} pscrn={pscrn}"
+                    );
+                    for (index, (&actual, &want)) in found.iter().zip(&expected).enumerate() {
+                        assert_eq!(
+                            actual.to_bits(),
+                            want.to_bits(),
+                            "dh mismatch at index {index} ({}x{}) bits={bits} nsize={nsize} pscrn={pscrn}: got {actual}, want {want}",
+                            width,
+                            height
+                        );
+                    }
+
+                    let untouched_rebuilt = read_f32(client, &dh_rebuilt);
+                    assert!(
+                        untouched_rebuilt
+                            .iter()
+                            .all(|&value| value.to_bits() == sentinel.to_bits()),
+                        "nnedi3_double_height must not write rebuilt scratch for pscrn={pscrn}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "distinct")]
+fn nnedi3_double_height_rejects_aliased_input_and_output() {
+    let backend = backend();
+    let client = backend.client();
+    let width = 8u32;
+    let height = 4u32;
+    let arguments = Nnedi3Arguments {
+        nsize: 4,
+        nns: 0,
+        qual: 1,
+        etype: 0,
+        pscrn: 2,
+    };
+    let prepared = PreparedNnedi3Weights::synthetic(&arguments, 8, 0x1900);
+    let weights = Nnedi3Weights::upload(client, &prepared).expect("NNEDI3 weights should upload");
+
+    let shared_buf = empty(client, (width * height * 2) as usize * size_of::<f32>());
+    let dh_sizes = nnedi3_double_height_scratch(width, height);
+    let rebuilt_buf = empty(client, dh_sizes.rebuilt);
+    let queue_buf = empty(client, dh_sizes.queue);
+    let counter_buf = empty(client, dh_sizes.counter);
+
+    let input_plane = plane(&shared_buf, width, height);
+    let output_plane = plane(&shared_buf, width, height * 2);
+    let scratch = Nnedi3Scratch {
+        rebuilt: &rebuilt_buf,
+        queue: &queue_buf,
+        counter: &counter_buf,
+    };
+
+    let _ = nnedi3_double_height(client, input_plane, output_plane, scratch, &weights);
 }

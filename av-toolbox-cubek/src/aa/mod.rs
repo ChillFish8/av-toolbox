@@ -57,6 +57,8 @@ pub use self::nnedi3::{
     Nnedi3Weights,
     Nnedi3WeightsError,
     PreparedNnedi3Weights,
+    nnedi3_double_height,
+    nnedi3_double_height_scratch,
     nnedi3_field,
     nnedi3_fields,
     nnedi3_scratch,

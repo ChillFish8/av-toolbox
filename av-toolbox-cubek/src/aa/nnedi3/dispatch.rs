@@ -20,6 +20,7 @@ use crate::shaders::aa::{
 
 const OUTPUT_FIELD: u32 = 0;
 const OUTPUT_MERGE: u32 = 1;
+const OUTPUT_DH: u32 = 2;
 
 /// Upper clamp bound applied to rebuilt samples in a single-parity NNEDI3 field pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,17 @@ pub fn nnedi3_scratch(width: u32, height: u32, both_parities: bool) -> Nnedi3Scr
 
     Nnedi3ScratchSizes {
         rebuilt,
+        queue: max_items.max(1) * size_of::<u32>(),
+        counter: 4 * size_of::<u32>(),
+    }
+}
+
+/// Computes the scratch buffer sizes needed for [nnedi3_double_height] on a `width` by `height` plane.
+pub fn nnedi3_double_height_scratch(width: u32, height: u32) -> Nnedi3ScratchSizes {
+    let max_items = (width as usize) * (height as usize);
+
+    Nnedi3ScratchSizes {
+        rebuilt: size_of::<f32>(),
         queue: max_items.max(1) * size_of::<u32>(),
         counter: 4 * size_of::<u32>(),
     }
@@ -242,8 +254,13 @@ fn run_prescreen_and_predict(
         output.range(),
     ];
 
-    let groups_y = (height / 2).div_ceil(4);
-    let groups_z = if row_step == 1 { 2 } else { 1 };
+    let (groups_y, groups_z) = if fused.mode == OUTPUT_DH {
+        (height.div_ceil(4), 1)
+    } else if row_step == 1 {
+        ((height / 2).div_ceil(4), 2)
+    } else {
+        ((height / 2).div_ceil(4), 1)
+    };
     let (prescreen_kernel, groups_x) = if pscrn == 1 {
         (&NNEDI3_PRESCREEN_OLD_KERNEL, width.div_ceil(64))
     } else {
@@ -372,9 +389,55 @@ pub fn nnedi3_fields(
     run_prescreen_and_predict(client, input, output, &scratch, weights, 0, 1, fused)
 }
 
+/// Doubles `input`'s height (`W x H -> W x 2H`) by copying kept rows to even indices and
+/// rebuilding odd rows with NNEDI3, clamped to `0..=peak`.
+pub fn nnedi3_double_height(
+    client: &GpuClient,
+    input: DevicePlane<'_>,
+    output: DevicePlane<'_>,
+    scratch: Nnedi3Scratch<'_>,
+    weights: &Nnedi3Weights,
+) -> Result<(), GpuError> {
+    let width = input.width();
+    let height = input.height();
+
+    assert!(width >= 1, "NNEDI3 requires width >= 1, not {width}");
+    assert!(
+        height >= 1,
+        "NNEDI3 double height requires height >= 1, not {height}"
+    );
+    let doubled_height = height
+        .checked_mul(2)
+        .expect("NNEDI3 doubled height exceeds u32::MAX");
+    assert_plane(&input, width, height, "input");
+    assert_plane(&output, width, doubled_height, "output");
+    assert!(
+        output.samples() <= u32::MAX as usize,
+        "NNEDI3 doubled plane sample count {} exceeds u32::MAX",
+        output.samples()
+    );
+    assert!(
+        are_distinct(&[input.range(), output.range()]),
+        "NNEDI3 input and output planes must be distinct"
+    );
+
+    let sizes = nnedi3_double_height_scratch(width, height);
+    assert_holds(scratch.rebuilt.whole(), sizes.rebuilt, "rebuilt scratch");
+    assert_holds(scratch.queue.whole(), sizes.queue, "queue scratch");
+    assert_holds(scratch.counter.whole(), sizes.counter, "counter scratch");
+
+    let fused = FusedOutput {
+        mode: OUTPUT_DH,
+        clamp_limit: weights.peak(),
+        peak: weights.peak(),
+    };
+
+    run_prescreen_and_predict(client, input, output, &scratch, weights, 0, 1, fused)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{indirect_dispatch_plan, nnedi3_scratch};
+    use super::{indirect_dispatch_plan, nnedi3_double_height_scratch, nnedi3_scratch};
 
     #[test]
     fn nnedi3_scratch_sizes_match_single_and_dual_parity_contracts() {
@@ -387,6 +450,11 @@ mod tests {
         assert_eq!(dual.rebuilt, size_of::<f32>());
         assert_eq!(dual.queue, 64 * 32 * size_of::<u32>());
         assert_eq!(dual.counter, 4 * size_of::<u32>());
+
+        let dh = nnedi3_double_height_scratch(45, 37);
+        assert_eq!(dh.rebuilt, size_of::<f32>());
+        assert_eq!(dh.queue, 45 * 37 * size_of::<u32>());
+        assert_eq!(dh.counter, 4 * size_of::<u32>());
     }
 
     #[test]

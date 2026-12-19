@@ -4,9 +4,11 @@ use spirv_std::memory::{Scope, Semantics};
 use spirv_std::spirv;
 
 use super::{
+    OUTPUT_DH,
     OUTPUT_FIELD,
     OutputBounds,
     clamp_col,
+    clamp_compact_row,
     clamp_kept_row,
     cubic_from_samples,
     elliott,
@@ -198,8 +200,16 @@ pub fn nnedi3_prescreen_old_kernel(
     #[spirv(workgroup)] scan: &mut [u32; OLD_SCAN_SIZE],
     #[spirv(workgroup)] wg_base: &mut [u32; 1],
 ) {
-    let row_base = row_base_for_wg(push, wg_id);
-    let parity = 1 - (row_base & 1);
+    let row_base = if output_mode == OUTPUT_DH {
+        wg_id.y * 4
+    } else {
+        row_base_for_wg(push, wg_id)
+    };
+    let parity = if output_mode == OUTPUT_DH {
+        0
+    } else {
+        1 - (row_base & 1)
+    };
     let wg_col_base = wg_id.x * 64;
     let flat_lid = lid.y * 64 + lid.x;
 
@@ -207,8 +217,13 @@ pub fn nnedi3_prescreen_old_kernel(
     while tile_index < OLD_TILE_LEN {
         let tile_row = tile_index / OLD_TILE_STRIDE;
         let tile_col = tile_index % OLD_TILE_STRIDE;
-        let sample_row = row_base as i32 - 3 + (tile_row * 2) as i32;
-        let clamped_row = clamp_kept_row(sample_row, parity, push.height);
+        let clamped_row = if output_mode == OUTPUT_DH {
+            let sample_row = row_base as i32 - 1 + tile_row as i32;
+            clamp_compact_row(sample_row, push.height)
+        } else {
+            let sample_row = row_base as i32 - 3 + (tile_row * 2) as i32;
+            clamp_kept_row(sample_row, parity, push.height)
+        };
         let sample_col = wg_col_base as i32 - 5 + tile_col as i32;
         let clamped_col = clamp_col(sample_col, push.width);
         let input_index = (clamped_row * push.width + clamped_col) as usize;
@@ -222,7 +237,11 @@ pub fn nnedi3_prescreen_old_kernel(
 
     workgroup_memory_barrier_with_group_sync();
 
-    let row = row_base + lid.y * 2;
+    let row = if output_mode == OUTPUT_DH {
+        row_base + lid.y
+    } else {
+        row_base + lid.y * 2
+    };
     let col = wg_col_base + lid.x;
     let in_bounds = col < push.width && row < push.height;
 
@@ -236,6 +255,13 @@ pub fn nnedi3_prescreen_old_kernel(
             let kept_tile_index = ((lid.y + 1 + parity) * OLD_TILE_STRIDE + (lid.x + 5)) as usize;
             let kept = unsafe { *tile.index_unchecked(kept_tile_index) };
             let kept_pos = ((row ^ 1) * push.width + col) as usize;
+            unsafe {
+                *output.index_unchecked_mut(kept_pos) = kept;
+            }
+        } else if output_mode == OUTPUT_DH {
+            let kept_tile_index = ((lid.y + 1) * OLD_TILE_STRIDE + (lid.x + 5)) as usize;
+            let kept = unsafe { *tile.index_unchecked(kept_tile_index) };
+            let kept_pos = ((2 * row) * push.width + col) as usize;
             unsafe {
                 *output.index_unchecked_mut(kept_pos) = kept;
             }
@@ -324,7 +350,17 @@ pub fn nnedi3_prescreen_old_kernel(
                 clamp_limit: push.clamp_limit,
                 peak: push.peak,
             };
-            write_rebuilt_sample(output_mode, sample_pos, cubic, bounds, input, rebuilt, output);
+            write_rebuilt_sample(
+                output_mode,
+                row,
+                col,
+                push.width,
+                cubic,
+                bounds,
+                input,
+                rebuilt,
+                output,
+            );
         } else {
             needs_predict = true;
         }
@@ -374,8 +410,16 @@ pub fn nnedi3_prescreen_new_kernel(
     #[spirv(workgroup)] scan: &mut [u32; NEW_SCAN_SIZE],
     #[spirv(workgroup)] wg_base: &mut [u32; 1],
 ) {
-    let row_base = row_base_for_wg(push, wg_id);
-    let parity = 1 - (row_base & 1);
+    let row_base = if output_mode == OUTPUT_DH {
+        wg_id.y * 4
+    } else {
+        row_base_for_wg(push, wg_id)
+    };
+    let parity = if output_mode == OUTPUT_DH {
+        0
+    } else {
+        1 - (row_base & 1)
+    };
     let wg_col_base = wg_id.x * 128;
     let flat_lid = lid.y * 32 + lid.x;
 
@@ -383,8 +427,13 @@ pub fn nnedi3_prescreen_new_kernel(
     while tile_index < NEW_TILE_LEN {
         let tile_row = tile_index / NEW_TILE_STRIDE;
         let tile_col = tile_index % NEW_TILE_STRIDE;
-        let sample_row = row_base as i32 - 3 + (tile_row * 2) as i32;
-        let clamped_row = clamp_kept_row(sample_row, parity, push.height);
+        let clamped_row = if output_mode == OUTPUT_DH {
+            let sample_row = row_base as i32 - 1 + tile_row as i32;
+            clamp_compact_row(sample_row, push.height)
+        } else {
+            let sample_row = row_base as i32 - 3 + (tile_row * 2) as i32;
+            clamp_kept_row(sample_row, parity, push.height)
+        };
         let sample_col = wg_col_base as i32 - 6 + tile_col as i32;
         let clamped_col = clamp_col(sample_col, push.width);
         let input_index = (clamped_row * push.width + clamped_col) as usize;
@@ -398,7 +447,11 @@ pub fn nnedi3_prescreen_new_kernel(
 
     workgroup_memory_barrier_with_group_sync();
 
-    let row = row_base + lid.y * 2;
+    let row = if output_mode == OUTPUT_DH {
+        row_base + lid.y
+    } else {
+        row_base + lid.y * 2
+    };
     let col_base = wg_col_base + lid.x * 4;
     let in_bounds = col_base < push.width && row < push.height;
 
@@ -471,6 +524,13 @@ pub fn nnedi3_prescreen_new_kernel(
                     unsafe {
                         *output.index_unchecked_mut(kept_pos) = kept;
                     }
+                } else if output_mode == OUTPUT_DH {
+                    let kept_tile_index = ((lid.y + 1) * NEW_TILE_STRIDE + center_col) as usize;
+                    let kept = unsafe { *tile.index_unchecked(kept_tile_index) };
+                    let kept_pos = ((2 * row) * push.width + col) as usize;
+                    unsafe {
+                        *output.index_unchecked_mut(kept_pos) = kept;
+                    }
                 }
 
                 let decision = match lane {
@@ -480,7 +540,6 @@ pub fn nnedi3_prescreen_new_kernel(
                     _ => d3,
                 };
                 if decision > 0.0 {
-                    let sample_pos = row * push.width + col;
                     let sample_a =
                         unsafe { *tile.index_unchecked((lid.y * NEW_TILE_STRIDE + center_col) as usize) };
                     let sample_b = unsafe {
@@ -497,7 +556,17 @@ pub fn nnedi3_prescreen_new_kernel(
                         clamp_limit: push.clamp_limit,
                         peak: push.peak,
                     };
-                    write_rebuilt_sample(output_mode, sample_pos, cubic, bounds, input, rebuilt, output);
+                    write_rebuilt_sample(
+                        output_mode,
+                        row,
+                        col,
+                        push.width,
+                        cubic,
+                        bounds,
+                        input,
+                        rebuilt,
+                        output,
+                    );
                 } else {
                     predict_mask |= 1u32 << lane;
                 }

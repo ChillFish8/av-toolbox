@@ -14,11 +14,9 @@ use av_toolbox_cubek::aa::{
     NNEDI3_PACK,
     NNEDI3_WEIGHTS_FILE,
     Nnedi3Arguments,
-    Nnedi3Clamp,
     Nnedi3Scratch,
     Nnedi3Weights,
     PreparedNnedi3Weights,
-    nnedi3_field,
     nnedi3_fields,
     nnedi3_scratch,
     transpose,
@@ -45,7 +43,7 @@ use av_toolbox_models::{Located, Store};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::aa::direction::{Direction, FieldPass, checked_dimensions, missing_plane};
+use crate::aa::direction::{Direction, checked_dimensions, missing_plane};
 use crate::bits::bits_of;
 use crate::checks::between_u32;
 use crate::codes::CodeValues;
@@ -403,35 +401,6 @@ impl FilterDefinition for Nnedi3 {
     }
 }
 
-/// One single-parity NNEDI3 field pass clamped to the format's peak code value.
-pub(crate) struct Nnedi3FieldPass<'a> {
-    pub(crate) client: &'a GpuClient,
-    pub(crate) weights: &'a Nnedi3Weights,
-}
-
-impl FieldPass for Nnedi3FieldPass<'_> {
-    fn run(
-        &self,
-        context: &FrameContext,
-        input: DevicePlane<'_>,
-        output: DevicePlane<'_>,
-        offset: u32,
-    ) -> Result<(), GpuError> {
-        let buffers = Nnedi3ScratchBuffers::new(context, input.width(), input.height(), false);
-        let scratch = buffers.scratch();
-
-        nnedi3_field(
-            self.client,
-            input,
-            output,
-            scratch,
-            offset,
-            self.weights,
-            Nnedi3Clamp::Peak,
-        )
-    }
-}
-
 /// Scratch buffers for one NNEDI3 pass, returned to the pool when dropped.
 struct Nnedi3ScratchBuffers {
     rebuilt: PlaneBuffer,
@@ -440,8 +409,8 @@ struct Nnedi3ScratchBuffers {
 }
 
 impl Nnedi3ScratchBuffers {
-    fn new(context: &FrameContext, width: u32, height: u32, both_parities: bool) -> Self {
-        let sizes = nnedi3_scratch(width, height, both_parities);
+    fn new(context: &FrameContext, width: u32, height: u32) -> Self {
+        let sizes = nnedi3_scratch(width, height, true);
 
         Self {
             rebuilt: context.scratch(sizes.rebuilt),
@@ -466,7 +435,7 @@ fn run_nnedi3_vertical(
     input: DevicePlane<'_>,
     output: DevicePlane<'_>,
 ) -> Result<(), GpuError> {
-    let buffers = Nnedi3ScratchBuffers::new(context, input.width(), input.height(), true);
+    let buffers = Nnedi3ScratchBuffers::new(context, input.width(), input.height());
     let scratch = buffers.scratch();
 
     nnedi3_fields(client, input, output, scratch, weights)

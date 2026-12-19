@@ -6,6 +6,7 @@ use av_toolbox_shader_common::border::clamp_index;
 use spirv_std::arch::IndexUnchecked;
 
 pub(crate) const OUTPUT_FIELD: u32 = 0;
+pub(crate) const OUTPUT_DH: u32 = 2;
 
 #[derive(Copy, Clone)]
 pub(crate) struct OutputBounds {
@@ -18,6 +19,11 @@ pub(crate) fn clamp_kept_row(row: i32, parity: u32, height: u32) -> u32 {
     let min_row = parity as i32;
     let max_row = (height - 2 + parity) as i32;
     row.clamp(min_row, max_row) as u32
+}
+
+#[inline(always)]
+pub(crate) fn clamp_compact_row(row: i32, height: u32) -> u32 {
+    clamp_index(row, height)
 }
 
 #[inline(always)]
@@ -75,23 +81,33 @@ pub(crate) fn copy_paired_kept(input: &[f32], output: &mut [f32], row: u32, col:
 }
 
 #[inline(always)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn write_rebuilt_sample(
     output_mode: u32,
-    sample_pos: u32,
+    row: u32,
+    col: u32,
+    width: u32,
     value: f32,
     bounds: OutputBounds,
     input: &[f32],
     rebuilt: &mut [f32],
     output: &mut [f32],
 ) {
-    let index = sample_pos as usize;
     if output_mode == OUTPUT_FIELD {
+        let index = (row * width + col) as usize;
         let rounded = round_clamp_sample(value, bounds.clamp_limit);
         unsafe {
             *rebuilt.index_unchecked_mut(index) = value;
             *output.index_unchecked_mut(index) = rounded;
         }
+    } else if output_mode == OUTPUT_DH {
+        let out_index = ((2 * row + 1) * width + col) as usize;
+        let rounded = round_clamp_sample(value, bounds.peak);
+        unsafe {
+            *output.index_unchecked_mut(out_index) = rounded;
+        }
     } else {
+        let index = (row * width + col) as usize;
         let kept = unsafe { *input.index_unchecked(index) };
         let merged = merge_sample(kept, value, bounds.clamp_limit, bounds.peak);
         unsafe {

@@ -5,6 +5,8 @@ pub use self::dispatch::{
     Nnedi3Clamp,
     Nnedi3Scratch,
     Nnedi3ScratchSizes,
+    nnedi3_double_height,
+    nnedi3_double_height_scratch,
     nnedi3_field,
     nnedi3_fields,
     nnedi3_scratch,

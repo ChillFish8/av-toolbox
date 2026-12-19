@@ -6,9 +6,11 @@ use spirv_std::spirv;
 
 use super::stats::{U64, WindowStats, window_stats_u32};
 use super::{
+    OUTPUT_DH,
     OUTPUT_FIELD,
     OutputBounds,
     clamp_col,
+    clamp_compact_row,
     clamp_kept_row,
     copy_paired_kept,
     elliott,
@@ -41,16 +43,34 @@ fn store_predicted_sample(
     rebuilt: &mut [f32],
     output: &mut [f32],
 ) {
+    let row = sample_pos / push.width;
+    let col = sample_pos % push.width;
     let bounds = OutputBounds {
         clamp_limit: push.clamp_limit,
         peak: push.peak,
     };
-    write_rebuilt_sample(output_mode, sample_pos, value, bounds, input, rebuilt, output);
+    write_rebuilt_sample(
+        output_mode,
+        row,
+        col,
+        push.width,
+        value,
+        bounds,
+        input,
+        rebuilt,
+        output,
+    );
 
-    if use_queue == 0 && output_mode == OUTPUT_FIELD {
-        let row = sample_pos / push.width;
-        let col = sample_pos % push.width;
-        copy_paired_kept(input, output, row, col, push.width);
+    if use_queue == 0 {
+        if output_mode == OUTPUT_FIELD {
+            copy_paired_kept(input, output, row, col, push.width);
+        } else if output_mode == OUTPUT_DH {
+            let kept = unsafe { *input.index_unchecked(sample_pos as usize) };
+            let kept_out = ((2 * row) * push.width + col) as usize;
+            unsafe {
+                *output.index_unchecked_mut(kept_out) = kept;
+            }
+        }
     }
 }
 
@@ -234,17 +254,33 @@ fn load_row_4_pairs<const HALF_TAPS: usize>(
 }
 
 #[inline(always)]
+fn kept_row_base(output_mode: u32, y_start: i32, ry: i32, parity: u32, width: u32, height: u32) -> u32 {
+    let clamped_row = if output_mode == OUTPUT_DH {
+        clamp_compact_row(y_start + ry, height)
+    } else {
+        clamp_kept_row(y_start + ry * 2, parity, height)
+    };
+    clamped_row * width
+}
+
+#[inline(always)]
 fn load_row_packed<const XDIM: usize, const HALF_TAPS: usize>(
     input: &[f32],
+    output_mode: u32,
     y_start: i32,
     ry: usize,
     origin: WindowOrigin,
     win: &mut [u32; HALF_TAPS],
     acc: &mut WindowSum,
 ) {
-    let sample_row = y_start + (ry * 2) as i32;
-    let clamped_row = clamp_kept_row(sample_row, origin.parity, origin.height);
-    let row_base = clamped_row * origin.width;
+    let row_base = kept_row_base(
+        output_mode,
+        y_start,
+        ry as i32,
+        origin.parity,
+        origin.width,
+        origin.height,
+    );
     let off = ry * (XDIM / 2);
 
     load_row_4_pairs(input, row_base, origin, 0, win, off, acc);
@@ -260,6 +296,7 @@ fn load_row_packed<const XDIM: usize, const HALF_TAPS: usize>(
 #[inline(always)]
 fn load_window_packed<const XDIM: usize, const YDIM: usize, const HALF_TAPS: usize, const TAPS: u32>(
     input: &[f32],
+    output_mode: u32,
     sample_pos: u32,
     width: u32,
     height: u32,
@@ -268,7 +305,11 @@ fn load_window_packed<const XDIM: usize, const YDIM: usize, const HALF_TAPS: usi
     let row = sample_pos / width;
     let col = sample_pos % width;
     let x0 = col as i32 - ((XDIM / 2) as i32 - 1);
-    let y_start = row as i32 - (YDIM as i32 - 1);
+    let y_start = if output_mode == OUTPUT_DH {
+        row as i32 - ((YDIM / 2) as i32 - 1)
+    } else {
+        row as i32 - (YDIM as i32 - 1)
+    };
     let origin = WindowOrigin {
         x0,
         width,
@@ -282,13 +323,13 @@ fn load_window_packed<const XDIM: usize, const YDIM: usize, const HALF_TAPS: usi
         sum_sq: U64::ZERO,
     };
 
-    load_row_packed::<XDIM, HALF_TAPS>(input, y_start, 0, origin, win, &mut acc);
-    load_row_packed::<XDIM, HALF_TAPS>(input, y_start, 1, origin, win, &mut acc);
-    load_row_packed::<XDIM, HALF_TAPS>(input, y_start, 2, origin, win, &mut acc);
-    load_row_packed::<XDIM, HALF_TAPS>(input, y_start, 3, origin, win, &mut acc);
+    load_row_packed::<XDIM, HALF_TAPS>(input, output_mode, y_start, 0, origin, win, &mut acc);
+    load_row_packed::<XDIM, HALF_TAPS>(input, output_mode, y_start, 1, origin, win, &mut acc);
+    load_row_packed::<XDIM, HALF_TAPS>(input, output_mode, y_start, 2, origin, win, &mut acc);
+    load_row_packed::<XDIM, HALF_TAPS>(input, output_mode, y_start, 3, origin, win, &mut acc);
     if YDIM >= 6 {
-        load_row_packed::<XDIM, HALF_TAPS>(input, y_start, 4, origin, win, &mut acc);
-        load_row_packed::<XDIM, HALF_TAPS>(input, y_start, 5, origin, win, &mut acc);
+        load_row_packed::<XDIM, HALF_TAPS>(input, output_mode, y_start, 4, origin, win, &mut acc);
+        load_row_packed::<XDIM, HALF_TAPS>(input, output_mode, y_start, 5, origin, win, &mut acc);
     }
 
     window_stats_u32::<TAPS>(acc.sum, acc.sum_sq)
@@ -465,6 +506,7 @@ fn predict_cached_pair_impl<const XDIM: usize, const YDIM: usize, const HALF_TAP
         sample_pos_a = resolve_sample_pos(idx_a, use_queue, push, queue);
         stats_a = load_window_packed::<XDIM, YDIM, HALF_TAPS, TAPS>(
             input,
+            output_mode,
             sample_pos_a,
             push.width,
             push.height,
@@ -476,6 +518,7 @@ fn predict_cached_pair_impl<const XDIM: usize, const YDIM: usize, const HALF_TAP
         sample_pos_b = resolve_sample_pos(idx_b, use_queue, push, queue);
         stats_b = load_window_packed::<XDIM, YDIM, HALF_TAPS, TAPS>(
             input,
+            output_mode,
             sample_pos_b,
             push.width,
             push.height,
@@ -621,6 +664,7 @@ fn predict_cached_single_impl<
     let mut win = [0u32; HALF_TAPS];
     let stats = load_window_packed::<XDIM, YDIM, HALF_TAPS, TAPS>(
         input,
+        output_mode,
         sample_pos,
         push.width,
         push.height,
@@ -772,7 +816,11 @@ fn predict_streamed_impl<const XDIM: u32, const YDIM: u32, const TAPS: u32>(
     let col = sample_pos % push.width;
     let parity = 1 - (row & 1);
     let x0 = col as i32 - ((XDIM / 2) as i32 - 1);
-    let y_start = row as i32 - (YDIM as i32 - 1);
+    let y_start = if output_mode == OUTPUT_DH {
+        row as i32 - ((YDIM / 2) as i32 - 1)
+    } else {
+        row as i32 - (YDIM as i32 - 1)
+    };
     let origin = WindowOrigin {
         x0,
         width: push.width,
@@ -781,12 +829,12 @@ fn predict_streamed_impl<const XDIM: u32, const YDIM: u32, const TAPS: u32>(
         interior: x0 >= 0 && (x0 as u32) + XDIM <= push.width,
     };
 
-    let rb0 = clamp_kept_row(y_start, parity, push.height) * push.width;
-    let rb1 = clamp_kept_row(y_start + 2, parity, push.height) * push.width;
-    let rb2 = clamp_kept_row(y_start + 4, parity, push.height) * push.width;
-    let rb3 = clamp_kept_row(y_start + 6, parity, push.height) * push.width;
-    let rb4 = clamp_kept_row(y_start + 8, parity, push.height) * push.width;
-    let rb5 = clamp_kept_row(y_start + 10, parity, push.height) * push.width;
+    let rb0 = kept_row_base(output_mode, y_start, 0, parity, push.width, push.height);
+    let rb1 = kept_row_base(output_mode, y_start, 1, parity, push.width, push.height);
+    let rb2 = kept_row_base(output_mode, y_start, 2, parity, push.width, push.height);
+    let rb3 = kept_row_base(output_mode, y_start, 3, parity, push.width, push.height);
+    let rb4 = kept_row_base(output_mode, y_start, 4, parity, push.width, push.height);
+    let rb5 = kept_row_base(output_mode, y_start, 5, parity, push.width, push.height);
 
     let mut sum_acc = WindowSum {
         sum: 0,
