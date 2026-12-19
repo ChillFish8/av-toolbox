@@ -2,6 +2,7 @@ use crate::artcnn::{Model, Weights};
 use crate::testing::based::{
     Direction,
     DoubledPlanes,
+    HalvingGrid,
     HorizontalSclip,
     antialias,
     composed,
@@ -392,7 +393,14 @@ fn bilateral_reads(centre: u32) -> Vec<(u32, u32)> {
 fn a_touched_sample_reaches_its_halved_sample_alone_without_the_postfilter() {
     let doubled = doubled_touched_at(13, 12);
 
-    let reached = reached_output(&doubled, REACH_SIZE, REACH_SIZE, false, None);
+    let reached = reached_output(
+        &doubled,
+        REACH_SIZE,
+        REACH_SIZE,
+        HalvingGrid::Centered,
+        false,
+        None,
+    );
 
     assert_eq!(touched_positions(&reached), [(6, 6)]);
 }
@@ -401,7 +409,14 @@ fn a_touched_sample_reaches_its_halved_sample_alone_without_the_postfilter() {
 fn a_touched_sample_reaches_every_sample_whose_bilateral_reads_it() {
     let doubled = doubled_touched_at(13, 12);
 
-    let reached = reached_output(&doubled, REACH_SIZE, REACH_SIZE, true, None);
+    let reached = reached_output(
+        &doubled,
+        REACH_SIZE,
+        REACH_SIZE,
+        HalvingGrid::Centered,
+        true,
+        None,
+    );
 
     assert_eq!(touched_positions(&reached), bilateral_reads(6));
 }
@@ -410,7 +425,14 @@ fn a_touched_sample_reaches_every_sample_whose_bilateral_reads_it() {
 fn a_touched_corner_reaches_further_through_clamped_reads() {
     let doubled = doubled_touched_at(1, 0);
 
-    let reached = reached_output(&doubled, REACH_SIZE, REACH_SIZE, true, None);
+    let reached = reached_output(
+        &doubled,
+        REACH_SIZE,
+        REACH_SIZE,
+        HalvingGrid::Centered,
+        true,
+        None,
+    );
 
     let mut block = Vec::new();
     for row in 0..4 {
@@ -427,13 +449,59 @@ fn the_merge_keeps_marks_only_under_the_mask() {
     let mut mask = vec![9.0; (REACH_SIZE * REACH_SIZE) as usize];
     mask[(6 * REACH_SIZE + 6) as usize] = 0.0;
 
-    let reached = reached_output(&doubled, REACH_SIZE, REACH_SIZE, true, Some(&mask));
+    let reached = reached_output(
+        &doubled,
+        REACH_SIZE,
+        REACH_SIZE,
+        HalvingGrid::Centered,
+        true,
+        Some(&mask),
+    );
 
     let expected: Vec<(u32, u32)> = bilateral_reads(6)
         .into_iter()
         .filter(|position| *position != (6, 6))
         .collect();
     assert_eq!(touched_positions(&reached), expected);
+}
+
+#[test]
+fn field_doubled_touched_sample_reaches_neighbouring_halved_samples() {
+    let odd_column = doubled_touched_at(13, 12);
+    let reached_odd_column = reached_output(
+        &odd_column,
+        REACH_SIZE,
+        REACH_SIZE,
+        HalvingGrid::FieldDoubled,
+        false,
+        None,
+    );
+    assert_eq!(touched_positions(&reached_odd_column), [(6, 6), (7, 6)]);
+
+    let odd_both = doubled_touched_at(13, 13);
+    let reached_odd_both = reached_output(
+        &odd_both,
+        REACH_SIZE,
+        REACH_SIZE,
+        HalvingGrid::FieldDoubled,
+        false,
+        None,
+    );
+    assert_eq!(
+        touched_positions(&reached_odd_both),
+        [(6, 6), (7, 6), (6, 7), (7, 7)],
+    );
+
+    let even_both = doubled_touched_at(12, 12);
+    let reached_even_both = reached_output(
+        &even_both,
+        REACH_SIZE,
+        REACH_SIZE,
+        HalvingGrid::FieldDoubled,
+        false,
+        None,
+    );
+    assert_eq!(touched_positions(&reached_even_both), [(6, 6)]);
 }
 
 #[test]

@@ -53,6 +53,7 @@ pub use self::based::{
     BasedParameters,
     BasedStages,
     Direction,
+    HalvingGrid,
     peak_of,
     reference_based_aa,
     reference_based_finish,
@@ -60,8 +61,11 @@ pub use self::based::{
     reference_binarize_prewitt,
     reference_box_halve,
     reference_double_mclip,
+    reference_eedi3_supersample,
+    reference_field_doubled_halve,
     reference_median_of_three,
     reference_pscale_blend,
+    reference_scatter_even_rows,
     reference_supersample,
 };
 pub use self::bilateral::{reference_bilateral, reference_range_weight};

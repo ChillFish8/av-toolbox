@@ -35,6 +35,14 @@ pub struct PscaleBlendPush {
     pub keep: f32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ScatterEvenRowsPush {
+    pub samples: u32,
+    pub row_stride: u32,
+    pub width: u32,
+}
+
 #[inline(always)]
 fn tap(input: &[f32], width: u32, height: u32, column: i32, row: i32) -> f32 {
     let x = mirror_index(column, width);
@@ -229,5 +237,32 @@ pub fn pscale_blend_kernel(
     let kept = push.keep * difference;
     unsafe {
         *output.index_unchecked_mut(index) = aa_sample + kept;
+    }
+}
+
+#[spirv(compute(threads(256)))]
+pub fn scatter_even_rows_kernel(
+    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(push_constant)] push: &ScatterEvenRowsPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] output: &mut [f32],
+) {
+    let position = linear_id_2d(gid.x, gid.y, push.row_stride);
+    if position >= push.samples {
+        return;
+    }
+
+    let row = position / push.width;
+    let column = position % push.width;
+    let value = if row.is_multiple_of(2) {
+        let source_row = row / 2;
+        let source_index = (source_row * push.width + column) as usize;
+        unsafe { *input.index_unchecked(source_index) }
+    } else {
+        0.0
+    };
+
+    unsafe {
+        *output.index_unchecked_mut(position as usize) = value;
     }
 }

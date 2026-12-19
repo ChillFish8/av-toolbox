@@ -2008,6 +2008,31 @@ pub const SANGNOM_SMOOTH_STRIP_U8_KERNEL: KernelEntry = KernelEntry {
     source_hash: 0x015f15e574b0451a,
 };
 
+pub const SCATTER_EVEN_ROWS_KERNEL: KernelEntry = KernelEntry {
+    name: "scatter_even_rows_kernel",
+    #[cfg(feature = "vulkan")]
+    entry: "based::scatter_even_rows_kernel",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/aa/scatter_even_rows_kernel.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "based_scatter_even_rows_kernel",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/aa/scatter_even_rows_kernel.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0, 1],
+    writable_bindings: 0x00000002,
+    push_bytes: 12,
+    workgroup: [256, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0x8802164dc35fc0a5,
+};
+
 pub const TILED_TRANSPOSE_KERNEL: KernelEntry = KernelEntry {
     name: "tiled_transpose_kernel",
     #[cfg(feature = "vulkan")]
@@ -2139,6 +2164,7 @@ pub const ALL: &[&KernelEntry] = &[
     &SANGNOM_SMOOTH_STRIP_BOTH_U8_KERNEL,
     &SANGNOM_SMOOTH_STRIP_KERNEL,
     &SANGNOM_SMOOTH_STRIP_U8_KERNEL,
+    &SCATTER_EVEN_ROWS_KERNEL,
     &TILED_TRANSPOSE_KERNEL,
     &TRANSPOSE_KERNEL,
 ];

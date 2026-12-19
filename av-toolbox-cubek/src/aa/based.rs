@@ -10,6 +10,7 @@ use crate::shaders::aa::{
     DOUBLE_MCLIP_KERNEL,
     DOUBLE_MCLIP_TURNED_KERNEL,
     PSCALE_BLEND_KERNEL,
+    SCATTER_EVEN_ROWS_KERNEL,
 };
 
 #[repr(C)]
@@ -39,6 +40,14 @@ struct PscaleBlendPush {
     samples: u32,
     row_stride: u32,
     keep: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ScatterEvenRowsPush {
+    samples: u32,
+    row_stride: u32,
+    width: u32,
 }
 
 /// The squared threshold [binarize_prewitt](crate::aa::binarize_prewitt) compares against at `bits` per
@@ -181,4 +190,37 @@ pub fn pscale_blend(
     let bindings = [aa.range(), luma.range(), down.range(), output.range()];
 
     launch_groups(client, &PSCALE_BLEND_KERNEL, &[], &push, &bindings, groups)
+}
+
+/// Scatters each row of `input` onto even rows of `output` and zeroes odd rows.
+///
+/// `output` is the same width as `input` and twice its height.
+pub fn scatter_even_rows(
+    client: &GpuClient,
+    input: DevicePlane<'_>,
+    output: DevicePlane<'_>,
+) -> Result<(), GpuError> {
+    let width = input.width();
+    let height = input.height();
+    let doubled_height = 2 * height;
+
+    assert_plane(&input, width, height, "input");
+    assert_plane(&output, width, doubled_height, "output");
+
+    let samples = output.samples();
+    assert!(
+        samples <= u32::MAX as usize,
+        "scattered plane {width}x{doubled_height} has too many samples to index",
+    );
+
+    let max_workgroups = client.properties().max_workgroups;
+    let (groups, row_stride) = row_stride_1d(samples, SCATTER_EVEN_ROWS_KERNEL.workgroup[0], max_workgroups);
+    let push = ScatterEvenRowsPush {
+        samples: samples as u32,
+        row_stride,
+        width,
+    };
+    let bindings = [input.range(), output.range()];
+
+    launch_groups(client, &SCATTER_EVEN_ROWS_KERNEL, &[], &push, &bindings, groups)
 }

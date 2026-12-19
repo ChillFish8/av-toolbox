@@ -4,9 +4,10 @@ use av_toolbox_cubek::aa::{
     double_mclip_turned,
     prewitt_threshold,
     pscale_blend,
+    scatter_even_rows,
 };
 use av_toolbox_cubek::neighbourhood::{Extreme, Shape, Smooth, median_of_three};
-use av_toolbox_cubek::resize::{Kernel, ResizePlanes, apply_float, centred_taps, upload};
+use av_toolbox_cubek::resize::{Kernel, ResizePlanes, apply_float, centred_taps, taps, upload};
 use av_toolbox_cubek::testing::{
     Eedi3PlaneKind,
     SplitMix,
@@ -17,8 +18,10 @@ use av_toolbox_cubek::testing::{
     reference_box_halve,
     reference_double_mclip,
     reference_extreme,
+    reference_field_doubled_halve,
     reference_median_of_three,
     reference_pscale_blend,
+    reference_scatter_even_rows,
     reference_smooth,
     transposed_plane,
 };
@@ -40,6 +43,8 @@ enum Step {
     Binarize { threshold: u32, peak: f32 },
     Mclip { mask_peak: f32 },
     BoxHalve,
+    FieldDoubledHalve,
+    ScatterEvenRows,
     Blend { keep: f32 },
     Median,
 }
@@ -95,6 +100,35 @@ fn run_job(client: &GpuClient, job: Job) -> Vec<f32> {
             };
 
             apply_float(client, planes, &across, &down).expect("apply_float should succeed");
+            output
+        },
+        Step::FieldDoubledHalve => {
+            let half_width = width / 2;
+            let half_height = height / 2;
+            let across_taps = taps(half_width, 2.0, 0.0, &Kernel::Bilinear);
+            let down_taps = taps(half_height, 2.0, 0.0, &Kernel::Bilinear);
+            let across = upload(client, &across_taps).expect("upload should succeed");
+            let down = upload(client, &down_taps).expect("upload should succeed");
+            let scratch = empty(client, bytes / 2);
+            let output = empty(client, bytes / 4);
+            let input_plane = plane(&handles[0], width, height);
+            let scratch_plane = plane(&scratch, half_width, height);
+            let output_plane = plane(&output, half_width, half_height);
+            let planes = ResizePlanes {
+                input: input_plane,
+                scratch: scratch_plane,
+                output: output_plane,
+            };
+
+            apply_float(client, planes, &across, &down).expect("apply_float should succeed");
+            output
+        },
+        Step::ScatterEvenRows => {
+            let output = empty(client, 2 * bytes);
+            let input_plane = plane(&handles[0], width, height);
+            let output_plane = plane(&output, width, 2 * height);
+
+            scatter_even_rows(client, input_plane, output_plane).expect("scatter_even_rows should succeed");
             output
         },
         Step::Blend { keep } => {
@@ -505,4 +539,99 @@ fn median_of_three_matches_the_reference() {
     for (output, reference) in outputs.iter().zip(&expected) {
         assert_close(output, reference, 1e-4);
     }
+}
+
+#[test]
+fn scatter_even_rows_matches_the_reference_exactly() {
+    let mut random = SplitMix(30);
+
+    let mut jobs = Vec::new();
+    let mut expected = Vec::new();
+    for bits in DEPTHS {
+        for (width, height) in [(5, 3), (67, 45), (64, 48)] {
+            let planes = random_planes(&mut random, width, height, bits);
+
+            for input in planes {
+                let reference = reference_scatter_even_rows(&input, width, height);
+
+                expected.push((reference, width));
+                jobs.push(Job {
+                    inputs: vec![input],
+                    width,
+                    height,
+                    step: Step::ScatterEvenRows,
+                });
+            }
+        }
+    }
+
+    let outputs = on_device(jobs);
+
+    for (index, (output, (reference, width))) in outputs.iter().zip(&expected).enumerate() {
+        assert_job(output, reference, *width, index);
+    }
+}
+
+#[test]
+fn field_doubled_halving_matches_the_reference_exactly() {
+    let mut random = SplitMix(31);
+
+    let mut jobs = Vec::new();
+    let mut expected = Vec::new();
+    for bits in DEPTHS {
+        for (width, height) in [(66, 46), (64, 48)] {
+            let planes = random_planes(&mut random, width, height, bits);
+
+            for input in planes {
+                let reference = reference_field_doubled_halve(&input, width, height);
+
+                expected.push((reference, width / 2));
+                jobs.push(Job {
+                    inputs: vec![input],
+                    width,
+                    height,
+                    step: Step::FieldDoubledHalve,
+                });
+            }
+        }
+    }
+
+    let mut horizontal_step = vec![0.0f32; 16 * 16];
+    for row in 0..16 {
+        horizontal_step[row * 16 + 7] = 100.0;
+        for column in 8..16 {
+            horizontal_step[row * 16 + column] = 200.0;
+        }
+    }
+    let vertical_step = transposed_plane(&horizontal_step, 16, 16);
+
+    let horizontal_reference = reference_field_doubled_halve(&horizontal_step, 16, 16);
+    let vertical_reference = reference_field_doubled_halve(&vertical_step, 16, 16);
+    expected.push((horizontal_reference, 8));
+    jobs.push(Job {
+        inputs: vec![horizontal_step],
+        width: 16,
+        height: 16,
+        step: Step::FieldDoubledHalve,
+    });
+    expected.push((vertical_reference, 8));
+    jobs.push(Job {
+        inputs: vec![vertical_step],
+        width: 16,
+        height: 16,
+        step: Step::FieldDoubledHalve,
+    });
+
+    let outputs = on_device(jobs);
+
+    for (index, (output, (reference, halved_width))) in outputs.iter().zip(&expected).enumerate() {
+        assert_job(output, reference, *halved_width, index);
+    }
+
+    let horizontal_output = &outputs[outputs.len() - 2];
+    let vertical_output = &outputs[outputs.len() - 1];
+    assert_eq!(horizontal_output[3], 25.0);
+    assert_eq!(horizontal_output[4], 175.0);
+    assert_eq!(vertical_output[3 * 8], 25.0);
+    assert_eq!(vertical_output[4 * 8], 175.0);
 }

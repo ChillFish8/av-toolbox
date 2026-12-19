@@ -9,6 +9,7 @@ use super::{
     reference_bilateral,
     reference_clamped_merge,
     reference_eedi3_antialias,
+    reference_eedi3_field,
     reference_extreme,
     reference_narrow,
     reference_smooth,
@@ -18,7 +19,7 @@ use crate::aa::prewitt_threshold;
 use crate::artcnn::Weights;
 use crate::bilateral::{BilateralSettings, positions};
 use crate::neighbourhood::{Extreme, Shape, Smooth, median_of_three_sample};
-use crate::resize::{Kernel, centred_taps};
+use crate::resize::{Kernel, centred_taps, taps};
 
 /// The postfilter's bilateral spatial sigma.
 const SIGMA_S: f32 = 2.0;
@@ -108,6 +109,92 @@ pub fn reference_box_halve(input: &[f32], width: u32, height: u32) -> Vec<f32> {
     reference_resize_float(input, width, height, &across, &down)
 }
 
+/// Scatters each row of `input` onto even rows of a plane twice as tall and zeroes odd rows.
+pub fn reference_scatter_even_rows(input: &[f32], width: u32, height: u32) -> Vec<f32> {
+    let columns = width as usize;
+    let rows = height as usize;
+    assert_eq!(
+        input.len(),
+        columns * rows,
+        "the input plane is not {width}x{height}"
+    );
+
+    let mut output = vec![0.0; 2 * input.len()];
+    for row in 0..rows {
+        let source_start = row * columns;
+        let dest_start = 2 * row * columns;
+        output[dest_start..dest_start + columns]
+            .copy_from_slice(&input[source_start..source_start + columns]);
+    }
+
+    output
+}
+
+/// Halves a field-doubled plane of even width and height on the CPU with zero subpixel shift.
+pub fn reference_field_doubled_halve(input: &[f32], width: u32, height: u32) -> Vec<f32> {
+    assert!(
+        width.is_multiple_of(2) && height.is_multiple_of(2),
+        "a halved plane is {width}x{height}, expected even sizes",
+    );
+
+    let across = taps(width / 2, 2.0, 0.0, &Kernel::Bilinear);
+    let down = taps(height / 2, 2.0, 0.0, &Kernel::Bilinear);
+
+    reference_resize_float(input, width, height, &across, &down)
+}
+
+/// Doubles `luma` with two field-doubling EEDI3 passes on the CPU, vertically then horizontally.
+pub fn reference_eedi3_supersample(
+    luma: &[f32],
+    width: u32,
+    height: u32,
+    parameters: &Eedi3Parameters,
+) -> Eedi3Antialias {
+    let doubled_width = 2 * width;
+    let doubled_height = 2 * height;
+
+    let scattered_vertical = reference_scatter_even_rows(luma, width, height);
+    let vertical = reference_eedi3_field(
+        &scattered_vertical,
+        width,
+        doubled_height,
+        0,
+        parameters,
+        Eedi3Clips::default(),
+    );
+
+    let turned = transposed_plane(&vertical.output, width, doubled_height);
+    let scattered_horizontal = reference_scatter_even_rows(&turned, doubled_height, width);
+    let horizontal = reference_eedi3_field(
+        &scattered_horizontal,
+        doubled_height,
+        doubled_width,
+        0,
+        parameters,
+        Eedi3Clips::default(),
+    );
+
+    let output = transposed_plane(&horizontal.output, doubled_height, doubled_width);
+    let mut touched = transposed_plane(&horizontal.touched, doubled_height, doubled_width);
+    let row_width = width as usize;
+    let doubled_row_width = doubled_width as usize;
+
+    for row in 0..doubled_height as usize {
+        let start = row * row_width;
+        let vertical_row_touched = vertical.touched[start..start + row_width]
+            .iter()
+            .any(|mark| *mark);
+        if vertical_row_touched {
+            let dest_start = row * doubled_row_width;
+            for mark in &mut touched[dest_start..dest_start + doubled_row_width] {
+                *mark = true;
+            }
+        }
+    }
+
+    Eedi3Antialias { output, touched }
+}
+
 /// Writes `aa + keep * (luma - down)` on the CPU, mirroring [pscale_blend](crate::aa::pscale_blend).
 pub fn reference_pscale_blend(aa: &[f32], luma: &[f32], down: &[f32], keep: f32) -> Vec<f32> {
     aa.iter()
@@ -153,6 +240,14 @@ impl Direction {
     }
 }
 
+/// Sample grid alignment of the doubled luma halved back to native resolution.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HalvingGrid {
+    #[default]
+    Centered,
+    FieldDoubled,
+}
+
 /// The arguments of `aa/based`, with the luma's bit depth.
 ///
 /// `mask_thr` is on the 8-bit scale and scales by `2^(bits - 8)`. EEDI3 runs with `eedi3` at `bits`.
@@ -163,6 +258,7 @@ pub struct BasedParameters {
     pub pscale: f32,
     pub postfilter: bool,
     pub direction: Direction,
+    pub halving: HalvingGrid,
     pub eedi3: Eedi3Parameters,
     pub bits: u32,
 }
@@ -182,6 +278,7 @@ impl Default for BasedParameters {
             pscale: 0.0,
             postfilter: true,
             direction: Direction::Both,
+            halving: HalvingGrid::Centered,
             eedi3,
             bits: 8,
         }
@@ -324,6 +421,7 @@ pub(super) fn composed(
         &antialiased.touched,
         width,
         height,
+        parameters.halving,
         parameters.postfilter,
         merge_mask,
     );
@@ -375,11 +473,15 @@ pub fn reference_based_finish(
     let doubled_width = 2 * width;
     let doubled_height = 2 * height;
 
-    let halved = reference_box_halve(planes.antialiased, doubled_width, doubled_height);
+    let halve = |plane: &[f32]| match parameters.halving {
+        HalvingGrid::Centered => reference_box_halve(plane, doubled_width, doubled_height),
+        HalvingGrid::FieldDoubled => reference_field_doubled_halve(plane, doubled_width, doubled_height),
+    };
+    let halved = halve(planes.antialiased);
     let blended = if parameters.pscale == 1.0 {
         halved
     } else {
-        let down = reference_box_halve(planes.supersampled, doubled_width, doubled_height);
+        let down = halve(planes.supersampled);
         let keep = 1.0 - parameters.pscale;
         reference_pscale_blend(&halved, planes.luma, &down, keep)
     };
@@ -465,17 +567,40 @@ pub(super) fn reached_output(
     antialiased: &[bool],
     width: u32,
     height: u32,
+    halving: HalvingGrid,
     postfilter: bool,
     mask: Option<&[f32]>,
 ) -> Vec<bool> {
     let doubled_width = 2 * width as usize;
+    let doubled_height = 2 * height as usize;
     let mut halved = Vec::with_capacity(width as usize * height as usize);
     for row in 0..height as usize {
         for column in 0..width as usize {
-            let top = 2 * row * doubled_width + 2 * column;
-            let bottom = top + doubled_width;
-            let block = [top, top + 1, bottom, bottom + 1];
-            let reached = block.iter().any(|index| antialiased[*index]);
+            let reached = match halving {
+                HalvingGrid::Centered => {
+                    let top = 2 * row * doubled_width + 2 * column;
+                    let bottom = top + doubled_width;
+                    let block = [top, top + 1, bottom, bottom + 1];
+                    block.iter().any(|index| antialiased[*index])
+                },
+                HalvingGrid::FieldDoubled => {
+                    let min_row = (2 * row).saturating_sub(1);
+                    let max_row = (2 * row + 1).min(doubled_height - 1);
+                    let min_column = (2 * column).saturating_sub(1);
+                    let max_column = (2 * column + 1).min(doubled_width - 1);
+
+                    let mut hit = false;
+                    for source_row in min_row..=max_row {
+                        for source_column in min_column..=max_column {
+                            if antialiased[source_row * doubled_width + source_column] {
+                                hit = true;
+                            }
+                        }
+                    }
+
+                    hit
+                },
+            };
 
             halved.push(reached);
         }
@@ -783,5 +908,55 @@ mod tests {
         let middle = reference_median_of_three(&first, &second, &third);
 
         assert_eq!(middle, [2.0, 5.0, 5.0, 4.0]);
+    }
+
+    #[test]
+    fn scatter_even_rows_places_input_on_even_rows_and_zeroes_odd_rows() {
+        let plane = [
+            1.0, 2.0, 3.0, //
+            4.0, 5.0, 6.0,
+        ];
+
+        let scattered = reference_scatter_even_rows(&plane, 3, 2);
+
+        assert_eq!(
+            scattered,
+            [
+                1.0, 2.0, 3.0, //
+                0.0, 0.0, 0.0, //
+                4.0, 5.0, 6.0, //
+                0.0, 0.0, 0.0,
+            ],
+        );
+    }
+
+    #[test]
+    fn field_doubled_halve_keeps_step_edges_and_impulses_centered() {
+        let mut step_row = [0.0f32; 16];
+        step_row[7] = 100.0;
+        for sample in &mut step_row[8..16] {
+            *sample = 200.0;
+        }
+
+        let step_plane: Vec<f32> = step_row.iter().copied().cycle().take(16 * 4).collect();
+        let step_halved = reference_field_doubled_halve(&step_plane, 16, 4);
+        assert_eq!(
+            &step_halved[0..8],
+            &[0.0, 0.0, 0.0, 25.0, 175.0, 200.0, 200.0, 200.0],
+        );
+        assert_eq!(step_halved[3] + step_halved[4], 200.0);
+
+        let mut impulse_row = [0.0f32; 16];
+        impulse_row[7] = 100.0;
+        impulse_row[8] = 200.0;
+        impulse_row[9] = 100.0;
+
+        let impulse_plane: Vec<f32> = impulse_row.iter().copied().cycle().take(16 * 4).collect();
+        let impulse_halved = reference_field_doubled_halve(&impulse_plane, 16, 4);
+        assert_eq!(
+            &impulse_halved[0..8],
+            &[0.0, 0.0, 0.0, 25.0, 150.0, 25.0, 0.0, 0.0],
+        );
+        assert_eq!(impulse_halved[3], impulse_halved[5]);
     }
 }

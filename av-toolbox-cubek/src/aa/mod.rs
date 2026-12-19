@@ -5,7 +5,14 @@ mod merge;
 mod sangnom;
 mod transpose;
 
-pub use self::based::{binarize_prewitt, double_mclip, double_mclip_turned, prewitt_threshold, pscale_blend};
+pub use self::based::{
+    binarize_prewitt,
+    double_mclip,
+    double_mclip_turned,
+    prewitt_threshold,
+    pscale_blend,
+    scatter_even_rows,
+};
 pub use self::eedi2::{
     EEDI2_MAX_WIDTH,
     Eedi2Arguments,
