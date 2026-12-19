@@ -11,7 +11,16 @@ use spirv_std::glam::UVec3;
 use spirv_std::memory::{Scope, Semantics};
 use spirv_std::spirv;
 
-use super::{clamp_col, clamp_kept_row, cubic_sample, elliott};
+use super::{
+    OUTPUT_FIELD,
+    OutputBounds,
+    clamp_col,
+    clamp_kept_row,
+    copy_paired_kept,
+    cubic_sample,
+    elliott,
+    write_rebuilt_sample,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -23,6 +32,8 @@ pub struct Nnedi3PrescreenPush {
     pub total_units: u32,
     pub row_stride: u32,
     pub pixels_per_wg: u32,
+    pub clamp_limit: f32,
+    pub peak: f32,
 }
 
 #[repr(C)]
@@ -124,11 +135,13 @@ pub fn nnedi3_prescreen_old_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] push: &Nnedi3PrescreenPush,
+    #[spirv(spec_constant(id = 0, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prescreener: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] rebuilt: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
     #[spirv(workgroup)] wg_count: &mut [u32; 1],
     #[spirv(workgroup)] wg_base: &mut [u32; 1],
 ) {
@@ -144,6 +157,10 @@ pub fn nnedi3_prescreen_old_kernel(
         let row = push.first_rebuilt + push.row_step * field_row;
         let parity = 1 - (row & 1);
         sample_pos = row * push.width + col;
+
+        if output_mode == OUTPUT_FIELD {
+            copy_paired_kept(input, output, row, col, push.width);
+        }
 
         let mut h0 = 0.0f32;
         let mut h1 = 0.0f32;
@@ -220,9 +237,11 @@ pub fn nnedi3_prescreen_old_kernel(
         let other = if q2 < q3 { q3 } else { q2 };
         if other <= keep {
             let cubic = cubic_sample(input, push.width, push.height, parity, row as i32, col as i32);
-            unsafe {
-                *rebuilt.index_unchecked_mut(sample_pos as usize) = cubic;
-            }
+            let bounds = OutputBounds {
+                clamp_limit: push.clamp_limit,
+                peak: push.peak,
+            };
+            write_rebuilt_sample(output_mode, sample_pos, cubic, bounds, input, rebuilt, output);
         } else {
             needs_predict = true;
         }
@@ -282,11 +301,13 @@ pub fn nnedi3_prescreen_new_kernel(
     #[spirv(global_invocation_id)] gid: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] push: &Nnedi3PrescreenPush,
+    #[spirv(spec_constant(id = 0, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] prescreener: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] rebuilt: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
     #[spirv(workgroup)] wg_count: &mut [u32; 1],
     #[spirv(workgroup)] wg_base: &mut [u32; 1],
 ) {
@@ -363,6 +384,10 @@ pub fn nnedi3_prescreen_new_kernel(
         while lane < 4 {
             let col = col_base + lane;
             if col < push.width {
+                if output_mode == OUTPUT_FIELD {
+                    copy_paired_kept(input, output, row, col, push.width);
+                }
+
                 let decision = match lane {
                     0 => d0,
                     1 => d1,
@@ -372,9 +397,11 @@ pub fn nnedi3_prescreen_new_kernel(
                 if decision > 0.0 {
                     let sample_pos = row * push.width + col;
                     let cubic = cubic_sample(input, push.width, push.height, parity, row as i32, col as i32);
-                    unsafe {
-                        *rebuilt.index_unchecked_mut(sample_pos as usize) = cubic;
-                    }
+                    let bounds = OutputBounds {
+                        clamp_limit: push.clamp_limit,
+                        peak: push.peak,
+                    };
+                    write_rebuilt_sample(output_mode, sample_pos, cubic, bounds, input, rebuilt, output);
                 } else {
                     predict_mask |= 1u32 << lane;
                 }

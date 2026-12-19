@@ -5,7 +5,15 @@ use spirv_std::num_traits::Float;
 use spirv_std::spirv;
 
 use super::stats::{U64, WindowStats, window_stats_u32};
-use super::{clamp_col, clamp_kept_row, elliott};
+use super::{
+    OUTPUT_FIELD,
+    OutputBounds,
+    clamp_col,
+    clamp_kept_row,
+    copy_paired_kept,
+    elliott,
+    write_rebuilt_sample,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -17,6 +25,33 @@ pub struct Nnedi3PredictPush {
     pub first_rebuilt: u32,
     pub row_step: u32,
     pub total_items: u32,
+    pub clamp_limit: f32,
+    pub peak: f32,
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments)]
+fn store_predicted_sample(
+    use_queue: u32,
+    output_mode: u32,
+    sample_pos: u32,
+    value: f32,
+    push: &Nnedi3PredictPush,
+    input: &[f32],
+    rebuilt: &mut [f32],
+    output: &mut [f32],
+) {
+    let bounds = OutputBounds {
+        clamp_limit: push.clamp_limit,
+        peak: push.peak,
+    };
+    write_rebuilt_sample(output_mode, sample_pos, value, bounds, input, rebuilt, output);
+
+    if use_queue == 0 && output_mode == OUTPUT_FIELD {
+        let row = sample_pos / push.width;
+        let col = sample_pos % push.width;
+        copy_paired_kept(input, output, row, col, push.width);
+    }
 }
 
 #[inline(always)]
@@ -393,12 +428,14 @@ fn predict_cached_pair_impl<const XDIM: usize, const YDIM: usize, const HALF_TAP
     push: &Nnedi3PredictPush,
     qual_spec: u32,
     use_queue: u32,
+    output_mode: u32,
     input: &[f32],
     filters: &[Vec4],
     biases: &[Vec4],
     queue: &[u32],
     counter: &[u32],
     rebuilt: &mut [f32],
+    output: &mut [f32],
 ) {
     let count = total_predicted_count(use_queue, push, counter);
     if count == 0 {
@@ -514,16 +551,30 @@ fn predict_cached_pair_impl<const XDIM: usize, const YDIM: usize, const HALF_TAP
 
     if active_a {
         let value = combine_quals(stats_a, qual_spec, pred_a_q0, pred_a_q1);
-        unsafe {
-            *rebuilt.index_unchecked_mut(sample_pos_a as usize) = value;
-        }
+        store_predicted_sample(
+            use_queue,
+            output_mode,
+            sample_pos_a,
+            value,
+            push,
+            input,
+            rebuilt,
+            output,
+        );
     }
 
     if active_b {
         let value = combine_quals(stats_b, qual_spec, pred_b_q0, pred_b_q1);
-        unsafe {
-            *rebuilt.index_unchecked_mut(sample_pos_b as usize) = value;
-        }
+        store_predicted_sample(
+            use_queue,
+            output_mode,
+            sample_pos_b,
+            value,
+            push,
+            input,
+            rebuilt,
+            output,
+        );
     }
 }
 
@@ -540,12 +591,14 @@ fn predict_cached_single_impl<
     push: &Nnedi3PredictPush,
     qual_spec: u32,
     use_queue: u32,
+    output_mode: u32,
     input: &[f32],
     filters: &[Vec4],
     biases: &[Vec4],
     queue: &[u32],
     counter: &[u32],
     rebuilt: &mut [f32],
+    output: &mut [f32],
 ) {
     let count = total_predicted_count(use_queue, push, counter);
     if count == 0 {
@@ -616,9 +669,16 @@ fn predict_cached_single_impl<
     }
 
     let value = combine_quals(stats, qual_spec, pred_q0, pred_q1);
-    unsafe {
-        *rebuilt.index_unchecked_mut(sample_pos as usize) = value;
-    }
+    store_predicted_sample(
+        use_queue,
+        output_mode,
+        sample_pos,
+        value,
+        push,
+        input,
+        rebuilt,
+        output,
+    );
 }
 
 #[inline(always)]
@@ -681,12 +741,14 @@ fn predict_streamed_impl<const XDIM: u32, const YDIM: u32, const TAPS: u32>(
     push: &Nnedi3PredictPush,
     qual_spec: u32,
     use_queue: u32,
+    output_mode: u32,
     input: &[f32],
     filters: &[Vec4],
     biases: &[Vec4],
     queue: &[u32],
     counter: &[u32],
     rebuilt: &mut [f32],
+    output: &mut [f32],
 ) {
     let count = total_predicted_count(use_queue, push, counter);
     if count == 0 {
@@ -836,9 +898,16 @@ fn predict_streamed_impl<const XDIM: u32, const YDIM: u32, const TAPS: u32>(
     }
 
     let value = combine_quals(stats, qual_spec, pred_q0, pred_q1);
-    unsafe {
-        *rebuilt.index_unchecked_mut(sample_pos as usize) = value;
-    }
+    store_predicted_sample(
+        use_queue,
+        output_mode,
+        sample_pos,
+        value,
+        push,
+        input,
+        rebuilt,
+        output,
+    );
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -849,15 +918,29 @@ pub fn nnedi3_predict_8x6_kernel(
     #[spirv(push_constant)] push: &Nnedi3PredictPush,
     #[spirv(spec_constant(id = 0, default = 1))] qual_spec: u32,
     #[spirv(spec_constant(id = 1, default = 1))] use_queue: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] filters: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] biases: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] output: &mut [f32],
 ) {
     predict_cached_pair_impl::<8, 6, 24, 48>(
-        wg_id, lid, push, qual_spec, use_queue, input, filters, biases, queue, counter, rebuilt,
+        wg_id,
+        lid,
+        push,
+        qual_spec,
+        use_queue,
+        output_mode,
+        input,
+        filters,
+        biases,
+        queue,
+        counter,
+        rebuilt,
+        output,
     );
 }
 
@@ -869,15 +952,29 @@ pub fn nnedi3_predict_16x6_kernel(
     #[spirv(push_constant)] push: &Nnedi3PredictPush,
     #[spirv(spec_constant(id = 0, default = 1))] qual_spec: u32,
     #[spirv(spec_constant(id = 1, default = 1))] use_queue: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] filters: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] biases: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] output: &mut [f32],
 ) {
     predict_cached_single_impl::<16, 6, 48, 96>(
-        wg_id, lid, push, qual_spec, use_queue, input, filters, biases, queue, counter, rebuilt,
+        wg_id,
+        lid,
+        push,
+        qual_spec,
+        use_queue,
+        output_mode,
+        input,
+        filters,
+        biases,
+        queue,
+        counter,
+        rebuilt,
+        output,
     );
 }
 
@@ -889,15 +986,29 @@ pub fn nnedi3_predict_32x6_kernel(
     #[spirv(push_constant)] push: &Nnedi3PredictPush,
     #[spirv(spec_constant(id = 0, default = 1))] qual_spec: u32,
     #[spirv(spec_constant(id = 1, default = 1))] use_queue: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] filters: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] biases: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] output: &mut [f32],
 ) {
     predict_streamed_impl::<32, 6, 192>(
-        wg_id, lid, push, qual_spec, use_queue, input, filters, biases, queue, counter, rebuilt,
+        wg_id,
+        lid,
+        push,
+        qual_spec,
+        use_queue,
+        output_mode,
+        input,
+        filters,
+        biases,
+        queue,
+        counter,
+        rebuilt,
+        output,
     );
 }
 
@@ -909,15 +1020,29 @@ pub fn nnedi3_predict_48x6_kernel(
     #[spirv(push_constant)] push: &Nnedi3PredictPush,
     #[spirv(spec_constant(id = 0, default = 1))] qual_spec: u32,
     #[spirv(spec_constant(id = 1, default = 1))] use_queue: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] filters: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] biases: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] output: &mut [f32],
 ) {
     predict_streamed_impl::<48, 6, 288>(
-        wg_id, lid, push, qual_spec, use_queue, input, filters, biases, queue, counter, rebuilt,
+        wg_id,
+        lid,
+        push,
+        qual_spec,
+        use_queue,
+        output_mode,
+        input,
+        filters,
+        biases,
+        queue,
+        counter,
+        rebuilt,
+        output,
     );
 }
 
@@ -929,15 +1054,29 @@ pub fn nnedi3_predict_8x4_kernel(
     #[spirv(push_constant)] push: &Nnedi3PredictPush,
     #[spirv(spec_constant(id = 0, default = 1))] qual_spec: u32,
     #[spirv(spec_constant(id = 1, default = 1))] use_queue: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] filters: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] biases: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] output: &mut [f32],
 ) {
     predict_cached_pair_impl::<8, 4, 16, 32>(
-        wg_id, lid, push, qual_spec, use_queue, input, filters, biases, queue, counter, rebuilt,
+        wg_id,
+        lid,
+        push,
+        qual_spec,
+        use_queue,
+        output_mode,
+        input,
+        filters,
+        biases,
+        queue,
+        counter,
+        rebuilt,
+        output,
     );
 }
 
@@ -949,15 +1088,29 @@ pub fn nnedi3_predict_16x4_kernel(
     #[spirv(push_constant)] push: &Nnedi3PredictPush,
     #[spirv(spec_constant(id = 0, default = 1))] qual_spec: u32,
     #[spirv(spec_constant(id = 1, default = 1))] use_queue: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] filters: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] biases: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] output: &mut [f32],
 ) {
     predict_cached_pair_impl::<16, 4, 32, 64>(
-        wg_id, lid, push, qual_spec, use_queue, input, filters, biases, queue, counter, rebuilt,
+        wg_id,
+        lid,
+        push,
+        qual_spec,
+        use_queue,
+        output_mode,
+        input,
+        filters,
+        biases,
+        queue,
+        counter,
+        rebuilt,
+        output,
     );
 }
 
@@ -969,14 +1122,28 @@ pub fn nnedi3_predict_32x4_kernel(
     #[spirv(push_constant)] push: &Nnedi3PredictPush,
     #[spirv(spec_constant(id = 0, default = 1))] qual_spec: u32,
     #[spirv(spec_constant(id = 1, default = 1))] use_queue: u32,
+    #[spirv(spec_constant(id = 2, default = 0))] output_mode: u32,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] input: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] filters: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] biases: &[Vec4],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &[u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] rebuilt: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 6)] output: &mut [f32],
 ) {
     predict_cached_single_impl::<32, 4, 64, 128>(
-        wg_id, lid, push, qual_spec, use_queue, input, filters, biases, queue, counter, rebuilt,
+        wg_id,
+        lid,
+        push,
+        qual_spec,
+        use_queue,
+        output_mode,
+        input,
+        filters,
+        biases,
+        queue,
+        counter,
+        rebuilt,
+        output,
     );
 }

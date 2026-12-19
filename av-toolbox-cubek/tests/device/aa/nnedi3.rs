@@ -613,3 +613,180 @@ fn pscrn_zero_produces_exact_reference_without_prescreen_queue() {
 
     summary.assert_rates("pscrn_zero_without_queue");
 }
+
+#[test]
+fn fused_field_overwrites_sentinel_output_and_rebuilt() {
+    let backend = backend();
+    let client = backend.client();
+    let mut summary = Nnedi3MatchSummary::default();
+    let width = 65u32;
+    let height = 18u32;
+    let bits = 10u32;
+    let samples = (width * height) as usize;
+    let nan_plane = vec![f32::NAN; samples];
+
+    for pscrn in [0u32, 1, 2, 4] {
+        let arguments = Nnedi3Arguments {
+            nsize: if pscrn == 0 { 4 } else { 0 },
+            nns: 0,
+            qual: if pscrn % 2 == 0 { 2 } else { 1 },
+            etype: 0,
+            pscrn,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0x1300 + u64::from(pscrn));
+        let weights = Nnedi3Weights::upload(client, &prepared).expect("NNEDI3 weights should upload");
+        let input = make_overshoot_plane(width, height, bits);
+
+        for offset in 0..=1 {
+            for clamp in [Nnedi3Clamp::Peak, Nnedi3Clamp::StoreLimit] {
+                let reference = reference_nnedi3_field(&input, width, height, offset, &prepared, clamp);
+                let input_buf = upload_f32(client, &input);
+                let output_buf = upload_f32(client, &nan_plane);
+                let sizes = nnedi3_scratch(width, height, false);
+                let rebuilt_buf = upload_f32(client, &vec![f32::NAN; sizes.rebuilt / size_of::<f32>()]);
+                let queue_buf = empty(client, sizes.queue);
+                let counter_buf = empty(client, sizes.counter);
+
+                let input_plane = plane(&input_buf, width, height);
+                let output_plane = plane(&output_buf, width, height);
+                let scratch = Nnedi3Scratch {
+                    rebuilt: &rebuilt_buf,
+                    queue: &queue_buf,
+                    counter: &counter_buf,
+                };
+
+                nnedi3_field(
+                    client,
+                    input_plane,
+                    output_plane,
+                    scratch,
+                    offset,
+                    &weights,
+                    clamp,
+                )
+                .expect("nnedi3_field should succeed");
+
+                let found_rebuilt = read_f32(client, &rebuilt_buf);
+                let found_output = read_f32(client, &output_buf);
+                let label = format!("fused_field pscrn={pscrn} offset={offset} clamp={clamp:?}");
+                let case_summary =
+                    assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+                summary.accumulate(case_summary);
+            }
+        }
+    }
+
+    summary.assert_rates("fused_field_sentinel");
+}
+
+#[test]
+fn fused_fields_overshoot_clamps_without_writing_rebuilt() {
+    let backend = backend();
+    let client = backend.client();
+    let mut summary = Nnedi3MatchSummary::default();
+    let width = 65u32;
+    let height = 24u32;
+    let bits = 10u32;
+    let samples = (width * height) as usize;
+    let nan_plane = vec![f32::NAN; samples];
+    let sentinel = 12345.0f32;
+
+    for pscrn in [0u32, 1, 2, 4] {
+        let arguments = Nnedi3Arguments {
+            nsize: if pscrn == 0 { 4 } else { 0 },
+            nns: 1,
+            qual: 2,
+            etype: 0,
+            pscrn,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0x1400 + u64::from(pscrn));
+        let weights = Nnedi3Weights::upload(client, &prepared).expect("NNEDI3 weights should upload");
+        let input = make_overshoot_plane(width, height, bits);
+        let reference = reference_nnedi3_fields(&input, width, height, &prepared);
+
+        let input_buf = upload_f32(client, &input);
+        let output_buf = upload_f32(client, &nan_plane);
+        let sizes = nnedi3_scratch(width, height, true);
+        let rebuilt_len = sizes.rebuilt / size_of::<f32>();
+        let rebuilt_buf = upload_f32(client, &vec![sentinel; rebuilt_len]);
+        let queue_buf = empty(client, sizes.queue);
+        let counter_buf = empty(client, sizes.counter);
+
+        let input_plane = plane(&input_buf, width, height);
+        let output_plane = plane(&output_buf, width, height);
+        let scratch = Nnedi3Scratch {
+            rebuilt: &rebuilt_buf,
+            queue: &queue_buf,
+            counter: &counter_buf,
+        };
+
+        nnedi3_fields(client, input_plane, output_plane, scratch, &weights)
+            .expect("nnedi3_fields should succeed");
+
+        let found_output = read_f32(client, &output_buf);
+        let peak = prepared.peak();
+        for &sample in &found_output {
+            assert!(
+                (0.0..=peak).contains(&sample),
+                "merged sample {sample} exceeded 0..={peak} for pscrn={pscrn}"
+            );
+        }
+
+        let untouched_rebuilt = read_f32(client, &rebuilt_buf);
+        assert!(
+            untouched_rebuilt
+                .iter()
+                .all(|&value| value.to_bits() == sentinel.to_bits()),
+            "nnedi3_fields must not write rebuilt scratch for pscrn={pscrn}"
+        );
+
+        let label = format!("fused_fields_overshoot pscrn={pscrn}");
+        let case_summary = assert_nnedi3_merge_matches(&found_output, &reference, width, &label);
+        summary.accumulate(case_summary);
+    }
+
+    summary.assert_rates("fused_fields_overshoot");
+}
+
+#[test]
+#[should_panic(expected = "distinct")]
+fn nnedi3_field_rejects_aliased_input_and_output() {
+    let backend = backend();
+    let client = backend.client();
+    let width = 16u32;
+    let height = 8u32;
+    let arguments = Nnedi3Arguments {
+        nsize: 4,
+        nns: 0,
+        qual: 1,
+        etype: 0,
+        pscrn: 2,
+    };
+    let prepared = PreparedNnedi3Weights::synthetic(&arguments, 8, 0x1500);
+    let weights = Nnedi3Weights::upload(client, &prepared).expect("NNEDI3 weights should upload");
+
+    let input = make_test_plane(width, height, 8, 0x1501);
+    let shared_buf = upload_f32(client, &input);
+    let sizes = nnedi3_scratch(width, height, false);
+    let rebuilt_buf = empty(client, sizes.rebuilt);
+    let queue_buf = empty(client, sizes.queue);
+    let counter_buf = empty(client, sizes.counter);
+
+    let input_plane = plane(&shared_buf, width, height);
+    let output_plane = plane(&shared_buf, width, height);
+    let scratch = Nnedi3Scratch {
+        rebuilt: &rebuilt_buf,
+        queue: &queue_buf,
+        counter: &counter_buf,
+    };
+
+    let _ = nnedi3_field(
+        client,
+        input_plane,
+        output_plane,
+        scratch,
+        0,
+        &weights,
+        Nnedi3Clamp::Peak,
+    );
+}

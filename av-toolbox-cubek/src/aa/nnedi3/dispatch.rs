@@ -4,10 +4,8 @@ use bytemuck::{Pod, Zeroable};
 use super::weights::Nnedi3Weights;
 use crate::DevicePlane;
 use crate::dispatch::{launch_groups, launch_indirect, row_stride_1d};
-use crate::plane::{assert_holds, assert_plane};
+use crate::plane::{are_distinct, assert_holds, assert_plane};
 use crate::shaders::aa::{
-    NNEDI3_ASSEMBLE_KERNEL,
-    NNEDI3_MERGE_KERNEL,
     NNEDI3_PREDICT_8X4_KERNEL,
     NNEDI3_PREDICT_8X6_KERNEL,
     NNEDI3_PREDICT_16X4_KERNEL,
@@ -19,6 +17,9 @@ use crate::shaders::aa::{
     NNEDI3_PRESCREEN_NEW_KERNEL,
     NNEDI3_PRESCREEN_OLD_KERNEL,
 };
+
+const OUTPUT_FIELD: u32 = 0;
+const OUTPUT_MERGE: u32 = 1;
 
 /// Upper clamp bound applied to rebuilt samples in a single-parity NNEDI3 field pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,8 @@ struct Nnedi3PrescreenPush {
     total_units: u32,
     row_stride: u32,
     pixels_per_wg: u32,
+    clamp_limit: f32,
+    peak: f32,
 }
 
 #[repr(C)]
@@ -73,6 +76,15 @@ struct Nnedi3PredictPush {
     first_rebuilt: u32,
     row_step: u32,
     total_items: u32,
+    clamp_limit: f32,
+    peak: f32,
+}
+
+#[derive(Copy, Clone)]
+struct FusedOutput {
+    mode: u32,
+    clamp_limit: f32,
+    peak: f32,
 }
 
 fn predict_kernel_for_nsize(nsize: u32) -> (&'static KernelEntry, u32) {
@@ -88,25 +100,6 @@ fn predict_kernel_for_nsize(nsize: u32) -> (&'static KernelEntry, u32) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct Nnedi3AssemblePush {
-    samples: u32,
-    row_stride: u32,
-    width: u32,
-    offset: u32,
-    clamp_limit: f32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct Nnedi3MergePush {
-    samples: u32,
-    row_stride: u32,
-    store_limit: f32,
-    peak: f32,
-}
-
 /// Computes the scratch buffer sizes needed for an NNEDI3 pass on a `width` by `height` plane.
 pub fn nnedi3_scratch(width: u32, height: u32, both_parities: bool) -> Nnedi3ScratchSizes {
     let samples = (width as usize) * (height as usize);
@@ -115,9 +108,14 @@ pub fn nnedi3_scratch(width: u32, height: u32, both_parities: bool) -> Nnedi3Scr
     } else {
         (width as usize) * ((height / 2) as usize)
     };
+    let rebuilt = if both_parities {
+        size_of::<f32>()
+    } else {
+        samples.max(1) * size_of::<f32>()
+    };
 
     Nnedi3ScratchSizes {
-        rebuilt: samples.max(1) * size_of::<f32>(),
+        rebuilt,
         queue: max_items.max(1) * size_of::<u32>(),
         counter: 4 * size_of::<u32>(),
     }
@@ -157,6 +155,10 @@ fn check_planes_and_scratch(
 
     assert_plane(input, width, height, "input");
     assert_plane(output, width, height, "output");
+    assert!(
+        are_distinct(&[input.range(), output.range()]),
+        "NNEDI3 input and output planes must be distinct"
+    );
 
     let sizes = nnedi3_scratch(width, height, both_parities);
     assert_holds(scratch.rebuilt.whole(), sizes.rebuilt, "rebuilt scratch");
@@ -166,13 +168,16 @@ fn check_planes_and_scratch(
     (width, height)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn run_prescreen_and_predict(
     client: &GpuClient,
     input: DevicePlane<'_>,
+    output: DevicePlane<'_>,
     scratch: &Nnedi3Scratch<'_>,
     weights: &Nnedi3Weights,
     first_rebuilt: u32,
     row_step: u32,
+    fused: FusedOutput,
 ) -> Result<(), GpuError> {
     let width = input.width();
     let height = input.height();
@@ -197,8 +202,10 @@ fn run_prescreen_and_predict(
             first_rebuilt,
             row_step,
             total_items: max_items as u32,
+            clamp_limit: fused.clamp_limit,
+            peak: fused.peak,
         };
-        let predict_spec = [weights.arguments().qual, 0];
+        let predict_spec = [weights.arguments().qual, 0, fused.mode];
         let dummy = client.dummy_buffer().whole();
         let predict_bindings = [
             input.range(),
@@ -207,6 +214,7 @@ fn run_prescreen_and_predict(
             dummy,
             dummy,
             scratch.rebuilt.whole(),
+            output.range(),
         ];
 
         return launch_groups(
@@ -226,12 +234,14 @@ fn run_prescreen_and_predict(
     let prescreener = weights
         .prescreener()
         .expect("prescreener buffer must be uploaded when pscrn != 0");
+    let prescreen_spec = [fused.mode];
     let bindings = [
         input.range(),
         prescreener.whole(),
         scratch.rebuilt.whole(),
         scratch.queue.whole(),
         scratch.counter.whole(),
+        output.range(),
     ];
 
     if pscrn == 1 {
@@ -245,11 +255,13 @@ fn run_prescreen_and_predict(
             total_units: max_items as u32,
             row_stride,
             pixels_per_wg: prescreen_pixels_per_wg,
+            clamp_limit: fused.clamp_limit,
+            peak: fused.peak,
         };
         launch_groups(
             client,
             &NNEDI3_PRESCREEN_OLD_KERNEL,
-            &[],
+            &prescreen_spec,
             &push,
             &bindings,
             groups,
@@ -267,11 +279,13 @@ fn run_prescreen_and_predict(
             total_units: total_units as u32,
             row_stride,
             pixels_per_wg: prescreen_pixels_per_wg,
+            clamp_limit: fused.clamp_limit,
+            peak: fused.peak,
         };
         launch_groups(
             client,
             &NNEDI3_PRESCREEN_NEW_KERNEL,
-            &[],
+            &prescreen_spec,
             &push,
             &bindings,
             groups,
@@ -302,8 +316,10 @@ fn run_prescreen_and_predict(
         first_rebuilt,
         row_step,
         total_items: max_items as u32,
+        clamp_limit: fused.clamp_limit,
+        peak: fused.peak,
     };
-    let predict_spec = [weights.arguments().qual, 1];
+    let predict_spec = [weights.arguments().qual, 1, fused.mode];
     let predict_bindings = [
         input.range(),
         weights.filters().whole(),
@@ -311,6 +327,7 @@ fn run_prescreen_and_predict(
         scratch.queue.whole(),
         scratch.counter.whole(),
         scratch.rebuilt.whole(),
+        output.range(),
     ];
 
     launch_indirect(
@@ -338,27 +355,18 @@ pub fn nnedi3_field(
 ) -> Result<(), GpuError> {
     assert!(offset <= 1, "NNEDI3 field offset must be 0 or 1, not {offset}");
 
-    let (width, _) = check_planes_and_scratch(&input, &output, &scratch, false);
-    run_prescreen_and_predict(client, input, &scratch, weights, 1 - offset, 2)?;
-
-    let samples = input.samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let workgroup_x = NNEDI3_ASSEMBLE_KERNEL.workgroup[0];
-    let (groups, row_stride) = row_stride_1d(samples, workgroup_x, max_workgroups);
+    check_planes_and_scratch(&input, &output, &scratch, false);
     let clamp_limit = match clamp {
         Nnedi3Clamp::Peak => weights.peak(),
         Nnedi3Clamp::StoreLimit => weights.store_limit(),
     };
-    let push = Nnedi3AssemblePush {
-        samples: samples as u32,
-        row_stride,
-        width,
-        offset,
+    let fused = FusedOutput {
+        mode: OUTPUT_FIELD,
         clamp_limit,
+        peak: weights.peak(),
     };
-    let bindings = [input.range(), scratch.rebuilt.whole(), output.range()];
 
-    launch_groups(client, &NNEDI3_ASSEMBLE_KERNEL, &[], &push, &bindings, groups)
+    run_prescreen_and_predict(client, input, output, &scratch, weights, 1 - offset, 2, fused)
 }
 
 /// Runs both NNEDI3 parities in one pass and merges kept and rebuilt rows with `0..=peak` clamping.
@@ -370,21 +378,13 @@ pub fn nnedi3_fields(
     weights: &Nnedi3Weights,
 ) -> Result<(), GpuError> {
     check_planes_and_scratch(&input, &output, &scratch, true);
-    run_prescreen_and_predict(client, input, &scratch, weights, 0, 1)?;
-
-    let samples = input.samples();
-    let max_workgroups = client.properties().max_workgroups;
-    let workgroup_x = NNEDI3_MERGE_KERNEL.workgroup[0];
-    let (groups, row_stride) = row_stride_1d(samples, workgroup_x, max_workgroups);
-    let push = Nnedi3MergePush {
-        samples: samples as u32,
-        row_stride,
-        store_limit: weights.store_limit(),
+    let fused = FusedOutput {
+        mode: OUTPUT_MERGE,
+        clamp_limit: weights.store_limit(),
         peak: weights.peak(),
     };
-    let bindings = [input.range(), scratch.rebuilt.whole(), output.range()];
 
-    launch_groups(client, &NNEDI3_MERGE_KERNEL, &[], &push, &bindings, groups)
+    run_prescreen_and_predict(client, input, output, &scratch, weights, 0, 1, fused)
 }
 
 #[cfg(test)]
@@ -392,9 +392,16 @@ mod tests {
     use super::{indirect_dispatch_plan, nnedi3_scratch};
 
     #[test]
-    fn nnedi3_scratch_allocates_four_u32_counter_words() {
-        let sizes = nnedi3_scratch(64, 32, false);
-        assert_eq!(sizes.counter, 4 * size_of::<u32>());
+    fn nnedi3_scratch_sizes_match_single_and_dual_parity_contracts() {
+        let single = nnedi3_scratch(64, 32, false);
+        assert_eq!(single.rebuilt, 64 * 32 * size_of::<f32>());
+        assert_eq!(single.queue, 64 * 16 * size_of::<u32>());
+        assert_eq!(single.counter, 4 * size_of::<u32>());
+
+        let dual = nnedi3_scratch(64, 32, true);
+        assert_eq!(dual.rebuilt, size_of::<f32>());
+        assert_eq!(dual.queue, 64 * 32 * size_of::<u32>());
+        assert_eq!(dual.counter, 4 * size_of::<u32>());
     }
 
     #[test]
