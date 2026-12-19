@@ -1,0 +1,7 @@
+identifier = "nnedi3"
+files = ["nnedi3_weights.bin"]
+
+[[sources]]
+name = "nnedi3_weights.bin"
+url = "https://raw.githubusercontent.com/sekrit-twc/znedi3/e2016a0ca8cc438ec3e5d0cccafc565092d1a3a5/nnedi3_weights.bin"
+sha256 = "27f382430435bb7613deb1c52f3c79c300c9869812cfe29079432a9c82251d42"

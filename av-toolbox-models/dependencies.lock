@@ -7,3 +7,6 @@
 [dpir]
 "drunet_deblock_color.bin" = "8bd846a2837f3da4d082fd1d8dc4d68bfe7b765ae383cfac2d0a55c812ac218a"
 "drunet_deblock_gray.bin" = "05607abbe6d74dd3b8b4a8123329207c1aca89ca7ea00f396d78869db99c0419"
+
+[nnedi3]
+"nnedi3_weights.bin" = "27f382430435bb7613deb1c52f3c79c300c9869812cfe29079432a9c82251d42"

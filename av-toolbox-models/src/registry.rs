@@ -135,6 +135,19 @@ mod tests {
     }
 
     #[test]
+    fn the_embedded_lock_lists_nnedi3() {
+        let pack = registry().pack("nnedi3").expect("nnedi3 is in the lock");
+        let file = pack
+            .file("nnedi3_weights.bin")
+            .expect("nnedi3_weights.bin is listed");
+
+        assert_eq!(
+            file.sha256,
+            "27f382430435bb7613deb1c52f3c79c300c9869812cfe29079432a9c82251d42"
+        );
+    }
+
+    #[test]
     fn a_lock_parses_in_file_order() {
         let first = "a".repeat(64);
         let second = "b".repeat(64);

@@ -232,4 +232,19 @@ mod tests {
         assert!(builtin("artcnn", "ArtCNN_R16F96.bin").is_none());
         assert!(builtin("other", "ArtCNN_R8F64.bin").is_none());
     }
+
+    #[test]
+    fn nnedi3_is_not_built_in_and_missing_lookup_names_pull() {
+        assert!(builtin("nnedi3", "nnedi3_weights.bin").is_none());
+
+        let root = tempfile::tempdir().expect("a temp dir");
+        let store = store_in(&root, "v0.1.0");
+        let error = store
+            .find("nnedi3", "nnedi3_weights.bin")
+            .expect_err("not installed");
+
+        let message = error.to_string();
+        assert!(message.contains("nnedi3_weights.bin"), "{message}");
+        assert!(message.contains("`av-toolbox pull nnedi3`"), "{message}");
+    }
 }
