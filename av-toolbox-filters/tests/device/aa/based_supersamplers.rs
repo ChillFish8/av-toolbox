@@ -1,4 +1,5 @@
 use av_toolbox_cubek::DevicePlane;
+use av_toolbox_cubek::aa::{NNEDI3_PACK, NNEDI3_WEIGHTS_FILE, Nnedi3Arguments, PreparedNnedi3Weights};
 use av_toolbox_cubek::testing::{
     BasedFinish,
     BasedParameters,
@@ -12,9 +13,11 @@ use av_toolbox_cubek::testing::{
     reference_based_finish,
     reference_based_mask,
     reference_eedi3_supersample,
+    reference_nnedi3_supersample,
 };
 use av_toolbox_filters::testing::{BasedPlanes, EdgePlanes, based_stages};
 use av_toolbox_gpu::{BuildContext, BuildTask, GpuBuffer, SampleFormat};
+use av_toolbox_models::Store;
 use serde_json::json;
 
 use super::{grey, largest_vertical_step, noisy_diagonals, one_sample_diagonal, yuv420};
@@ -375,4 +378,256 @@ fn explicit_artcnn_supersampler_matches_top_level_artcnn() {
         width,
         "explicit artcnn supersampler matches top-level artcnn",
     );
+}
+
+fn installed_nnedi3_weights() -> Option<Vec<u8>> {
+    let store = Store::from_environment();
+    let found = store.find(NNEDI3_PACK, NNEDI3_WEIGHTS_FILE);
+
+    match found {
+        Ok(located) => {
+            let bytes = located.read().expect("the NNEDI3 weights read");
+            Some(bytes.into_owned())
+        },
+        Err(missing) => {
+            println!(
+                "{NNEDI3_WEIGHTS_FILE} is not installed, so the NNEDI3 based test is not run: {missing}"
+            );
+            None
+        },
+    }
+}
+
+fn assert_nnedi3_supersample_matches(
+    weight_bytes: &[u8],
+    luma: &[u16],
+    width: u32,
+    height: u32,
+    bits: u32,
+    label: &str,
+) {
+    let args = json!({
+        "supersampler": { "kind": "nnedi3" },
+    });
+    let found = run_eedi3_chain(luma, width, height, bits, args, true);
+    let luma_f32 = widened(luma);
+    let nnedi3_args = Nnedi3Arguments::default();
+    let prepared = PreparedNnedi3Weights::parse_and_prepare(weight_bytes, &nnedi3_args, bits)
+        .expect("weights should parse");
+    let expected_ss = reference_nnedi3_supersample(&luma_f32, width, height, &prepared);
+
+    let differing = found
+        .supersampled
+        .iter()
+        .zip(&expected_ss)
+        .filter(|(device, reference)| device != reference)
+        .count();
+    let total = expected_ss.len();
+    assert!(
+        differing * 1000 <= total,
+        "{label} supersampled: {differing} of {total} samples differed (> 0.1%)"
+    );
+
+    let parameters = BasedParameters {
+        bits,
+        direction: Direction::Both,
+        halving: HalvingGrid::FieldDoubled,
+        ..BasedParameters::default()
+    };
+    let peak = peak_of(bits);
+    let tolerance = code_tolerance(bits);
+    let expected_mask = reference_based_mask(&luma_f32, width, height, &parameters);
+    let mask_label = format!("{label} mask");
+    assert_plane_within(&found.mask, &expected_mask, tolerance, width, &mask_label);
+
+    let finish = BasedFinish {
+        luma: &luma_f32,
+        supersampled: &found.supersampled,
+        antialiased: &found.antialiased,
+        mask: Some((&found.mask, peak)),
+    };
+    let expected_merged = reference_based_finish(&finish, width, height, &parameters);
+    let merged_label = format!("{label} merged");
+    assert_plane_within(&found.merged, &expected_merged, tolerance, width, &merged_label);
+}
+
+#[test]
+fn nnedi3_supersample_stage_matches_cpu_reference() {
+    let Some(weight_bytes) = installed_nnedi3_weights() else {
+        return;
+    };
+
+    let synthetic_even = noisy_diagonals(64, 48, 2, 40, 200, 12);
+    assert_nnedi3_supersample_matches(&weight_bytes, &synthetic_even, 64, 48, 8, "synthetic 64x48 8-bit");
+
+    let synthetic_odd = noisy_diagonals(45, 37, 2, 160, 800, 40);
+    assert_nnedi3_supersample_matches(
+        &weight_bytes,
+        &synthetic_odd,
+        45,
+        37,
+        10,
+        "synthetic 45x37 10-bit",
+    );
+
+    let fence_8 = fixture_crop(64, 48, 8);
+    assert_nnedi3_supersample_matches(&weight_bytes, &fence_8, 64, 48, 8, "fence 64x48 8-bit");
+
+    let fence_10 = fixture_crop(45, 37, 10);
+    assert_nnedi3_supersample_matches(&weight_bytes, &fence_10, 45, 37, 10, "fence 45x37 10-bit");
+}
+
+fn run_unmasked_nnedi3_based(luma: &[u16], width: u32, height: u32) -> Vec<f32> {
+    let format = grey(width, height, SampleFormat::U8);
+    let planes = encoded(&format, &[luma.to_vec()]);
+    let args = json!({
+        "supersampler": { "kind": "nnedi3" },
+        "pscale": 1.0,
+        "postfilter": false,
+        "edge_mask": false,
+    });
+    let mut output = run_into_codes(STAGE, format, args, &planes, 8);
+
+    output.remove(0)
+}
+
+#[test]
+fn nnedi3_supersample_keeps_horizontal_and_vertical_step_edges_centered() {
+    let Some(_weight_bytes) = installed_nnedi3_weights() else {
+        return;
+    };
+
+    let width = 64u32;
+    let height = 48u32;
+    let mid_x = width / 2;
+    let mid_y = height / 2;
+    let mid_row = (mid_y * width) as usize;
+
+    let vertical_step: Vec<u16> = (0..width * height)
+        .map(|index| if index % width >= mid_x { 200 } else { 40 })
+        .collect();
+    let out_vertical = run_unmasked_nnedi3_based(&vertical_step, width, height);
+    let left_of_edge = f64::from(out_vertical[mid_row + mid_x as usize - 1]);
+    let right_of_edge = f64::from(out_vertical[mid_row + mid_x as usize]);
+    let v_cross = f64::from(mid_x - 1) + (120.0 - left_of_edge) / (right_of_edge - left_of_edge);
+    let expected_v_cross = f64::from(mid_x) - 0.5;
+    assert!(
+        (v_cross - expected_v_cross).abs() < 0.02,
+        "vertical step edge shifted: expected {expected_v_cross}, got {v_cross} (left={left_of_edge}, right={right_of_edge})"
+    );
+
+    let horizontal_step: Vec<u16> = (0..width * height)
+        .map(|index| if index / width >= mid_y { 200 } else { 40 })
+        .collect();
+    let out_horizontal = run_unmasked_nnedi3_based(&horizontal_step, width, height);
+    let above_edge = f64::from(out_horizontal[(mid_y as usize - 1) * width as usize + mid_x as usize]);
+    let below_edge = f64::from(out_horizontal[mid_y as usize * width as usize + mid_x as usize]);
+    let h_cross = f64::from(mid_y - 1) + (120.0 - above_edge) / (below_edge - above_edge);
+    let expected_h_cross = f64::from(mid_y) - 0.5;
+    assert!(
+        (h_cross - expected_h_cross).abs() < 0.02,
+        "horizontal step edge shifted: expected {expected_h_cross}, got {h_cross} (above={above_edge}, below={below_edge})"
+    );
+
+    let vertical_line: Vec<u16> = (0..width * height)
+        .map(|index| if index % width == mid_x { 200 } else { 40 })
+        .collect();
+    let out_line = run_unmasked_nnedi3_based(&vertical_line, width, height);
+    let mut weight_sum = 0.0f64;
+    let mut weighted_position = 0.0f64;
+    for column in (mid_x - 8)..=(mid_x + 8) {
+        let excess = f64::from(out_line[mid_row + column as usize] - 40.0);
+        weight_sum += excess;
+        weighted_position += f64::from(column) * excess;
+    }
+    let center = weighted_position / weight_sum;
+    assert!(
+        (center - f64::from(mid_x)).abs() < 0.02,
+        "vertical line center drifted: expected {mid_x}, got {center}"
+    );
+
+    let horizontal_line: Vec<u16> = (0..width * height)
+        .map(|index| if index / width == mid_y { 200 } else { 40 })
+        .collect();
+    let out_hline = run_unmasked_nnedi3_based(&horizontal_line, width, height);
+    let mut row_weight_sum = 0.0f64;
+    let mut row_weighted_position = 0.0f64;
+    for row in (mid_y - 8)..=(mid_y + 8) {
+        let excess = f64::from(out_hline[(row * width + mid_x) as usize] - 40.0);
+        row_weight_sum += excess;
+        row_weighted_position += f64::from(row) * excess;
+    }
+    let row_center = row_weighted_position / row_weight_sum;
+    assert!(
+        (row_center - f64::from(mid_y)).abs() < 0.02,
+        "horizontal line center drifted: expected {mid_y}, got {row_center}"
+    );
+}
+
+#[test]
+fn nnedi3_zastin_aa_end_to_end_on_8_bit_and_10_bit() {
+    let Some(_weight_bytes) = installed_nnedi3_weights() else {
+        return;
+    };
+
+    let width = 64u32;
+    let height = 48u32;
+    let args = json!({
+        "mask_thr": 30,
+        "pscale": 1.0,
+        "postfilter": false,
+        "supersampler": { "kind": "nnedi3" },
+        "eedi3": { "alpha": 0.2 },
+    });
+
+    for sample in [SampleFormat::U8, ten_bit()] {
+        let bits = code_bits(sample);
+        let shift = bits - 8;
+        let luma_8 = one_sample_diagonal(width, height);
+        let luma: Vec<u16> = luma_8.iter().map(|value| value << shift).collect();
+        let chroma_len = ((width / 2) * (height / 2)) as usize;
+        let u_plane = vec![100u16 << shift; chroma_len];
+        let v_plane = vec![150u16 << shift; chroma_len];
+
+        let format = yuv420(width, height, sample);
+        let planes = encoded(&format, &[luma.clone(), u_plane.clone(), v_plane.clone()]);
+        let output = run_into_codes(STAGE, format, args.clone(), &planes, bits);
+
+        let expected_u = widened(&u_plane);
+        let expected_v = widened(&v_plane);
+        assert_same_plane(&output[1], &expected_u, width / 2, "chroma U unchanged");
+        assert_same_plane(&output[2], &expected_v, width / 2, "chroma V unchanged");
+
+        let input_step = largest_vertical_step(&luma, width);
+        let rounded_luma: Vec<u16> = output[0].iter().map(|value| value.round() as u16).collect();
+        let output_step = largest_vertical_step(&rounded_luma, width);
+        assert!(
+            output_step < input_step,
+            "{bits}-bit diagonal step did not soften: input={input_step}, output={output_step}"
+        );
+
+        let stages = run_eedi3_chain(&luma, width, height, bits, args.clone(), true);
+        let luma_f32 = widened(&luma);
+        let parameters = BasedParameters {
+            bits,
+            mask_thr: 30,
+            pscale: 1.0,
+            postfilter: false,
+            direction: Direction::Both,
+            halving: HalvingGrid::FieldDoubled,
+            ..BasedParameters::default()
+        };
+        let finish = BasedFinish {
+            luma: &luma_f32,
+            supersampled: &stages.supersampled,
+            antialiased: &stages.antialiased,
+            mask: Some((&stages.mask, peak_of(bits))),
+        };
+        let expected_merged = reference_based_finish(&finish, width, height, &parameters);
+        let tolerance = code_tolerance(bits);
+        let stage_label = format!("{bits}-bit zastin-aa stage vs filter");
+        let ref_label = format!("{bits}-bit zastin-aa vs reference finish");
+        assert_plane_within(&output[0], &stages.merged, tolerance, width, &stage_label);
+        assert_plane_within(&output[0], &expected_merged, tolerance, width, &ref_label);
+    }
 }

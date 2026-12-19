@@ -1,4 +1,7 @@
+use std::fs;
+
 use av_toolbox_core::{FilterDefinition, Parallelism, StageDefinition, StageError};
+use av_toolbox_cubek::aa::{NNEDI3_PACK, NNEDI3_WEIGHTS_FILE, Nnedi3Arguments};
 use av_toolbox_gpu::{
     Capabilities,
     ColourInfo,
@@ -16,10 +19,12 @@ use av_toolbox_gpu::{
 };
 use av_toolbox_models::Store;
 use serde_json::json;
+use tempfile::TempDir;
 
 use crate::aa::Based;
 use crate::aa::based::{BasedArgs, Eedi3Tuning, checked_frame_mask, planned};
 use crate::aa::direction::Direction;
+use crate::aa::nnedi3::Nnedi3Tuning;
 use crate::aa::supersampler::{Eedi3SupersamplerArgs, SupersamplerArgs, SupersamplerPlan};
 use crate::artcnn::ModelName;
 use crate::cnn::PrecisionName;
@@ -812,4 +817,173 @@ fn supersampler_eedi3_refuses_planes_too_large_to_index_on_either_axis() {
         "{swapped_message}"
     );
     assert!(swapped_message.ends_with("got 16384x32768"), "{swapped_message}");
+}
+
+fn store_with_nnedi3_weights() -> (TempDir, Store) {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let store = Store::new(root.path().to_path_buf(), "v0.1.0");
+    let pack_dir = store.pack_dir("v0.1.0", NNEDI3_PACK);
+    fs::create_dir_all(&pack_dir).expect("create pack dir");
+    let weights_path = pack_dir.join(NNEDI3_WEIGHTS_FILE);
+    fs::write(&weights_path, []).expect("write placeholder weights");
+
+    (root, store)
+}
+
+#[test]
+fn supersampler_nnedi3_defaults_and_overrides_parse() {
+    let parsed = args(json!({ "supersampler": { "kind": "nnedi3" } }));
+    let expected = Nnedi3Tuning {
+        nsize: 0,
+        nns: 4,
+        qual: 2,
+        etype: 0,
+        pscrn: 4,
+    };
+
+    assert_eq!(parsed.supersampler, Some(SupersamplerArgs::Nnedi3(expected)));
+
+    let custom = args(json!({
+        "supersampler": { "kind": "nnedi3", "nsize": 4, "nns": 2, "qual": 1 }
+    }));
+    let expected_custom = Nnedi3Tuning {
+        nsize: 4,
+        nns: 2,
+        qual: 1,
+        ..Nnedi3Tuning::default()
+    };
+
+    assert_eq!(
+        custom.supersampler,
+        Some(SupersamplerArgs::Nnedi3(expected_custom))
+    );
+
+    let (_root, store) = store_with_nnedi3_weights();
+    let capabilities = capabilities();
+    let frames = Some(StreamFormat::Frames(grey(16, 16)));
+    let plan = planned(&capabilities, &custom, &[frames, None], &store).expect("planned");
+
+    assert_eq!(
+        plan.supersampler,
+        SupersamplerPlan::Nnedi3(Nnedi3Arguments {
+            nsize: 4,
+            nns: 2,
+            qual: 1,
+            etype: 0,
+            pscrn: 4,
+        })
+    );
+}
+
+#[test]
+fn supersampler_nnedi3_conflicts_with_top_level_model_or_precision() {
+    let cases = [
+        (
+            json!({ "model": "r8f64", "supersampler": { "kind": "nnedi3" } }),
+            "model",
+        ),
+        (
+            json!({ "precision": "f32", "supersampler": { "kind": "nnedi3" } }),
+            "precision",
+        ),
+        (
+            json!({ "model": "r8f64", "precision": "f32", "supersampler": { "kind": "nnedi3" } }),
+            "model and precision",
+        ),
+    ];
+
+    for (value, field_name) in cases {
+        let message = refusal(value, grey(16, 16));
+
+        assert!(message.contains(STAGE), "{message}");
+        assert!(message.contains("supersampler"), "{message}");
+        assert!(message.contains(field_name), "{message}");
+    }
+}
+
+#[test]
+fn supersampler_nnedi3_out_of_range_arguments_and_unknown_fields_are_refused() {
+    let (_root, store) = store_with_nnedi3_weights();
+    let capabilities = capabilities();
+    let frames = Some(StreamFormat::Frames(grey(16, 16)));
+    let cases = [
+        (
+            json!({ "supersampler": { "kind": "nnedi3", "nsize": 7 } }),
+            "needs nsize between 0 and 6",
+            "got 7",
+        ),
+        (
+            json!({ "supersampler": { "kind": "nnedi3", "nns": 5 } }),
+            "needs nns between 0 and 4",
+            "got 5",
+        ),
+        (
+            json!({ "supersampler": { "kind": "nnedi3", "qual": 0 } }),
+            "needs qual between 1 and 2",
+            "got 0",
+        ),
+        (
+            json!({ "supersampler": { "kind": "nnedi3", "qual": 3 } }),
+            "needs qual between 1 and 2",
+            "got 3",
+        ),
+        (
+            json!({ "supersampler": { "kind": "nnedi3", "etype": 2 } }),
+            "needs etype between 0 and 1",
+            "got 2",
+        ),
+        (
+            json!({ "supersampler": { "kind": "nnedi3", "pscrn": 5 } }),
+            "needs pscrn between 0 and 4",
+            "got 5",
+        ),
+    ];
+
+    for (value, fragment, expected) in cases {
+        let parsed = args(value);
+        let error = planned(&capabilities, &parsed, &[frames, None], &store).expect_err("should be refused");
+        let message = error.to_string();
+
+        assert!(message.contains(STAGE), "{message}");
+        assert!(message.contains(fragment), "{message}");
+        assert!(message.ends_with(expected), "{message}");
+    }
+
+    let unknown_field = parse_error(json!({ "supersampler": { "kind": "nnedi3", "planes": ["y"] } }));
+    assert!(
+        unknown_field.contains("unknown field `planes`"),
+        "{unknown_field}"
+    );
+}
+
+#[test]
+fn supersampler_nnedi3_missing_weights_names_pull_command() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let path = root.path().to_path_buf();
+    let store = Store::new(path, "v0.1.0");
+    let capabilities = capabilities();
+    let parsed = args(json!({ "supersampler": { "kind": "nnedi3" } }));
+    let frames = Some(StreamFormat::Frames(grey(16, 16)));
+
+    let error = planned(&capabilities, &parsed, &[frames, None], &store).expect_err("missing NNEDI3 weights");
+    let message = error.to_string();
+
+    assert!(message.contains(STAGE), "{message}");
+    assert!(message.contains(NNEDI3_WEIGHTS_FILE), "{message}");
+    assert!(message.contains("av-toolbox pull nnedi3"), "{message}");
+}
+
+#[test]
+fn supersampler_nnedi3_plans_without_f16_or_artcnn_weights() {
+    let (_root, store) = store_with_nnedi3_weights();
+    let capabilities = capabilities_computing(&[ElementType::F32]);
+    let parsed = args(json!({ "supersampler": { "kind": "nnedi3" } }));
+
+    for input in [grey(2, 2), grey(16, 16)] {
+        let frames = Some(StreamFormat::Frames(input));
+        let plan = planned(&capabilities, &parsed, &[frames, None], &store).expect("planned");
+
+        assert_eq!(plan.input, input);
+        assert!(matches!(plan.supersampler, SupersamplerPlan::Nnedi3(_)));
+    }
 }

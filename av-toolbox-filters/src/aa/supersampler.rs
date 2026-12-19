@@ -1,6 +1,14 @@
 use av_toolbox_core::StageError;
 use av_toolbox_cubek::DevicePlane;
-use av_toolbox_cubek::aa::{Eedi3Arguments, Eedi3DeviceClips, Eedi3Settings, scatter_even_rows, transpose};
+use av_toolbox_cubek::aa::{
+    Eedi3Arguments,
+    Eedi3DeviceClips,
+    Eedi3Settings,
+    Nnedi3Arguments,
+    Nnedi3Weights,
+    scatter_even_rows,
+    transpose,
+};
 use av_toolbox_gpu::{BuildContext, Capabilities, FrameContext, GpuClient, GpuError};
 use av_toolbox_models::Store;
 use schemars::JsonSchema;
@@ -20,6 +28,13 @@ use super::eedi3::{
     default_vthresh,
     indexable,
     thresholds_for,
+};
+use super::nnedi3::{
+    Nnedi3FieldPass,
+    Nnedi3Tuning,
+    checked_nnedi3_tuning,
+    load_nnedi3_weights,
+    locate_nnedi3,
 };
 use crate::artcnn::{ModelName, Supersampler, locate};
 use crate::cnn::{PrecisionName, checked_precision};
@@ -44,6 +59,8 @@ pub(crate) enum SupersamplerArgs {
     },
     /// Doubles luma with EEDI3.
     Eedi3(Eedi3SupersamplerArgs),
+    /// Doubles luma with NNEDI3.
+    Nnedi3(Nnedi3Tuning),
 }
 
 /// EEDI3's settings when used as `aa/based`'s supersampler.
@@ -118,6 +135,7 @@ pub(crate) enum SupersamplerPlan {
         precision: PrecisionName,
     },
     Eedi3(Eedi3Arguments),
+    Nnedi3(Nnedi3Arguments),
 }
 
 fn conflicting_supersampler(stage: &str, fields: &str) -> StageError {
@@ -143,6 +161,13 @@ fn eedi3_supersample_too_large(stage: &str, mdis: u32, width: u32, height: u32) 
         "{stage} needs a luma plane small enough for EEDI3 supersampling with mdis {mdis}, got \
          {width}x{height}"
     );
+
+    StageError::msg(message)
+}
+
+fn nnedi3_supersample_too_large(stage: &str, width: u32, height: u32) -> StageError {
+    let message =
+        format!("{stage} needs a luma plane small enough for NNEDI3 supersampling, got {width}x{height}");
 
     StageError::msg(message)
 }
@@ -181,6 +206,11 @@ pub(crate) fn resolve_supersampler(
             let arguments = checked_tuning(stage, &tuning)?;
 
             Ok(SupersamplerPlan::Eedi3(arguments))
+        },
+        Some(SupersamplerArgs::Nnedi3(tuning)) => {
+            let arguments = checked_nnedi3_tuning(stage, tuning)?;
+
+            Ok(SupersamplerPlan::Nnedi3(arguments))
         },
     }
 }
@@ -223,6 +253,20 @@ pub(crate) fn checked_supersampler_plan(
 
             Ok(())
         },
+        SupersamplerPlan::Nnedi3(_) => {
+            locate_nnedi3(stage, store)?;
+
+            let doubled_width = 2 * u64::from(width);
+            let doubled_height = 2 * u64::from(height);
+            let axes_fit = doubled_width <= u64::from(u32::MAX) && doubled_height <= u64::from(u32::MAX);
+            let samples = doubled_width.checked_mul(doubled_height);
+            let samples_fit = samples.is_some_and(|count| count <= u64::from(u32::MAX));
+            if !axes_fit || !samples_fit {
+                return Err(nnedi3_supersample_too_large(stage, width, height));
+            }
+
+            Ok(())
+        },
     }
 }
 
@@ -230,6 +274,7 @@ pub(crate) fn checked_supersampler_plan(
 pub(crate) enum BasedSupersampler {
     Artcnn(Box<Supersampler>),
     Eedi3(Eedi3Settings),
+    Nnedi3(Nnedi3Weights),
 }
 
 impl BasedSupersampler {
@@ -254,13 +299,20 @@ impl BasedSupersampler {
 
                 Ok(Self::Eedi3(settings))
             },
+            SupersamplerPlan::Nnedi3(arguments) => {
+                let store = Store::from_environment();
+                let client = context.client();
+                let weights = load_nnedi3_weights(stage, client, &store, arguments, bits)?;
+
+                Ok(Self::Nnedi3(weights))
+            },
         }
     }
 
     pub(crate) fn alignment(&self) -> HalvingAlignment {
         match self {
             Self::Artcnn(_) => HalvingAlignment::Centered,
-            Self::Eedi3(_) => HalvingAlignment::FieldDoubled,
+            Self::Eedi3(_) | Self::Nnedi3(_) => HalvingAlignment::FieldDoubled,
         }
     }
 
@@ -281,6 +333,12 @@ impl BasedSupersampler {
                     settings: *settings,
                     clips: Eedi3DeviceClips::default(),
                 };
+
+                supersample_by_field(client, context, &pass, luma, output)
+                    .map_err(|error| gpu_error(stage, error))
+            },
+            Self::Nnedi3(weights) => {
+                let pass = Nnedi3FieldPass { client, weights };
 
                 supersample_by_field(client, context, &pass, luma, output)
                     .map_err(|error| gpu_error(stage, error))

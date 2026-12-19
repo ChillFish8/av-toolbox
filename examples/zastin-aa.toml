@@ -1,0 +1,32 @@
+# Anti-aliases a clip's luma like zastinAA: NNEDI3 2x supersampling, EEDI3 anti-aliasing,
+# downscaling, and a Prewitt edge mask merge (mask_thr = 30, pscale = 1.0, postfilter = false).
+#
+# Requires NNEDI3 weights: run `av-toolbox pull nnedi3` once before executing.
+
+[variable.input]
+type = "path"
+description = "The clip to read"
+default = "input.y4m"
+
+[variable.output]
+type = "path"
+description = "Where to write the y4m stream"
+default = "output.y4m"
+
+[source.input]
+type = "ffms2/file"
+args.path = "{{ input }}"
+
+[filter.antialias]
+type = "aa/based"
+inputs = ["input"]
+args.mask_thr = 30
+args.pscale = 1.0
+args.postfilter = false
+args.supersampler = { kind = "nnedi3" }
+args.eedi3 = { alpha = 0.2 }
+
+[sink.output]
+type = "y4m/pipe"
+inputs = ["antialias"]
+args.path = "{{ output }}"

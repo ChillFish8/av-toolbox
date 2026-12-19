@@ -368,7 +368,7 @@ impl StageDefinition for Based {
     }
 
     fn description() -> &'static str {
-        "Anti-aliases luma by doubling it with ArtCNN or EEDI3, running EEDI3, then halving it.\n\n\
+        "Anti-aliases luma by doubling it with ArtCNN, EEDI3 or NNEDI3, running EEDI3, then halving it.\n\n\
          Other planes pass through unchanged. It is slower than `aa/eedi3` alone."
     }
 

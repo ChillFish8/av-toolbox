@@ -404,7 +404,6 @@ impl FilterDefinition for Nnedi3 {
 }
 
 /// One single-parity NNEDI3 field pass clamped to the format's peak code value.
-#[expect(dead_code, reason = "used by field-doubled supersampling callers")]
 pub(crate) struct Nnedi3FieldPass<'a> {
     pub(crate) client: &'a GpuClient,
     pub(crate) weights: &'a Nnedi3Weights,
