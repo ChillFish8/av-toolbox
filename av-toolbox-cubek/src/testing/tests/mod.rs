@@ -2,6 +2,7 @@ mod based;
 mod h264;
 mod heatmap;
 mod matrix;
+mod nnedi3;
 mod pp7;
 mod qed;
 

@@ -2,6 +2,7 @@ mod based;
 mod eedi2;
 mod eedi3;
 mod merge;
+mod nnedi3;
 mod sangnom;
 mod transpose;
 
@@ -42,6 +43,25 @@ pub use self::eedi3::{
 #[cfg(any(test, feature = "test-support"))]
 pub use self::eedi3::{eedi3_field_with_check_capacity, eedi3_fields_with_check_capacity, eedi3_mul_exact};
 pub use self::merge::merge_fields;
+pub use self::nnedi3::{
+    NNEDI3_NNS,
+    NNEDI3_PACK,
+    NNEDI3_WEIGHTS_BYTES,
+    NNEDI3_WEIGHTS_FILE,
+    NNEDI3_XDIM,
+    NNEDI3_YDIM,
+    Nnedi3Arguments,
+    Nnedi3Clamp,
+    Nnedi3Scratch,
+    Nnedi3ScratchSizes,
+    Nnedi3Weights,
+    Nnedi3WeightsError,
+    PreparedNnedi3Weights,
+    nnedi3_field,
+    nnedi3_fields,
+    nnedi3_scratch,
+    predictor_offset,
+};
 pub use self::sangnom::{
     SangnomBothPlanes,
     SangnomPlanes,

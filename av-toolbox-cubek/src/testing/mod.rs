@@ -21,6 +21,7 @@ mod lineart;
 mod matrix;
 mod motion;
 mod neighbourhood;
+mod nnedi3;
 mod normalise;
 mod padding;
 mod pp7;
@@ -224,6 +225,23 @@ pub use self::neighbourhood::{
     reference_smooth_with_edge,
     reference_spread,
     reference_spread_with_edge,
+};
+pub use self::nnedi3::{
+    Nnedi3FieldReference,
+    Nnedi3MatchSummary,
+    Nnedi3MergeReference,
+    Nnedi3SampleKind,
+    Nnedi3SampleRecord,
+    Nnedi3WindowStats,
+    assert_nnedi3_field_matches,
+    assert_nnedi3_merge_matches,
+    reference_nnedi3_antialias,
+    reference_nnedi3_field,
+    reference_nnedi3_fields,
+    reference_nnedi3_supersample,
+    reference_window_stats_i64,
+    reference_window_stats_u32,
+    round_half_even_nonneg,
 };
 pub use self::normalise::reference_normalise;
 pub use self::padding::{reference_crop, reference_pad};

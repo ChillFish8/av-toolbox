@@ -1,0 +1,459 @@
+use av_toolbox_cubek::aa::{
+    NNEDI3_PACK,
+    NNEDI3_WEIGHTS_FILE,
+    Nnedi3Arguments,
+    Nnedi3Clamp,
+    Nnedi3Scratch,
+    Nnedi3Weights,
+    PreparedNnedi3Weights,
+    nnedi3_field,
+    nnedi3_fields,
+    nnedi3_scratch,
+};
+use av_toolbox_cubek::testing::{
+    Nnedi3MatchSummary,
+    assert_nnedi3_field_matches,
+    assert_nnedi3_merge_matches,
+    reference_nnedi3_field,
+    reference_nnedi3_fields,
+};
+use av_toolbox_models::Store;
+
+use crate::support::{backend, empty, plane, read_f32, upload_f32};
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+fn make_test_plane(width: u32, height: u32, bits: u32, seed: u64) -> Vec<f32> {
+    let peak = (1u32 << bits) - 1;
+    let mut rng = SplitMix64::new(seed);
+    let mut data = Vec::with_capacity((width * height) as usize);
+
+    for row in 0..height {
+        for col in 0..width {
+            let value = match (seed + u64::from(row / 4)) % 3 {
+                0 => {
+                    // Slanted high-contrast edge with small noise.
+                    let threshold = (2 * row + 3) % width.max(1);
+                    let base = if col >= threshold { peak * 4 / 5 } else { peak / 5 };
+                    let jitter = (rng.next_u64() as u32) % 5;
+                    base.saturating_add(jitter).min(peak)
+                },
+                1 => {
+                    // Uniform random samples across the full code range.
+                    (rng.next_u64() as u32) % (peak + 1)
+                },
+                _ => {
+                    // Near-flat region with sparse spikes.
+                    let base = peak / 2;
+                    let roll = (rng.next_u64() as u32) % 16;
+                    if roll == 0 {
+                        peak
+                    } else if roll == 1 {
+                        0
+                    } else {
+                        base.saturating_add(roll % 3).min(peak)
+                    }
+                },
+            };
+            data.push(value as f32);
+        }
+    }
+
+    data
+}
+
+fn make_overshoot_plane(width: u32, height: u32, bits: u32) -> Vec<f32> {
+    let peak = ((1u32 << bits) - 1) as f32;
+    let mut data = Vec::with_capacity((width * height) as usize);
+    for row in 0..height {
+        for col in 0..width {
+            let band = (row / 2) % 4;
+            let sample = if band == 1 || band == 2 {
+                if (col + row).is_multiple_of(7) { 0.0 } else { peak }
+            } else {
+                0.0
+            };
+            data.push(sample);
+        }
+    }
+
+    data
+}
+
+fn run_field_on_device(
+    input: &[f32],
+    width: u32,
+    height: u32,
+    offset: u32,
+    prepared: &PreparedNnedi3Weights,
+    clamp: Nnedi3Clamp,
+) -> (Vec<f32>, Vec<f32>) {
+    let backend = backend();
+    let client = backend.client();
+    let weights = Nnedi3Weights::upload(client, prepared).expect("NNEDI3 weights should upload");
+
+    let plane_bytes = size_of_val(input);
+    let input_buf = upload_f32(client, input);
+    let output_buf = empty(client, plane_bytes);
+    let sizes = nnedi3_scratch(width, height, false);
+    let rebuilt_buf = empty(client, sizes.rebuilt);
+    let queue_buf = empty(client, sizes.queue);
+    let counter_buf = empty(client, sizes.counter);
+
+    let input_plane = plane(&input_buf, width, height);
+    let output_plane = plane(&output_buf, width, height);
+    let scratch = Nnedi3Scratch {
+        rebuilt: &rebuilt_buf,
+        queue: &queue_buf,
+        counter: &counter_buf,
+    };
+
+    nnedi3_field(
+        client,
+        input_plane,
+        output_plane,
+        scratch,
+        offset,
+        &weights,
+        clamp,
+    )
+    .expect("nnedi3_field should succeed");
+
+    let found_rebuilt = read_f32(client, &rebuilt_buf);
+    let found_output = read_f32(client, &output_buf);
+    (found_rebuilt, found_output)
+}
+
+fn run_fields_on_device(
+    input: &[f32],
+    width: u32,
+    height: u32,
+    prepared: &PreparedNnedi3Weights,
+) -> Vec<f32> {
+    let backend = backend();
+    let client = backend.client();
+    let weights = Nnedi3Weights::upload(client, prepared).expect("NNEDI3 weights should upload");
+
+    let plane_bytes = size_of_val(input);
+    let input_buf = upload_f32(client, input);
+    let output_buf = empty(client, plane_bytes);
+    let sizes = nnedi3_scratch(width, height, true);
+    let rebuilt_buf = empty(client, sizes.rebuilt);
+    let queue_buf = empty(client, sizes.queue);
+    let counter_buf = empty(client, sizes.counter);
+
+    let input_plane = plane(&input_buf, width, height);
+    let output_plane = plane(&output_buf, width, height);
+    let scratch = Nnedi3Scratch {
+        rebuilt: &rebuilt_buf,
+        queue: &queue_buf,
+        counter: &counter_buf,
+    };
+
+    nnedi3_fields(client, input_plane, output_plane, scratch, &weights)
+        .expect("nnedi3_fields should succeed");
+
+    read_f32(client, &output_buf)
+}
+
+fn installed_weights_bytes() -> Option<Vec<u8>> {
+    let store = Store::from_environment();
+    let located = match store.find(NNEDI3_PACK, NNEDI3_WEIGHTS_FILE) {
+        Ok(located) => located,
+        Err(missing) => {
+            println!("NNEDI3 weights are not installed, so real-weight device tests are skipped: {missing}");
+            return None;
+        },
+    };
+
+    let bytes = located.read().expect("installed NNEDI3 weights should read");
+    Some(bytes.into_owned())
+}
+
+#[test]
+fn synthetic_nnedi3_field_matches_reference_across_all_pscrn_and_shapes() {
+    let mut summary = Nnedi3MatchSummary::default();
+
+    // Sweep every pscrn mode (0..=4) across representative shapes, depths, and offsets.
+    let shapes = [(1u32, 2u32), (3, 4), (7, 6), (65, 34), (193, 20)];
+    let depths = [8u32, 10, 12, 16];
+
+    for pscrn in 0..=4 {
+        let (width, height) = shapes[pscrn as usize];
+        let bits = depths[(pscrn as usize) % depths.len()];
+        let arguments = Nnedi3Arguments {
+            nsize: pscrn,
+            nns: pscrn % 3,
+            qual: if pscrn % 2 == 0 { 2 } else { 1 },
+            etype: pscrn % 2,
+            pscrn,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0x100 + u64::from(pscrn));
+        let input = make_test_plane(width, height, bits, 0x200 + u64::from(pscrn));
+
+        for offset in 0..=1 {
+            let clamp = if offset == 0 {
+                Nnedi3Clamp::StoreLimit
+            } else {
+                Nnedi3Clamp::Peak
+            };
+            let reference = reference_nnedi3_field(&input, width, height, offset, &prepared, clamp);
+            let (found_rebuilt, found_output) =
+                run_field_on_device(&input, width, height, offset, &prepared, clamp);
+            let label = format!("synthetic pscrn={pscrn} {width}x{height} bits={bits} offset={offset}");
+            let case_summary =
+                assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+            summary.accumulate(case_summary);
+        }
+    }
+
+    // Cover every nsize (0..=6) and every nns (0..=4) with both qual values.
+    for nsize in 0..=6 {
+        let nns = nsize % 5;
+        let qual = if nsize % 2 == 0 { 2 } else { 1 };
+        let bits = depths[(nsize as usize) % depths.len()];
+        let arguments = Nnedi3Arguments {
+            nsize,
+            nns,
+            qual,
+            etype: 0,
+            pscrn: if nsize == 3 { 1 } else { 4 },
+        };
+        let width = 37;
+        let height = 16;
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0x500 + u64::from(nsize));
+        let input = make_test_plane(width, height, bits, 0x600 + u64::from(nsize));
+        let reference = reference_nnedi3_field(&input, width, height, 0, &prepared, Nnedi3Clamp::StoreLimit);
+        let (found_rebuilt, found_output) =
+            run_field_on_device(&input, width, height, 0, &prepared, Nnedi3Clamp::StoreLimit);
+        let label = format!("synthetic nsize={nsize} nns={nns} qual={qual} bits={bits}");
+        let case_summary =
+            assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+        summary.accumulate(case_summary);
+    }
+
+    summary.assert_rates("synthetic_nnedi3_field_sweep");
+}
+
+#[test]
+fn synthetic_nnedi3_fields_matches_reference_and_clamps_to_peak() {
+    let mut summary = Nnedi3MatchSummary::default();
+    let depths = [8u32, 10, 12, 16];
+
+    for (index, &bits) in depths.iter().enumerate() {
+        let arguments = Nnedi3Arguments {
+            nsize: index as u32,
+            nns: 1,
+            qual: 2,
+            etype: 0,
+            pscrn: (index as u32) + 1,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0x900 + index as u64);
+        let width = 65;
+        let height = 24;
+        let input = if bits == 10 {
+            make_overshoot_plane(width, height, bits)
+        } else {
+            make_test_plane(width, height, bits, 0xA00 + index as u64)
+        };
+
+        let reference = reference_nnedi3_fields(&input, width, height, &prepared);
+        let found_output = run_fields_on_device(&input, width, height, &prepared);
+        let peak = prepared.peak();
+
+        for &sample in &found_output {
+            assert!(
+                (0.0..=peak).contains(&sample),
+                "merged sample {sample} exceeded 0..={peak} at {bits} bits"
+            );
+        }
+
+        let label = format!("synthetic_fields bits={bits}");
+        let case_summary = assert_nnedi3_merge_matches(&found_output, &reference, width, &label);
+        summary.accumulate(case_summary);
+    }
+
+    summary.assert_rates("synthetic_nnedi3_fields_sweep");
+}
+
+#[test]
+fn worked_example_from_reference_spec_matches_on_device() {
+    let Some(bytes) = installed_weights_bytes() else {
+        return;
+    };
+
+    let arguments = Nnedi3Arguments::default();
+    let prepared = PreparedNnedi3Weights::parse_and_prepare(&bytes, &arguments, 8)
+        .expect("installed NNEDI3 weights should parse");
+
+    let width = 16u32;
+    let height = 8u32;
+    let mut input = Vec::with_capacity((width * height) as usize);
+    for row in 0..height {
+        for col in 0..width {
+            let sample = if col >= 2 * row + 3 { 200.0 } else { 40.0 };
+            input.push(sample);
+        }
+    }
+
+    for offset in 0..=1 {
+        let reference =
+            reference_nnedi3_field(&input, width, height, offset, &prepared, Nnedi3Clamp::StoreLimit);
+        let (found_rebuilt, found_output) =
+            run_field_on_device(&input, width, height, offset, &prepared, Nnedi3Clamp::StoreLimit);
+        let label = format!("worked_example pass o={offset}");
+        assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+    }
+
+    let merge_ref = reference_nnedi3_fields(&input, width, height, &prepared);
+    let found_merged = run_fields_on_device(&input, width, height, &prepared);
+    assert_nnedi3_merge_matches(&found_merged, &merge_ref, width, "worked_example merged");
+}
+
+#[test]
+fn real_weights_sweep_across_modes_and_depths() {
+    let Some(bytes) = installed_weights_bytes() else {
+        return;
+    };
+
+    let cases: [(u32, u32, u32, Nnedi3Arguments); 8] = [
+        (
+            1,
+            2,
+            8,
+            Nnedi3Arguments {
+                nsize: 0,
+                nns: 0,
+                qual: 1,
+                etype: 0,
+                pscrn: 4,
+            },
+        ),
+        (
+            5,
+            4,
+            10,
+            Nnedi3Arguments {
+                nsize: 4,
+                nns: 1,
+                qual: 2,
+                etype: 1,
+                pscrn: 1,
+            },
+        ),
+        (
+            67,
+            46,
+            8,
+            Nnedi3Arguments {
+                nsize: 0,
+                nns: 4,
+                qual: 2,
+                etype: 0,
+                pscrn: 4,
+            },
+        ),
+        (
+            67,
+            46,
+            10,
+            Nnedi3Arguments {
+                nsize: 1,
+                nns: 2,
+                qual: 1,
+                etype: 1,
+                pscrn: 3,
+            },
+        ),
+        (
+            67,
+            46,
+            12,
+            Nnedi3Arguments {
+                nsize: 5,
+                nns: 3,
+                qual: 2,
+                etype: 1,
+                pscrn: 2,
+            },
+        ),
+        (
+            67,
+            46,
+            16,
+            Nnedi3Arguments {
+                nsize: 6,
+                nns: 1,
+                qual: 1,
+                etype: 0,
+                pscrn: 1,
+            },
+        ),
+        (
+            67,
+            24,
+            8,
+            Nnedi3Arguments {
+                nsize: 3,
+                nns: 0,
+                qual: 1,
+                etype: 0,
+                pscrn: 0,
+            },
+        ),
+        (
+            257,
+            32,
+            10,
+            Nnedi3Arguments {
+                nsize: 2,
+                nns: 2,
+                qual: 2,
+                etype: 0,
+                pscrn: 4,
+            },
+        ),
+    ];
+
+    let mut summary = Nnedi3MatchSummary::default();
+
+    for (index, &(width, height, bits, arguments)) in cases.iter().enumerate() {
+        let prepared = PreparedNnedi3Weights::parse_and_prepare(&bytes, &arguments, bits)
+            .expect("installed NNEDI3 weights should parse");
+        let input = make_test_plane(width, height, bits, 0xC00 + index as u64);
+
+        let reference = reference_nnedi3_field(&input, width, height, 0, &prepared, Nnedi3Clamp::StoreLimit);
+        let (found_rebuilt, found_output) =
+            run_field_on_device(&input, width, height, 0, &prepared, Nnedi3Clamp::StoreLimit);
+        let label = format!(
+            "real_weights case {index} {width}x{height} bits={bits} nsize={} nns={} qual={} etype={} pscrn={}",
+            arguments.nsize, arguments.nns, arguments.qual, arguments.etype, arguments.pscrn
+        );
+        let case_summary =
+            assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+        summary.accumulate(case_summary);
+
+        let merge_ref = reference_nnedi3_fields(&input, width, height, &prepared);
+        let found_merged = run_fields_on_device(&input, width, height, &prepared);
+        let merge_summary = assert_nnedi3_merge_matches(&found_merged, &merge_ref, width, &label);
+        summary.accumulate(merge_summary);
+    }
+
+    summary.assert_rates("real_weights_sweep");
+}

@@ -2,6 +2,7 @@ mod based;
 mod eedi2;
 mod eedi3;
 mod merge;
+mod nnedi3;
 mod sangnom;
 mod transpose;
 
