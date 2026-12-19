@@ -1,4 +1,4 @@
-use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError, workgroups_1d};
+use av_toolbox_gpu::{GpuBuffer, GpuClient, GpuError, KernelEntry, workgroups_1d};
 use bytemuck::{Pod, Zeroable};
 
 use super::weights::Nnedi3Weights;
@@ -9,7 +9,13 @@ use crate::shaders::aa::{
     NNEDI3_ASSEMBLE_KERNEL,
     NNEDI3_CLEAR_COUNTER_KERNEL,
     NNEDI3_MERGE_KERNEL,
-    NNEDI3_PREDICT_KERNEL,
+    NNEDI3_PREDICT_8X4_KERNEL,
+    NNEDI3_PREDICT_8X6_KERNEL,
+    NNEDI3_PREDICT_16X4_KERNEL,
+    NNEDI3_PREDICT_16X6_KERNEL,
+    NNEDI3_PREDICT_32X4_KERNEL,
+    NNEDI3_PREDICT_32X6_KERNEL,
+    NNEDI3_PREDICT_48X6_KERNEL,
     NNEDI3_PRESCREEN_NEW_KERNEL,
     NNEDI3_PRESCREEN_NONE_KERNEL,
     NNEDI3_PRESCREEN_OLD_KERNEL,
@@ -55,11 +61,21 @@ struct Nnedi3PrescreenPush {
 struct Nnedi3PredictPush {
     width: u32,
     height: u32,
-    xdim: u32,
-    ydim: u32,
-    neurons: u32,
-    qual: u32,
+    n_blocks: u32,
     group_stride: u32,
+}
+
+fn predict_kernel_for_nsize(nsize: u32) -> (&'static KernelEntry, u32) {
+    match nsize {
+        0 => (&NNEDI3_PREDICT_8X6_KERNEL, 128),
+        1 => (&NNEDI3_PREDICT_16X6_KERNEL, 64),
+        2 => (&NNEDI3_PREDICT_32X6_KERNEL, 64),
+        3 => (&NNEDI3_PREDICT_48X6_KERNEL, 64),
+        4 => (&NNEDI3_PREDICT_8X4_KERNEL, 128),
+        5 => (&NNEDI3_PREDICT_16X4_KERNEL, 128),
+        6 => (&NNEDI3_PREDICT_32X4_KERNEL, 64),
+        _ => panic!("NNEDI3's nsize must be between 0 and 6, not {nsize}"),
+    }
 }
 
 #[repr(C)]
@@ -228,22 +244,20 @@ fn run_prescreen_and_predict(
         }
     }
 
-    let predict_workgroup_x = NNEDI3_PREDICT_KERNEL.workgroup[0];
-    let predict_groups = workgroups_1d(max_items, predict_workgroup_x, max_workgroups);
+    let (predict_kernel, pixels_per_wg) = predict_kernel_for_nsize(weights.arguments().nsize);
+    let predict_groups = workgroups_1d(max_items, pixels_per_wg, max_workgroups);
     assert_eq!(
         predict_groups[2], 1,
-        "nnedi3_predict_kernel requires a 2D workgroup dispatch"
+        "nnedi3 predict kernel requires a 2D workgroup dispatch"
     );
 
     let predict_push = Nnedi3PredictPush {
         width,
         height,
-        xdim: weights.xdim(),
-        ydim: weights.ydim(),
-        neurons: weights.neurons(),
-        qual: weights.arguments().qual,
+        n_blocks: weights.neurons() / 4,
         group_stride: predict_groups[0],
     };
+    let predict_spec = [weights.arguments().qual];
     let predict_bindings = [
         input.range(),
         weights.filters().whole(),
@@ -255,8 +269,8 @@ fn run_prescreen_and_predict(
 
     launch_groups(
         client,
-        &NNEDI3_PREDICT_KERNEL,
-        &[],
+        predict_kernel,
+        &predict_spec,
         &predict_push,
         &predict_bindings,
         predict_groups,

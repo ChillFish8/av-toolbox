@@ -87,9 +87,14 @@ fn window_stats_u32_matches_i64_across_depths_and_sizes() {
         for &bits in &depths {
             let peak = (1u32 << bits) - 1;
 
-            // Edge cases: all zero, all peak, constant mid, single +1 perturbation, extreme binary.
-            let special_cases: [(u32, u64); 5] = [
+            // Edge cases: all zero, sum=1, sum=2, sum=taps-1, sum=taps, all peak, constant mid,
+            // single +1 perturbation, extreme binary.
+            let special_cases: [(u32, u64); 9] = [
                 (0, 0),
+                (1, 1),
+                (2, 2),
+                (taps - 1, u64::from(taps - 1)),
+                (taps, u64::from(taps)),
                 (taps * peak, u64::from(taps) * u64::from(peak) * u64::from(peak)),
                 (
                     taps * (peak / 2),

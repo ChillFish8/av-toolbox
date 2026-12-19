@@ -457,3 +457,77 @@ fn real_weights_sweep_across_modes_and_depths() {
 
     summary.assert_rates("real_weights_sweep");
 }
+
+#[test]
+fn predict_tails_and_narrow_widths_match_reference() {
+    let backend = backend();
+    let client = backend.client();
+    let mut summary = Nnedi3MatchSummary::default();
+    let widths = [1u32, 3, 7, 15, 31, 47, 48, 63, 65, 127, 129];
+    let heights = [2u32, 4, 6];
+    let bits = 16u32;
+
+    for nsize in 0..=6 {
+        let qual = if nsize % 2 == 0 { 2 } else { 1 };
+        let arguments = Nnedi3Arguments {
+            nsize,
+            nns: 0,
+            qual,
+            etype: 0,
+            pscrn: 0,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0xD00 + u64::from(nsize));
+        let weights = Nnedi3Weights::upload(client, &prepared).expect("NNEDI3 weights should upload");
+
+        for (height_index, &height) in heights.iter().enumerate() {
+            for (width_index, &width) in widths.iter().enumerate() {
+                let seed = 0xE00 + u64::from(nsize) * 100 + (height_index as u64) * 20 + width_index as u64;
+                let mut input = make_test_plane(width, height, bits, seed);
+                if !input.is_empty() {
+                    input[0] = 0.0;
+                    let last = input.len() - 1;
+                    input[last] = 65535.0;
+                }
+
+                let offset = (width_index as u32) & 1;
+                let reference =
+                    reference_nnedi3_field(&input, width, height, offset, &prepared, Nnedi3Clamp::StoreLimit);
+
+                let plane_bytes = size_of_val(input.as_slice());
+                let input_buf = upload_f32(client, &input);
+                let output_buf = empty(client, plane_bytes);
+                let sizes = nnedi3_scratch(width, height, false);
+                let rebuilt_buf = empty(client, sizes.rebuilt);
+                let queue_buf = empty(client, sizes.queue);
+                let counter_buf = empty(client, sizes.counter);
+
+                let input_plane = plane(&input_buf, width, height);
+                let output_plane = plane(&output_buf, width, height);
+                let scratch = Nnedi3Scratch {
+                    rebuilt: &rebuilt_buf,
+                    queue: &queue_buf,
+                    counter: &counter_buf,
+                };
+                nnedi3_field(
+                    client,
+                    input_plane,
+                    output_plane,
+                    scratch,
+                    offset,
+                    &weights,
+                    Nnedi3Clamp::StoreLimit,
+                )
+                .expect("nnedi3_field should succeed");
+
+                let found_rebuilt = read_f32(client, &rebuilt_buf);
+                let found_output = read_f32(client, &output_buf);
+                let label = format!("tail_narrow nsize={nsize} {width}x{height} qual={qual} offset={offset}");
+                let case_summary =
+                    assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+                summary.accumulate(case_summary);
+            }
+        }
+    }
+
+    summary.assert_rates("predict_tails_and_narrow_widths");
+}

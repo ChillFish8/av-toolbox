@@ -530,6 +530,55 @@ fn synthetic_predictor(rng: &mut SplitMix64, arguments: &Nnedi3Arguments) -> (Ve
     (filters, biases)
 }
 
+fn pack_filters_for_gpu(prepared: &PreparedNnedi3Weights) -> Vec<f32> {
+    let qual = prepared.arguments.qual as usize;
+    let neurons = prepared.arguments.neurons() as usize;
+    let taps = prepared.arguments.taps() as usize;
+    let n_blocks = neurons / 4;
+    let src = &prepared.filters;
+
+    let mut out = vec![0.0f32; qual * n_blocks * taps * 8];
+    for qual_index in 0..qual {
+        for nb in 0..n_blocks {
+            let block_base = (qual_index * n_blocks + nb) * taps;
+            for tap in 0..taps {
+                let dst_base = (block_base + tap) * 8;
+                for lane in 0..4 {
+                    let neuron = nb * 4 + lane;
+                    let soft_src = ((qual_index * neurons + neuron) * 2) * taps + tap;
+                    let ell_src = soft_src + taps;
+                    out[dst_base + lane] = src[soft_src];
+                    out[dst_base + 4 + lane] = src[ell_src];
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn pack_biases_for_gpu(prepared: &PreparedNnedi3Weights) -> Vec<f32> {
+    let qual = prepared.arguments.qual as usize;
+    let neurons = prepared.arguments.neurons() as usize;
+    let n_blocks = neurons / 4;
+    let src = &prepared.biases;
+
+    let mut out = vec![0.0f32; qual * n_blocks * 8];
+    for qual_index in 0..qual {
+        for nb in 0..n_blocks {
+            let dst_base = (qual_index * n_blocks + nb) * 8;
+            for lane in 0..4 {
+                let neuron = nb * 4 + lane;
+                let src_base = (qual_index * neurons + neuron) * 2;
+                out[dst_base + lane] = src[src_base];
+                out[dst_base + 4 + lane] = src[src_base + 1];
+            }
+        }
+    }
+
+    out
+}
+
 /// GPU-resident NNEDI3 weights uploaded once per stage build.
 pub struct Nnedi3Weights {
     prescreener: Option<GpuBuffer>,
@@ -547,8 +596,10 @@ impl Nnedi3Weights {
             let uploaded = client.upload_read_only(&prepared.prescreener)?;
             Some(uploaded)
         };
-        let filters = client.upload_read_only(&prepared.filters)?;
-        let biases = client.upload_read_only(&prepared.biases)?;
+        let packed_filters = pack_filters_for_gpu(prepared);
+        let packed_biases = pack_biases_for_gpu(prepared);
+        let filters = client.upload_read_only(&packed_filters)?;
+        let biases = client.upload_read_only(&packed_biases)?;
 
         Ok(Self {
             prescreener,
@@ -597,5 +648,71 @@ impl Nnedi3Weights {
 
     pub(super) fn biases(&self) -> &GpuBuffer {
         &self.biases
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_weight_repacking_preserves_every_filter_and_bias_value() {
+        for nsize in 0..=6 {
+            for nns in [0u32, 1] {
+                for qual in [1u32, 2] {
+                    let arguments = Nnedi3Arguments {
+                        nsize,
+                        nns,
+                        qual,
+                        etype: 0,
+                        pscrn: 2,
+                    };
+                    let seed = u64::from(nsize) * 100 + u64::from(nns) * 10 + u64::from(qual);
+                    let prepared = PreparedNnedi3Weights::synthetic(&arguments, 10, seed);
+                    let packed_filters = pack_filters_for_gpu(&prepared);
+                    let packed_biases = pack_biases_for_gpu(&prepared);
+
+                    let neurons = arguments.neurons() as usize;
+                    let taps = arguments.taps() as usize;
+                    let n_blocks = neurons / 4;
+                    let qual_usize = qual as usize;
+
+                    assert_eq!(packed_filters.len(), prepared.filters().len());
+                    assert_eq!(packed_biases.len(), prepared.biases().len());
+
+                    for qual_index in 0..qual_usize {
+                        for neuron in 0..neurons {
+                            let nb = neuron / 4;
+                            let lane = neuron % 4;
+
+                            let src_bias = (qual_index * neurons + neuron) * 2;
+                            let dst_bias = (qual_index * n_blocks + nb) * 8;
+                            assert_eq!(
+                                packed_biases[dst_bias + lane].to_bits(),
+                                prepared.biases()[src_bias].to_bits()
+                            );
+                            assert_eq!(
+                                packed_biases[dst_bias + 4 + lane].to_bits(),
+                                prepared.biases()[src_bias + 1].to_bits()
+                            );
+
+                            let src_soft = ((qual_index * neurons + neuron) * 2) * taps;
+                            let src_ell = src_soft + taps;
+                            for tap in 0..taps {
+                                let dst_tap = ((qual_index * n_blocks + nb) * taps + tap) * 8;
+                                assert_eq!(
+                                    packed_filters[dst_tap + lane].to_bits(),
+                                    prepared.filters()[src_soft + tap].to_bits()
+                                );
+                                assert_eq!(
+                                    packed_filters[dst_tap + 4 + lane].to_bits(),
+                                    prepared.filters()[src_ell + tap].to_bits()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

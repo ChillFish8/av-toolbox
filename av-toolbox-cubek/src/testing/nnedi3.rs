@@ -932,9 +932,11 @@ pub fn reference_window_stats_u32(sum: u32, sum_sq: u64, taps: u32) -> Nnedi3Win
 
     let sum_sq_pair = U64Pair::from_u64(sum_sq);
     let target = U64Pair::from_u32(taps).shl(23);
-    let mut exponent = 0u32;
-    let mut scaled = U64Pair::from_u32(sum);
-    while scaled.lt(target) {
+    let sum_bits = 32 - sum.leading_zeros();
+    let target_bits = (32 - taps.leading_zeros()) + 23;
+    let mut exponent = target_bits.saturating_sub(sum_bits);
+    let mut scaled = U64Pair::from_u32(sum).shl(exponent);
+    if scaled.lt(target) {
         scaled = scaled.shl(1);
         exponent += 1;
     }

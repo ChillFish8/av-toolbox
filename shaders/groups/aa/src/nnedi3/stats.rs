@@ -130,17 +130,25 @@ impl U64 {
     }
 
     #[inline(always)]
-    pub(crate) fn div_rem_u32_small(self, divisor: u32) -> (u32, u32) {
-        let hi_part = (self.hi << 16) | (self.lo >> 16);
-        let quot_hi = hi_part / divisor;
-        let rem_hi = hi_part % divisor;
+    pub(crate) fn div_rem_u32_small<const DIVISOR: u32>(self) -> (u32, u32) {
+        if DIVISOR.is_power_of_two() {
+            let shift = DIVISOR.trailing_zeros();
+            let mask = DIVISOR - 1;
+            let quot = self.shr(shift).lo;
+            let rem = self.lo & mask;
+            (quot, rem)
+        } else {
+            let hi_part = (self.hi << 16) | (self.lo >> 16);
+            let quot_hi = hi_part / DIVISOR;
+            let rem_hi = hi_part % DIVISOR;
 
-        let lo_part = (rem_hi << 16) | (self.lo & 0xFFFF);
-        let quot_lo = lo_part / divisor;
-        let rem = lo_part % divisor;
+            let lo_part = (rem_hi << 16) | (self.lo & 0xFFFF);
+            let quot_lo = lo_part / DIVISOR;
+            let rem = lo_part % DIVISOR;
 
-        let quot = (quot_hi << 16) | quot_lo;
-        (quot, rem)
+            let quot = (quot_hi << 16) | quot_lo;
+            (quot, rem)
+        }
     }
 
     #[inline(always)]
@@ -187,33 +195,40 @@ impl WindowStats {
 /// Computes the window's f32 mean, standard deviation, and flat flag using exact 64-bit integer
 /// variance emulated with u32 pairs.
 #[inline(always)]
-pub(crate) fn window_stats_u32(sum: u32, sum_sq: U64, taps: u32) -> WindowStats {
+pub(crate) fn window_stats_u32<const TAPS: u32>(sum: u32, sum_sq: U64) -> WindowStats {
     if sum == 0 {
         return WindowStats::ZERO;
     }
 
-    let target = U64::from_u32(taps).shl(23);
-    let mut exponent = 0u32;
-    let mut scaled = U64::from_u32(sum);
-    while scaled.lt(target) {
+    let target = U64::from_u32(TAPS).shl(23);
+    let sum_bits = 32 - sum.leading_zeros();
+    let target_bits = (32 - TAPS.leading_zeros()) + 23;
+    #[expect(clippy::implicit_saturating_sub)]
+    let mut exponent = if target_bits > sum_bits {
+        target_bits - sum_bits
+    } else {
+        0
+    };
+    let mut scaled = U64::from_u32(sum).shl(exponent);
+    if scaled.lt(target) {
         scaled = scaled.shl(1);
         exponent += 1;
     }
 
-    let (quot, rem) = scaled.div_rem_u32_small(taps);
+    let (quot, rem) = scaled.div_rem_u32_small::<TAPS>();
     let twice_rem = rem * 2;
     let mut mantissa = quot;
-    if twice_rem > taps || (twice_rem == taps && (mantissa & 1) != 0) {
+    if twice_rem > TAPS || (twice_rem == TAPS && (mantissa & 1) != 0) {
         mantissa += 1;
     }
 
     let mean = ldexp_neg(mantissa as f32, exponent);
 
-    let taps_sum_sq = sum_sq.mul_u32(taps);
+    let taps_sum_sq = sum_sq.mul_u32(TAPS);
     let sum_squared = U64::mul_u32_wide(sum, sum);
     let exact = taps_sum_sq.sub(sum_squared);
 
-    let taps_mantissa = U64::mul_u32_wide(taps, mantissa);
+    let taps_mantissa = U64::mul_u32_wide(TAPS, mantissa);
     let r_neg = taps_mantissa.lt(scaled);
     let r_abs = if r_neg {
         scaled.sub(taps_mantissa).lo
@@ -256,7 +271,7 @@ pub(crate) fn window_stats_u32(sum: u32, sum_sq: U64, taps: u32) -> WindowStats 
         exact_shifted.sub(c_shifted)
     };
 
-    let taps_sq = taps * taps;
+    let taps_sq = TAPS * TAPS;
     let flat = if frac_bits >= 23 {
         let threshold = U64::from_u32(taps_sq).shl(frac_bits - 23);
         fixed.lt(threshold)
