@@ -5,8 +5,8 @@
 //!
 //! - `av-denoise/nlmeans`, `av-denoise/nlmeans-hq` and `av-denoise/nl4d` denoise frames with av-denoise's
 //!   engines, run directly on the device planes.
-//! - `aa/based` anti-aliases luma by running EEDI3 on an ArtCNN supersample and merging the result
-//!   back through an edge mask, the way vs-jetpack's based_aa does.
+//! - `aa/based` anti-aliases luma by running EEDI3 on a 2x supersample (ArtCNN or EEDI3) and merging
+//!   the result back through an edge mask, the way vs-jetpack's based_aa does.
 //! - `aa/eedi2` anti-aliases by re-interpolating each field along a smoothed map of edge directions, the
 //!   way EEDI2 does.
 //! - `aa/eedi3` anti-aliases by re-interpolating each field along the cheapest path of edge directions

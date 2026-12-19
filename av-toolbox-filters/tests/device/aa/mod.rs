@@ -1,4 +1,5 @@
 mod based;
+mod based_supersamplers;
 mod eedi2;
 mod eedi3;
 mod sangnom;

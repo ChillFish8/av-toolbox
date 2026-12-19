@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::aa::Based;
 use crate::aa::based::{BasedArgs, Eedi3Tuning, checked_frame_mask, planned};
 use crate::aa::direction::Direction;
+use crate::aa::supersampler::{Eedi3SupersamplerArgs, SupersamplerArgs, SupersamplerPlan};
 use crate::artcnn::ModelName;
 use crate::cnn::PrecisionName;
 use crate::sample_checks::{assert_integers_and_floats_accepted_and_mask_refused, capabilities_computing};
@@ -114,8 +115,9 @@ fn the_defaults_match_based_aa() {
     assert_eq!(parsed.mask_thr, 60);
     assert!(parsed.edge_mask);
     assert_eq!(parsed.pscale, 0.0);
-    assert_eq!(parsed.model, ModelName::R8f64);
-    assert_eq!(parsed.precision, PrecisionName::F16);
+    assert_eq!(parsed.supersampler, None);
+    assert_eq!(parsed.model, None);
+    assert_eq!(parsed.precision, None);
     assert!(parsed.postfilter);
     assert_eq!(parsed.direction, Direction::Both);
     assert_eq!(parsed.eedi3.alpha, 0.125);
@@ -127,6 +129,19 @@ fn the_defaults_match_based_aa() {
     assert_eq!(parsed.eedi3.vthresh, [12.0, 24.0, 4.0]);
 
     let input = yuv420(16, 16);
+    let frames = Some(StreamFormat::Frames(input));
+    let capabilities = capabilities();
+    let store = Store::from_environment();
+    let plan = planned(&capabilities, &parsed, &[frames, None], &store).expect("planned");
+
+    assert_eq!(
+        plan.supersampler,
+        SupersamplerPlan::Artcnn {
+            model: ModelName::R8f64,
+            precision: PrecisionName::F16,
+        }
+    );
+
     let accepted = produces(json!({}), input);
     assert!(accepted.is_ok());
 }
@@ -552,4 +567,249 @@ fn a_bound_mask_is_planned() {
     let plan = planned(&capabilities, &parsed, &[frames, mask], &store).expect("planned");
 
     assert!(plan.masked);
+}
+
+#[test]
+fn supersampler_artcnn_defaults_and_overrides_parse_and_plan() {
+    let capabilities = capabilities();
+    let frames = Some(StreamFormat::Frames(grey(16, 16)));
+    let store = Store::from_environment();
+
+    let default_artcnn = args(json!({ "supersampler": { "kind": "artcnn" } }));
+    assert_eq!(
+        default_artcnn.supersampler,
+        Some(SupersamplerArgs::Artcnn {
+            model: ModelName::R8f64,
+            precision: PrecisionName::F16,
+        })
+    );
+
+    let default_plan = planned(&capabilities, &default_artcnn, &[frames, None], &store).expect("planned");
+    assert_eq!(
+        default_plan.supersampler,
+        SupersamplerPlan::Artcnn {
+            model: ModelName::R8f64,
+            precision: PrecisionName::F16,
+        }
+    );
+
+    let f32_artcnn = args(json!({
+        "supersampler": { "kind": "artcnn", "model": "r8f64", "precision": "f32" }
+    }));
+    let f32_plan = planned(&capabilities, &f32_artcnn, &[frames, None], &store).expect("planned");
+    assert_eq!(
+        f32_plan.supersampler,
+        SupersamplerPlan::Artcnn {
+            model: ModelName::R8f64,
+            precision: PrecisionName::F32,
+        }
+    );
+
+    let r16f96_artcnn = args(json!({
+        "supersampler": { "kind": "artcnn", "model": "r16f96", "precision": "f32" }
+    }));
+    assert_eq!(
+        r16f96_artcnn.supersampler,
+        Some(SupersamplerArgs::Artcnn {
+            model: ModelName::R16f96,
+            precision: PrecisionName::F32,
+        })
+    );
+}
+
+#[test]
+fn supersampler_eedi3_defaults_match_aa_eedi3() {
+    let parsed = args(json!({ "supersampler": { "kind": "eedi3" } }));
+    let expected = Eedi3SupersamplerArgs {
+        alpha: 0.2,
+        beta: 0.25,
+        gamma: 20.0,
+        nrad: 2,
+        mdis: 20,
+        vcheck: 2,
+        vthresh: [32.0, 64.0, 4.0],
+    };
+
+    assert_eq!(parsed.supersampler, Some(SupersamplerArgs::Eedi3(expected)));
+
+    let custom = args(json!({ "supersampler": { "kind": "eedi3", "alpha": 0.3, "mdis": 12 } }));
+    let expected_custom = Eedi3SupersamplerArgs {
+        alpha: 0.3,
+        mdis: 12,
+        ..Eedi3SupersamplerArgs::default()
+    };
+
+    assert_eq!(
+        custom.supersampler,
+        Some(SupersamplerArgs::Eedi3(expected_custom))
+    );
+}
+
+#[test]
+fn supersampler_conflicts_with_top_level_model_or_precision() {
+    let cases = [
+        (
+            json!({ "model": "r8f64", "supersampler": { "kind": "artcnn" } }),
+            "model",
+        ),
+        (
+            json!({ "precision": "f32", "supersampler": { "kind": "artcnn" } }),
+            "precision",
+        ),
+        (
+            json!({ "model": "r8f64", "precision": "f32", "supersampler": { "kind": "artcnn" } }),
+            "model and precision",
+        ),
+        (
+            json!({ "model": "r8f64", "supersampler": { "kind": "eedi3" } }),
+            "model",
+        ),
+        (
+            json!({ "precision": "f32", "supersampler": { "kind": "eedi3" } }),
+            "precision",
+        ),
+        (
+            json!({ "model": "r8f64", "precision": "f32", "supersampler": { "kind": "eedi3" } }),
+            "model and precision",
+        ),
+    ];
+
+    for (value, field_name) in cases {
+        let message = refusal(value, grey(16, 16));
+
+        assert!(message.contains(STAGE), "{message}");
+        assert!(message.contains("supersampler"), "{message}");
+        assert!(message.contains(field_name), "{message}");
+    }
+}
+
+#[test]
+fn supersampler_eedi3_plans_without_f16_or_artcnn_weights() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let path = root.path().to_path_buf();
+    let store = Store::new(path, "v0.1.0");
+    let capabilities = capabilities_computing(&[ElementType::F32]);
+    let parsed = args(json!({ "supersampler": { "kind": "eedi3" } }));
+    let input = grey(16, 16);
+    let frames = Some(StreamFormat::Frames(input));
+
+    let plan = planned(&capabilities, &parsed, &[frames, None], &store).expect("planned");
+
+    assert_eq!(plan.input, input);
+    assert!(matches!(plan.supersampler, SupersamplerPlan::Eedi3(_)));
+}
+
+#[test]
+fn supersampler_eedi3_out_of_range_arguments_and_unknown_fields_are_refused() {
+    let cases = [
+        (
+            json!({ "supersampler": { "kind": "eedi3", "alpha": -0.1 } }),
+            "needs alpha of 0 or between 1e-30 and 1",
+            "got -0.1",
+        ),
+        (
+            json!({ "supersampler": { "kind": "eedi3", "alpha": 0.6, "beta": 0.5 } }),
+            "needs alpha and beta to add up to at most 1",
+            "got 1.1",
+        ),
+        (
+            json!({ "supersampler": { "kind": "eedi3", "mdis": 0 } }),
+            "needs mdis between 1 and 40",
+            "got 0",
+        ),
+        (
+            json!({ "supersampler": { "kind": "eedi3", "mdis": 41 } }),
+            "needs mdis between 1 and 40",
+            "got 41",
+        ),
+        (
+            json!({ "supersampler": { "kind": "eedi3", "vcheck": 4 } }),
+            "needs vcheck between 0 and 3",
+            "got 4",
+        ),
+        (
+            json!({ "supersampler": { "kind": "eedi3", "vthresh": [0, 64, 4] } }),
+            "needs a finite vthresh[0] of at least 1e-30",
+            "got 0.0",
+        ),
+    ];
+
+    for (value, fragment, expected) in cases {
+        let message = refusal(value, grey(16, 16));
+
+        assert!(message.contains(STAGE), "{message}");
+        assert!(message.contains(fragment), "{message}");
+        assert!(message.ends_with(expected), "{message}");
+    }
+
+    let wrong_vthresh = parse_error(json!({ "supersampler": { "kind": "eedi3", "vthresh": [32, 64] } }));
+    assert!(wrong_vthresh.contains(STAGE), "{wrong_vthresh}");
+    assert!(
+        wrong_vthresh.contains("needs vthresh of 3 numbers"),
+        "{wrong_vthresh}"
+    );
+
+    let unknown_field = parse_error(json!({ "supersampler": { "kind": "eedi3", "planes": ["y"] } }));
+    assert!(
+        unknown_field.contains("unknown field `planes`"),
+        "{unknown_field}"
+    );
+
+    let unknown_kind = parse_error(json!({ "supersampler": { "kind": "lanczos" } }));
+    assert!(
+        unknown_kind.contains("unknown variant `lanczos`"),
+        "{unknown_kind}"
+    );
+}
+
+#[test]
+fn supersampler_eedi3_refuses_planes_under_4x4() {
+    let refused = [(grey(3, 16), "3x16"), (grey(16, 3), "16x3"), (grey(2, 2), "2x2")];
+    for (input, found) in refused {
+        let message = refusal(json!({ "supersampler": { "kind": "eedi3" } }), input);
+        let size = format!("got {found}");
+
+        assert!(message.contains(STAGE), "{message}");
+        assert!(
+            message.contains("needs a luma plane of at least 4x4 for EEDI3 supersampling"),
+            "{message}"
+        );
+        assert!(message.ends_with(&size), "{message}");
+    }
+
+    let accepted = produces(json!({ "supersampler": { "kind": "eedi3" } }), grey(4, 4));
+    assert!(accepted.is_ok());
+}
+
+#[test]
+fn supersampler_eedi3_refuses_planes_too_large_to_index_on_either_axis() {
+    let large = grey(32768, 16384);
+    let value = json!({
+        "direction": "vertical",
+        "eedi3": { "mdis": 1 },
+        "supersampler": { "kind": "eedi3", "mdis": 40 },
+    });
+    let message = refusal(value, large);
+
+    assert!(message.contains(STAGE), "{message}");
+    assert!(
+        message.contains("small enough for EEDI3 supersampling with mdis 40"),
+        "{message}"
+    );
+    assert!(message.ends_with("got 32768x16384"), "{message}");
+
+    let swapped = grey(16384, 32768);
+    let value_swapped = json!({
+        "direction": "horizontal",
+        "eedi3": { "mdis": 1 },
+        "supersampler": { "kind": "eedi3", "mdis": 40 },
+    });
+    let swapped_message = refusal(value_swapped, swapped);
+
+    assert!(swapped_message.contains(STAGE), "{swapped_message}");
+    assert!(
+        swapped_message.contains("small enough for EEDI3 supersampling with mdis 40"),
+        "{swapped_message}"
+    );
+    assert!(swapped_message.ends_with("got 16384x32768"), "{swapped_message}");
 }

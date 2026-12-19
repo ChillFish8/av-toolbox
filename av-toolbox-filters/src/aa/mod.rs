@@ -3,6 +3,7 @@ pub(crate) mod direction;
 pub(crate) mod eedi2;
 pub(crate) mod eedi3;
 pub(crate) mod sangnom;
+pub(crate) mod supersampler;
 #[cfg(test)]
 mod tests;
 

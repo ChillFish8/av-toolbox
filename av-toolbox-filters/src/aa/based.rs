@@ -34,7 +34,7 @@ use av_toolbox_cubek::neighbourhood::{
     median_of_three,
     smooth,
 };
-use av_toolbox_cubek::resize::{Kernel, ResizePlanes, Weights, apply_float, centred_taps, upload};
+use av_toolbox_cubek::resize::{Kernel, ResizePlanes, Weights, apply_float, centred_taps, taps, upload};
 use av_toolbox_cubek::{DevicePlane, assert_plane};
 use av_toolbox_gpu::{
     BuildContext,
@@ -59,6 +59,14 @@ use av_toolbox_models::Store;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 
+use super::supersampler::{
+    BasedSupersampler,
+    HalvingAlignment,
+    SupersamplerArgs,
+    SupersamplerPlan,
+    checked_supersampler_plan,
+    resolve_supersampler,
+};
 use crate::aa::direction::{Direction, run_direction};
 use crate::aa::eedi3::{
     Eedi3FieldPass,
@@ -70,10 +78,10 @@ use crate::aa::eedi3::{
     indexable,
     thresholds_for,
 };
-use crate::artcnn::{ModelName, Supersampler, locate};
+use crate::artcnn::ModelName;
 use crate::bits::bits_of;
 use crate::checks::{between_f32, between_u32};
-use crate::cnn::{PrecisionName, checked_precision};
+use crate::cnn::PrecisionName;
 use crate::codes::CodeValues;
 use crate::dispatch::gpu_error;
 use crate::masked::{
@@ -125,12 +133,15 @@ pub(crate) struct BasedArgs {
     /// is used as it is.
     #[serde(default)]
     pub(crate) pscale: f32,
+    /// Which 2x supersampler doubles luma, defaulting to ArtCNN `r8f64` at `f16`.
+    #[serde(default)]
+    pub(crate) supersampler: Option<SupersamplerArgs>,
     /// ArtCNN's network: `r8f64`, or the larger and slower `r16f96`.
     #[serde(default)]
-    pub(crate) model: ModelName,
+    pub(crate) model: Option<ModelName>,
     /// ArtCNN's feature map precision: `f16`, or the slower and more exact `f32`.
     #[serde(default)]
-    pub(crate) precision: PrecisionName,
+    pub(crate) precision: Option<PrecisionName>,
     /// Whether to take the median of the result, the input and a bilateral of the result, which removes
     /// halos.
     #[serde(default = "enabled")]
@@ -293,16 +304,17 @@ fn checked_luma(width: u32, height: u32, direction: Direction, mdis: u32) -> Res
     Ok(())
 }
 
-/// The input format and EEDI3's checked arguments, once `args` and the bound inputs are checked.
+/// The input format and checked settings, once `args` and the bound inputs are checked.
 #[derive(Debug)]
 pub(crate) struct Plan {
     pub(crate) input: FrameFormat,
     pub(crate) arguments: Eedi3Arguments,
+    pub(crate) supersampler: SupersamplerPlan,
     /// Whether a mask is bound.
     pub(crate) masked: bool,
 }
 
-/// The stage's plan, once `args` and the bound inputs are checked and the model is found in `store`.
+/// The stage's plan, once `args`, the bound inputs, and the chosen supersampler are checked.
 pub(crate) fn planned(
     capabilities: &Capabilities,
     args: &BasedArgs,
@@ -318,22 +330,30 @@ pub(crate) fn planned(
         return Err(mask_without_merge());
     }
 
+    let supersampler = resolve_supersampler(STAGE, args.supersampler.as_ref(), args.model, args.precision)?;
     let arguments = checked_settings(args)?;
     checked_luma(input.width, input.height, args.direction, arguments.mdis)?;
-    checked_precision(STAGE, capabilities, args.precision)?;
-    locate(STAGE, store, args.model)?;
+    checked_supersampler_plan(
+        STAGE,
+        capabilities,
+        store,
+        &supersampler,
+        input.width,
+        input.height,
+    )?;
 
     Ok(Plan {
         input,
         arguments,
+        supersampler,
         masked: mask.is_some(),
     })
 }
 
-/// Anti-aliases luma the way vs-jetpack's `based_aa` does, running EEDI3 on an ArtCNN supersample and
+/// Anti-aliases luma the way vs-jetpack's `based_aa` does, running EEDI3 on a 2x supersample and
 /// merging the result back through an edge mask.
 ///
-/// It runs as a single instance, since it holds ArtCNN's tiles and several doubled planes.
+/// It runs as a single instance, since it holds the supersampler and several doubled planes.
 pub(crate) struct Based;
 
 impl StageDefinition for Based {
@@ -348,7 +368,7 @@ impl StageDefinition for Based {
     }
 
     fn description() -> &'static str {
-        "Anti-aliases luma by doubling it with ArtCNN, running EEDI3, then halving it.\n\n\
+        "Anti-aliases luma by doubling it with ArtCNN or EEDI3, running EEDI3, then halving it.\n\n\
          Other planes pass through unchanged. It is slower than `aa/eedi3` alone."
     }
 
@@ -411,7 +431,15 @@ impl FilterDefinition for Based {
         let input = plan.input;
 
         let bits = bits_of(input.sample);
-        let chain = BasedChain::new(context, &args, &plan.arguments, bits, input.width, input.height)?;
+        let chain = BasedChain::new(
+            context,
+            &args,
+            &plan.arguments,
+            &plan.supersampler,
+            bits,
+            input.width,
+            input.height,
+        )?;
 
         let channels = input.channels();
         let selected = channels.iter().map(|channel| *channel == Channel::Y).collect();
@@ -458,16 +486,29 @@ pub struct EdgePlanes<'a> {
     pub bound: bool,
 }
 
-/// The box tables that halve a doubled plane on each axis.
+/// The tap tables that halve a doubled plane on each axis.
 struct Halving {
     across: Weights,
     down: Weights,
 }
 
 impl Halving {
-    fn new(client: &GpuClient, width: u32, height: u32) -> Result<Self, StageError> {
-        let across_taps = centred_taps(2 * width, width, &Kernel::Box);
-        let down_taps = centred_taps(2 * height, height, &Kernel::Box);
+    fn new(
+        client: &GpuClient,
+        width: u32,
+        height: u32,
+        alignment: HalvingAlignment,
+    ) -> Result<Self, StageError> {
+        let (across_taps, down_taps) = match alignment {
+            HalvingAlignment::Centered => (
+                centred_taps(2 * width, width, &Kernel::Box),
+                centred_taps(2 * height, height, &Kernel::Box),
+            ),
+            HalvingAlignment::FieldDoubled => (
+                taps(width, 2.0, 0.0, &Kernel::Bilinear),
+                taps(height, 2.0, 0.0, &Kernel::Bilinear),
+            ),
+        };
         let across = upload(client, &across_taps).map_err(|error| gpu_error(STAGE, error))?;
         let down = upload(client, &down_taps).map_err(|error| gpu_error(STAGE, error))?;
 
@@ -517,7 +558,7 @@ impl TurnedClips {
 /// Everything `aa/based` settles at build, which runs its chain on a luma plane of one size.
 pub(crate) struct BasedChain {
     client: GpuClient,
-    supersampler: Supersampler,
+    supersampler: BasedSupersampler,
     settings: Eedi3Settings,
     direction: Direction,
     /// `(mask_thr * 2^(bits - 8))^2`, the squared gradient a built mask sample is set at.
@@ -530,24 +571,25 @@ pub(crate) struct BasedChain {
 }
 
 impl BasedChain {
-    /// Loads ArtCNN and settles every setting for a `width` by `height` luma plane of `bits` per sample.
+    /// Builds the supersampler and settles every setting for a `width` by `height` luma plane of `bits`
+    /// per sample.
     fn new(
         context: &BuildContext,
         args: &BasedArgs,
         arguments: &Eedi3Arguments,
+        supersampler_plan: &SupersamplerPlan,
         bits: u32,
         width: u32,
         height: u32,
     ) -> Result<Self, StageError> {
-        // eedi3 reads whole codes, so the supersampled clip is rounded.
-        let supersampler =
-            Supersampler::load(STAGE, context, args.model, args.precision, width, height, true)?;
+        let supersampler = BasedSupersampler::build(STAGE, context, supersampler_plan, bits, width, height)?;
+        let alignment = supersampler.alignment();
 
         let client = context.client().clone();
         let settings = Eedi3Settings::new(arguments, bits);
         let threshold = prewitt_threshold(args.mask_thr, bits);
         let keep = (args.pscale != 1.0).then_some(1.0 - args.pscale);
-        let halving = Halving::new(&client, width, height)?;
+        let halving = Halving::new(&client, width, height, alignment)?;
         let peak = ((1u32 << bits) - 1) as f32;
 
         Ok(Self {
@@ -586,8 +628,14 @@ impl BasedChain {
             None => self.peak,
         };
 
-        self.supersampler
-            .run(&self.client, context, planes.luma, self.peak, planes.supersampled)?;
+        self.supersampler.run(
+            STAGE,
+            &self.client,
+            context,
+            planes.luma,
+            self.peak,
+            planes.supersampled,
+        )?;
 
         let mclip = planes.edges.map(|edges| edges.mclip);
         self.antialias(
@@ -757,7 +805,7 @@ impl BasedChain {
             .map_err(|error| gpu_error(STAGE, error))
     }
 
-    /// Averages each 2x2 block of `input` into `output`.
+    /// Halves `input` into `output` using the stage's halving alignment.
     fn halve(
         &self,
         context: &FrameContext,
@@ -928,7 +976,7 @@ impl Filter for Antialiaser {
 /// Runs `aa/based` with `args` on one luma plane of `bits` per sample, writing every step's result into
 /// `planes`.
 ///
-/// `planes.edges` must be given exactly when `edge_mask` is set. ArtCNN is loaded and warmed up before
+/// `planes.edges` must be given exactly when `edge_mask` is set. The chosen supersampler is built before
 /// the run.
 #[cfg(feature = "test-support")]
 pub fn based_stages<'de, D: Deserializer<'de>>(
@@ -945,6 +993,8 @@ pub fn based_stages<'de, D: Deserializer<'de>>(
 
     between_u32(STAGE, "bits", bits, 8, 16)?;
 
+    let supersampler_plan =
+        resolve_supersampler(STAGE, args.supersampler.as_ref(), args.model, args.precision)?;
     let arguments = checked_settings(&args)?;
     if args.edge_mask != planes.edges.is_some() {
         return Err(edges_mismatch(args.edge_mask));
@@ -954,7 +1004,19 @@ pub fn based_stages<'de, D: Deserializer<'de>>(
     let height = planes.luma.height();
     checked_luma(width, height, args.direction, arguments.mdis)?;
 
-    let chain = BasedChain::new(context, &args, &arguments, bits, width, height)?;
+    let capabilities = context.capabilities();
+    let store = Store::from_environment();
+    checked_supersampler_plan(STAGE, capabilities, &store, &supersampler_plan, width, height)?;
+
+    let chain = BasedChain::new(
+        context,
+        &args,
+        &arguments,
+        &supersampler_plan,
+        bits,
+        width,
+        height,
+    )?;
     let frame_context = context.frame_context();
 
     chain.run(&frame_context, planes)
