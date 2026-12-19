@@ -1,4 +1,4 @@
-slices = ["common", "eedi2", "eedi3", "sangnom"]
+slices = ["common", "eedi2", "eedi3", "nnedi3", "sangnom"]
 
 [subgroup_sizes]
 eedi3_path_w64_kernel = 64

@@ -9,10 +9,11 @@ publish = false
 crate-type = ["dylib", "lib"]
 
 [features]
-default = ["common", "eedi2", "eedi3", "sangnom"]
+default = ["common", "eedi2", "eedi3", "nnedi3", "sangnom"]
 common = []
 eedi2 = []
 eedi3 = []
+nnedi3 = []
 sangnom = []
 
 [dependencies]
