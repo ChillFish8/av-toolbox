@@ -3,14 +3,20 @@ name: Release dependencies
 on:
   release:
     types: [published]
-  # A dispatch run is a dry run. It rebuilds and checks every pack and uploads the zips as workflow artifacts
-  # without attaching them to a release.
+  # A dispatch run is a dry run by default. It rebuilds and checks every pack and uploads the zips as workflow
+  # artifacts without attaching them to a release. Set `attach` with an explicit `version` to upload the packs to an
+  # existing GitHub Release (replacing any matching assets).
   workflow_dispatch:
     inputs:
       version:
         description: "Version to build, e.g. 0.2.0. Defaults to the Cargo.toml version."
         required: false
         type: string
+      attach:
+        description: "Attach the built packs to the existing v<version> GitHub Release."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -21,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      attach_tag: ${{ steps.version.outputs.attach_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -31,6 +38,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           DISPATCH_VERSION: ${{ inputs.version }}
+          ATTACH: ${{ inputs.attach }}
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/resolve-version.sh
 
   build:
@@ -93,8 +102,16 @@ jobs:
         with:
           files: release-assets/*
 
+      # --clobber replaces the assets a failed or partial run left behind.
+      - name: Attach the packs to the existing GitHub Release
+        if: github.event_name != 'release' && needs.resolve-version.outputs.attach_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-version.outputs.attach_tag }}
+        run: gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+
       - name: Report the dry run
-        if: github.event_name != 'release'
+        if: github.event_name != 'release' && needs.resolve-version.outputs.attach_tag == ''
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
