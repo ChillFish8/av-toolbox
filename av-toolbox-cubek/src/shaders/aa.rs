@@ -2000,12 +2000,12 @@ pub const NNEDI3_PRESCREEN_NEW_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[0],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x0000003c,
-    push_bytes: 36,
-    workgroup: [64, 1, 1],
+    push_bytes: 28,
+    workgroup: [32, 4, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xb10955b100bd9c33,
+    source_hash: 0x4750512c679cf0e7,
 };
 
 pub const NNEDI3_PRESCREEN_OLD_KERNEL: KernelEntry = KernelEntry {
@@ -2025,12 +2025,12 @@ pub const NNEDI3_PRESCREEN_OLD_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[0],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x0000003c,
-    push_bytes: 36,
-    workgroup: [256, 1, 1],
+    push_bytes: 28,
+    workgroup: [64, 4, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xe111e98aa210c0de,
+    source_hash: 0x647aeaebfc873d46,
 };
 
 pub const PSCALE_BLEND_KERNEL: KernelEntry = KernelEntry {

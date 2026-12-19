@@ -790,3 +790,95 @@ fn nnedi3_field_rejects_aliased_input_and_output() {
         Nnedi3Clamp::Peak,
     );
 }
+
+#[test]
+fn prescreen_tile_boundaries_match_reference() {
+    let backend = backend();
+    let client = backend.client();
+    let mut summary = Nnedi3MatchSummary::default();
+    let widths = [1u32, 3, 4, 5, 63, 64, 65, 127, 128, 129, 255, 256, 257];
+    let heights = [2u32, 4, 6, 8, 10, 14, 18];
+    let bits = 10u32;
+
+    for pscrn in [1u32, 2, 3, 4] {
+        let arguments = Nnedi3Arguments {
+            nsize: 4,
+            nns: 0,
+            qual: 1,
+            etype: 0,
+            pscrn,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0x1600 + u64::from(pscrn));
+        let weights = Nnedi3Weights::upload(client, &prepared).expect("NNEDI3 weights should upload");
+
+        for (height_index, &height) in heights.iter().enumerate() {
+            for (width_index, &width) in widths.iter().enumerate() {
+                let seed = 0x1700 + u64::from(pscrn) * 200 + (height_index as u64) * 20 + width_index as u64;
+                let input = make_test_plane(width, height, bits, seed);
+                let plane_bytes = size_of_val(input.as_slice());
+                let input_buf = upload_f32(client, &input);
+                let output_buf = empty(client, plane_bytes);
+
+                let field_sizes = nnedi3_scratch(width, height, false);
+                let field_rebuilt = empty(client, field_sizes.rebuilt);
+                let field_queue = empty(client, field_sizes.queue);
+                let field_counter = empty(client, field_sizes.counter);
+
+                for offset in 0..=1 {
+                    let clamp = if offset == 0 {
+                        Nnedi3Clamp::StoreLimit
+                    } else {
+                        Nnedi3Clamp::Peak
+                    };
+                    let reference = reference_nnedi3_field(&input, width, height, offset, &prepared, clamp);
+                    let input_plane = plane(&input_buf, width, height);
+                    let output_plane = plane(&output_buf, width, height);
+                    let scratch = Nnedi3Scratch {
+                        rebuilt: &field_rebuilt,
+                        queue: &field_queue,
+                        counter: &field_counter,
+                    };
+                    nnedi3_field(
+                        client,
+                        input_plane,
+                        output_plane,
+                        scratch,
+                        offset,
+                        &weights,
+                        clamp,
+                    )
+                    .expect("nnedi3_field should succeed");
+
+                    let found_rebuilt = read_f32(client, &field_rebuilt);
+                    let found_output = read_f32(client, &output_buf);
+                    let label = format!("tile_field pscrn={pscrn} {width}x{height} offset={offset}");
+                    let case_summary =
+                        assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+                    summary.accumulate(case_summary);
+                }
+
+                let fields_sizes = nnedi3_scratch(width, height, true);
+                let fields_rebuilt = empty(client, fields_sizes.rebuilt);
+                let fields_queue = empty(client, fields_sizes.queue);
+                let fields_counter = empty(client, fields_sizes.counter);
+                let merge_ref = reference_nnedi3_fields(&input, width, height, &prepared);
+                let input_plane = plane(&input_buf, width, height);
+                let output_plane = plane(&output_buf, width, height);
+                let scratch = Nnedi3Scratch {
+                    rebuilt: &fields_rebuilt,
+                    queue: &fields_queue,
+                    counter: &fields_counter,
+                };
+                nnedi3_fields(client, input_plane, output_plane, scratch, &weights)
+                    .expect("nnedi3_fields should succeed");
+
+                let found_merged = read_f32(client, &output_buf);
+                let label = format!("tile_fields pscrn={pscrn} {width}x{height}");
+                let merge_summary = assert_nnedi3_merge_matches(&found_merged, &merge_ref, width, &label);
+                summary.accumulate(merge_summary);
+            }
+        }
+    }
+
+    summary.assert_rates("prescreen_tile_boundaries");
+}

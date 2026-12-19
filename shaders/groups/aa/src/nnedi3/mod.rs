@@ -26,26 +26,13 @@ pub(crate) fn clamp_col(col: i32, width: u32) -> u32 {
 }
 
 #[inline(always)]
-pub(crate) fn read_kept(input: &[f32], width: u32, height: u32, parity: u32, row: i32, col: i32) -> f32 {
-    let clamped_row = clamp_kept_row(row, parity, height);
-    let clamped_col = clamp_col(col, width);
-    let index = (clamped_row * width + clamped_col) as usize;
-    unsafe { *input.index_unchecked(index) }
-}
-
-#[inline(always)]
 pub(crate) fn elliott(value: f32) -> f32 {
     let denom = 1.0 + value.abs();
     value / denom
 }
 
 #[inline(always)]
-pub(crate) fn cubic_sample(input: &[f32], width: u32, height: u32, parity: u32, row: i32, col: i32) -> f32 {
-    let sample_a = read_kept(input, width, height, parity, row - 3, col);
-    let sample_b = read_kept(input, width, height, parity, row - 1, col);
-    let sample_c = read_kept(input, width, height, parity, row + 1, col);
-    let sample_d = read_kept(input, width, height, parity, row + 3, col);
-
+pub(crate) fn cubic_from_samples(sample_a: f32, sample_b: f32, sample_c: f32, sample_d: f32) -> f32 {
     let term_a = (-3.0 / 32.0) * sample_a;
     let term_b = (19.0 / 32.0) * sample_b;
     let term_c = (19.0 / 32.0) * sample_c;

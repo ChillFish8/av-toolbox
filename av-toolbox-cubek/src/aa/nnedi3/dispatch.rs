@@ -3,7 +3,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::weights::Nnedi3Weights;
 use crate::DevicePlane;
-use crate::dispatch::{launch_groups, launch_indirect, row_stride_1d};
+use crate::dispatch::{launch_groups, launch_indirect};
 use crate::plane::{are_distinct, assert_holds, assert_plane};
 use crate::shaders::aa::{
     NNEDI3_PREDICT_8X4_KERNEL,
@@ -52,8 +52,6 @@ struct Nnedi3PrescreenPush {
     height: u32,
     first_rebuilt: u32,
     row_step: u32,
-    total_units: u32,
-    row_stride: u32,
     pixels_per_wg: u32,
     clamp_limit: f32,
     peak: f32,
@@ -244,53 +242,40 @@ fn run_prescreen_and_predict(
         output.range(),
     ];
 
-    if pscrn == 1 {
-        let workgroup_x = NNEDI3_PRESCREEN_OLD_KERNEL.workgroup[0];
-        let (groups, row_stride) = row_stride_1d(max_items, workgroup_x, max_workgroups);
-        let push = Nnedi3PrescreenPush {
-            width,
-            height,
-            first_rebuilt,
-            row_step,
-            total_units: max_items as u32,
-            row_stride,
-            pixels_per_wg: prescreen_pixels_per_wg,
-            clamp_limit: fused.clamp_limit,
-            peak: fused.peak,
-        };
-        launch_groups(
-            client,
-            &NNEDI3_PRESCREEN_OLD_KERNEL,
-            &prescreen_spec,
-            &push,
-            &bindings,
-            groups,
-        )?;
+    let groups_y = (height / 2).div_ceil(4);
+    let groups_z = if row_step == 1 { 2 } else { 1 };
+    let (prescreen_kernel, groups_x) = if pscrn == 1 {
+        (&NNEDI3_PRESCREEN_OLD_KERNEL, width.div_ceil(64))
     } else {
-        let groups_per_row = width.div_ceil(4) as usize;
-        let total_units = (rebuilt_rows as usize) * groups_per_row;
-        let workgroup_x = NNEDI3_PRESCREEN_NEW_KERNEL.workgroup[0];
-        let (groups, row_stride) = row_stride_1d(total_units, workgroup_x, max_workgroups);
-        let push = Nnedi3PrescreenPush {
-            width,
-            height,
-            first_rebuilt,
-            row_step,
-            total_units: total_units as u32,
-            row_stride,
-            pixels_per_wg: prescreen_pixels_per_wg,
-            clamp_limit: fused.clamp_limit,
-            peak: fused.peak,
-        };
-        launch_groups(
-            client,
-            &NNEDI3_PRESCREEN_NEW_KERNEL,
-            &prescreen_spec,
-            &push,
-            &bindings,
-            groups,
-        )?;
-    }
+        (&NNEDI3_PRESCREEN_NEW_KERNEL, width.div_ceil(128))
+    };
+    let prescreen_groups = [groups_x, groups_y, groups_z];
+    assert!(
+        prescreen_groups[0] <= max_workgroups[0]
+            && prescreen_groups[1] <= max_workgroups[1]
+            && prescreen_groups[2] <= max_workgroups[2],
+        "nnedi3 prescreen workgroups {:?} exceed device limit {:?}",
+        prescreen_groups,
+        max_workgroups
+    );
+
+    let push = Nnedi3PrescreenPush {
+        width,
+        height,
+        first_rebuilt,
+        row_step,
+        pixels_per_wg: prescreen_pixels_per_wg,
+        clamp_limit: fused.clamp_limit,
+        peak: fused.peak,
+    };
+    launch_groups(
+        client,
+        prescreen_kernel,
+        &prescreen_spec,
+        &push,
+        &bindings,
+        prescreen_groups,
+    )?;
 
     if needs_prepare {
         let prepare_push = Nnedi3PrepareIndirectPush {

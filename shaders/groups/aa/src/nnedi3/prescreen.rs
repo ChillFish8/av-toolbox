@@ -1,12 +1,4 @@
-use av_toolbox_shader_common::coords::linear_id_2d;
-use spirv_std::arch::{
-    IndexUnchecked,
-    atomic_i_add,
-    atomic_load,
-    atomic_store,
-    atomic_u_max,
-    workgroup_memory_barrier_with_group_sync,
-};
+use spirv_std::arch::{IndexUnchecked, atomic_i_add, atomic_u_max, workgroup_memory_barrier_with_group_sync};
 use spirv_std::glam::UVec3;
 use spirv_std::memory::{Scope, Semantics};
 use spirv_std::spirv;
@@ -16,11 +8,26 @@ use super::{
     OutputBounds,
     clamp_col,
     clamp_kept_row,
-    copy_paired_kept,
-    cubic_sample,
+    cubic_from_samples,
     elliott,
     write_rebuilt_sample,
 };
+
+const OLD_TILE_ROWS: u32 = 7;
+const OLD_TILE_STRIDE: u32 = 76;
+const OLD_TILE_LEN: u32 = OLD_TILE_ROWS * OLD_TILE_STRIDE;
+const OLD_TILE_SIZE: usize = OLD_TILE_LEN as usize;
+const OLD_WG_THREADS: u32 = 256;
+const OLD_SCAN_STEPS: u32 = 8;
+const OLD_SCAN_SIZE: usize = (OLD_WG_THREADS * 2) as usize;
+
+const NEW_TILE_ROWS: u32 = 7;
+const NEW_TILE_STRIDE: u32 = 140;
+const NEW_TILE_LEN: u32 = NEW_TILE_ROWS * NEW_TILE_STRIDE;
+const NEW_TILE_SIZE: usize = NEW_TILE_LEN as usize;
+const NEW_WG_THREADS: u32 = 128;
+const NEW_SCAN_STEPS: u32 = 7;
+const NEW_SCAN_SIZE: usize = (NEW_WG_THREADS * 2) as usize;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -29,8 +36,6 @@ pub struct Nnedi3PrescreenPush {
     pub height: u32,
     pub first_rebuilt: u32,
     pub row_step: u32,
-    pub total_units: u32,
-    pub row_stride: u32,
     pub pixels_per_wg: u32,
     pub clamp_limit: f32,
     pub peak: f32,
@@ -41,6 +46,15 @@ pub struct Nnedi3PrescreenPush {
 pub struct Nnedi3PrepareIndirectPush {
     pub pixels_per_wg: u32,
     pub group_stride: u32,
+}
+
+#[inline(always)]
+fn row_base_for_wg(push: &Nnedi3PrescreenPush, wg_id: UVec3) -> u32 {
+    if push.row_step == 1 {
+        wg_id.y * 8 + wg_id.z
+    } else {
+        push.first_rebuilt + wg_id.y * 8
+    }
 }
 
 #[inline(always)]
@@ -99,6 +113,44 @@ fn update_indirect_groups_x(counter: &mut [u32], base: u32, total: u32, pixels_p
     }
 }
 
+#[inline(always)]
+fn hillis_steele_exclusive_scan<const THREADS: u32, const LOG2_THREADS: u32, const SCAN_LEN: usize>(
+    scan: &mut [u32; SCAN_LEN],
+    flat_lid: u32,
+    need_count: u32,
+) -> (u32, u32) {
+    unsafe {
+        *scan.index_unchecked_mut(flat_lid as usize) = need_count;
+    }
+    workgroup_memory_barrier_with_group_sync();
+
+    let mut step = 0u32;
+    while step < LOG2_THREADS {
+        let offset = 1u32 << step;
+        let src_base = if (step & 1) == 0 { 0 } else { THREADS };
+        let dst_base = if (step & 1) == 0 { THREADS } else { 0 };
+
+        let mut sum = unsafe { *scan.index_unchecked((src_base + flat_lid) as usize) };
+        if flat_lid >= offset {
+            let prev = unsafe { *scan.index_unchecked((src_base + flat_lid - offset) as usize) };
+            sum += prev;
+        }
+
+        unsafe {
+            *scan.index_unchecked_mut((dst_base + flat_lid) as usize) = sum;
+        }
+        workgroup_memory_barrier_with_group_sync();
+
+        step += 1;
+    }
+
+    let final_base = if (LOG2_THREADS & 1) == 1 { THREADS } else { 0 };
+    let inclusive = unsafe { *scan.index_unchecked((final_base + flat_lid) as usize) };
+    let total = unsafe { *scan.index_unchecked((final_base + THREADS - 1) as usize) };
+    let local_slot = inclusive - need_count;
+    (local_slot, total)
+}
+
 #[spirv(compute(threads(1)))]
 pub fn nnedi3_prepare_indirect_kernel(
     #[spirv(push_constant)] push: &Nnedi3PrepareIndirectPush,
@@ -130,9 +182,9 @@ pub fn nnedi3_prepare_indirect_kernel(
 }
 
 #[expect(clippy::too_many_arguments)]
-#[spirv(compute(threads(256)))]
+#[spirv(compute(threads(64, 4)))]
 pub fn nnedi3_prescreen_old_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] push: &Nnedi3PrescreenPush,
     #[spirv(spec_constant(id = 0, default = 0))] output_mode: u32,
@@ -142,24 +194,51 @@ pub fn nnedi3_prescreen_old_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
-    #[spirv(workgroup)] wg_count: &mut [u32; 1],
+    #[spirv(workgroup)] tile: &mut [f32; OLD_TILE_SIZE],
+    #[spirv(workgroup)] scan: &mut [u32; OLD_SCAN_SIZE],
     #[spirv(workgroup)] wg_base: &mut [u32; 1],
 ) {
-    let unit_index = linear_id_2d(gid.x, gid.y, push.row_stride);
-    let in_bounds = unit_index < push.total_units;
+    let row_base = row_base_for_wg(push, wg_id);
+    let parity = 1 - (row_base & 1);
+    let wg_col_base = wg_id.x * 64;
+    let flat_lid = lid.y * 64 + lid.x;
+
+    let mut tile_index = flat_lid;
+    while tile_index < OLD_TILE_LEN {
+        let tile_row = tile_index / OLD_TILE_STRIDE;
+        let tile_col = tile_index % OLD_TILE_STRIDE;
+        let sample_row = row_base as i32 - 3 + (tile_row * 2) as i32;
+        let clamped_row = clamp_kept_row(sample_row, parity, push.height);
+        let sample_col = wg_col_base as i32 - 5 + tile_col as i32;
+        let clamped_col = clamp_col(sample_col, push.width);
+        let input_index = (clamped_row * push.width + clamped_col) as usize;
+        let sample = unsafe { *input.index_unchecked(input_index) };
+        unsafe {
+            *tile.index_unchecked_mut(tile_index as usize) = sample;
+        }
+
+        tile_index += OLD_WG_THREADS;
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let row = row_base + lid.y * 2;
+    let col = wg_col_base + lid.x;
+    let in_bounds = col < push.width && row < push.height;
 
     let mut needs_predict = false;
     let mut sample_pos = 0u32;
 
     if in_bounds {
-        let field_row = unit_index / push.width;
-        let col = unit_index % push.width;
-        let row = push.first_rebuilt + push.row_step * field_row;
-        let parity = 1 - (row & 1);
         sample_pos = row * push.width + col;
 
         if output_mode == OUTPUT_FIELD {
-            copy_paired_kept(input, output, row, col, push.width);
+            let kept_tile_index = ((lid.y + 1 + parity) * OLD_TILE_STRIDE + (lid.x + 5)) as usize;
+            let kept = unsafe { *tile.index_unchecked(kept_tile_index) };
+            let kept_pos = ((row ^ 1) * push.width + col) as usize;
+            unsafe {
+                *output.index_unchecked_mut(kept_pos) = kept;
+            }
         }
 
         let mut h0 = 0.0f32;
@@ -169,16 +248,12 @@ pub fn nnedi3_prescreen_old_kernel(
 
         let mut row_offset = 0u32;
         while row_offset < 4 {
-            let sample_row = row as i32 - 3 + (row_offset * 2) as i32;
-            let clamped_row = clamp_kept_row(sample_row, parity, push.height);
-            let row_base = clamped_row * push.width;
+            let tile_row_base = (lid.y + row_offset) * OLD_TILE_STRIDE + lid.x;
             let tap_row = row_offset * 12;
 
             let mut col_offset = 0u32;
             while col_offset < 12 {
-                let sample_col = col as i32 - 5 + col_offset as i32;
-                let clamped_col = clamp_col(sample_col, push.width);
-                let sample = unsafe { *input.index_unchecked((row_base + clamped_col) as usize) };
+                let sample = unsafe { *tile.index_unchecked((tile_row_base + col_offset) as usize) };
                 let tap = (tap_row + col_offset) as usize;
 
                 let w0 = unsafe { *prescreener.index_unchecked(tap) };
@@ -236,7 +311,15 @@ pub fn nnedi3_prescreen_old_kernel(
         let keep = if q0 < q1 { q1 } else { q0 };
         let other = if q2 < q3 { q3 } else { q2 };
         if other <= keep {
-            let cubic = cubic_sample(input, push.width, push.height, parity, row as i32, col as i32);
+            let center_col = lid.x + 5;
+            let sample_a = unsafe { *tile.index_unchecked((lid.y * OLD_TILE_STRIDE + center_col) as usize) };
+            let sample_b =
+                unsafe { *tile.index_unchecked(((lid.y + 1) * OLD_TILE_STRIDE + center_col) as usize) };
+            let sample_c =
+                unsafe { *tile.index_unchecked(((lid.y + 2) * OLD_TILE_STRIDE + center_col) as usize) };
+            let sample_d =
+                unsafe { *tile.index_unchecked(((lid.y + 3) * OLD_TILE_STRIDE + center_col) as usize) };
+            let cubic = cubic_from_samples(sample_a, sample_b, sample_c, sample_d);
             let bounds = OutputBounds {
                 clamp_limit: push.clamp_limit,
                 peak: push.peak,
@@ -247,41 +330,20 @@ pub fn nnedi3_prescreen_old_kernel(
         }
     }
 
-    let count_slot = unsafe { wg_count.index_unchecked_mut(0) };
-    if lid.x == 0 {
+    let need_count = u32::from(needs_predict);
+    let (local_slot, total) = hillis_steele_exclusive_scan::<OLD_WG_THREADS, OLD_SCAN_STEPS, OLD_SCAN_SIZE>(
+        scan, flat_lid, need_count,
+    );
+
+    if flat_lid == 0 && total > 0 {
+        let global_counter = unsafe { counter.index_unchecked_mut(0) };
+        let base = unsafe {
+            atomic_i_add::<u32, { Scope::Device as u32 }, { Semantics::NONE.bits() }>(global_counter, total)
+        };
         unsafe {
-            atomic_store::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(count_slot, 0);
+            *wg_base.index_unchecked_mut(0) = base;
         }
-    }
-
-    workgroup_memory_barrier_with_group_sync();
-
-    let mut local_slot = 0u32;
-    if needs_predict {
-        local_slot = unsafe {
-            atomic_i_add::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(count_slot, 1)
-        };
-    }
-
-    workgroup_memory_barrier_with_group_sync();
-
-    if lid.x == 0 {
-        let total = unsafe {
-            atomic_load::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(count_slot)
-        };
-        if total > 0 {
-            let global_counter = unsafe { counter.index_unchecked_mut(0) };
-            let base = unsafe {
-                atomic_i_add::<u32, { Scope::Device as u32 }, { Semantics::NONE.bits() }>(
-                    global_counter,
-                    total,
-                )
-            };
-            unsafe {
-                *wg_base.index_unchecked_mut(0) = base;
-            }
-            update_indirect_groups_x(counter, base, total, push.pixels_per_wg);
-        }
+        update_indirect_groups_x(counter, base, total, push.pixels_per_wg);
     }
 
     workgroup_memory_barrier_with_group_sync();
@@ -296,9 +358,9 @@ pub fn nnedi3_prescreen_old_kernel(
 }
 
 #[expect(clippy::too_many_arguments)]
-#[spirv(compute(threads(64)))]
+#[spirv(compute(threads(32, 4)))]
 pub fn nnedi3_prescreen_new_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
+    #[spirv(workgroup_id)] wg_id: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] push: &Nnedi3PrescreenPush,
     #[spirv(spec_constant(id = 0, default = 0))] output_mode: u32,
@@ -308,23 +370,42 @@ pub fn nnedi3_prescreen_new_kernel(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] queue: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] counter: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] output: &mut [f32],
-    #[spirv(workgroup)] wg_count: &mut [u32; 1],
+    #[spirv(workgroup)] tile: &mut [f32; NEW_TILE_SIZE],
+    #[spirv(workgroup)] scan: &mut [u32; NEW_SCAN_SIZE],
     #[spirv(workgroup)] wg_base: &mut [u32; 1],
 ) {
-    let unit_index = linear_id_2d(gid.x, gid.y, push.row_stride);
-    let in_bounds = unit_index < push.total_units;
+    let row_base = row_base_for_wg(push, wg_id);
+    let parity = 1 - (row_base & 1);
+    let wg_col_base = wg_id.x * 128;
+    let flat_lid = lid.y * 32 + lid.x;
+
+    let mut tile_index = flat_lid;
+    while tile_index < NEW_TILE_LEN {
+        let tile_row = tile_index / NEW_TILE_STRIDE;
+        let tile_col = tile_index % NEW_TILE_STRIDE;
+        let sample_row = row_base as i32 - 3 + (tile_row * 2) as i32;
+        let clamped_row = clamp_kept_row(sample_row, parity, push.height);
+        let sample_col = wg_col_base as i32 - 6 + tile_col as i32;
+        let clamped_col = clamp_col(sample_col, push.width);
+        let input_index = (clamped_row * push.width + clamped_col) as usize;
+        let sample = unsafe { *input.index_unchecked(input_index) };
+        unsafe {
+            *tile.index_unchecked_mut(tile_index as usize) = sample;
+        }
+
+        tile_index += NEW_WG_THREADS;
+    }
+
+    workgroup_memory_barrier_with_group_sync();
+
+    let row = row_base + lid.y * 2;
+    let col_base = wg_col_base + lid.x * 4;
+    let in_bounds = col_base < push.width && row < push.height;
 
     let mut predict_mask = 0u32;
-    let mut row = 0u32;
-    let mut col_base = 0u32;
 
     if in_bounds {
-        let groups_per_row = push.width.div_ceil(4);
-        let field_row = unit_index / groups_per_row;
-        let group_col = unit_index % groups_per_row;
-        col_base = group_col * 4;
-        row = push.first_rebuilt + push.row_step * field_row;
-        let parity = 1 - (row & 1);
+        let tile_col_base = lid.x * 4;
 
         let mut h0 = 0.0f32;
         let mut h1 = 0.0f32;
@@ -333,16 +414,12 @@ pub fn nnedi3_prescreen_new_kernel(
 
         let mut row_offset = 0u32;
         while row_offset < 4 {
-            let sample_row = row as i32 - 3 + (row_offset * 2) as i32;
-            let clamped_row = clamp_kept_row(sample_row, parity, push.height);
-            let row_base = clamped_row * push.width;
+            let tile_row_base = (lid.y + row_offset) * NEW_TILE_STRIDE + tile_col_base;
             let tap_row = row_offset * 16;
 
             let mut col_offset = 0u32;
             while col_offset < 16 {
-                let sample_col = col_base as i32 - 6 + col_offset as i32;
-                let clamped_col = clamp_col(sample_col, push.width);
-                let sample = unsafe { *input.index_unchecked((row_base + clamped_col) as usize) };
+                let sample = unsafe { *tile.index_unchecked((tile_row_base + col_offset) as usize) };
                 let tap = (tap_row + col_offset) as usize;
 
                 let w0 = unsafe { *prescreener.index_unchecked(tap) };
@@ -380,12 +457,20 @@ pub fn nnedi3_prescreen_new_kernel(
         let d2 = dot4_bias(prescreener, 268, h0, h1, h2, h3, b1_2);
         let d3 = dot4_bias(prescreener, 272, h0, h1, h2, h3, b1_3);
 
+        let kept_tile_row = lid.y + 1 + parity;
         let mut lane = 0u32;
         while lane < 4 {
             let col = col_base + lane;
             if col < push.width {
+                let center_col = tile_col_base + 6 + lane;
+
                 if output_mode == OUTPUT_FIELD {
-                    copy_paired_kept(input, output, row, col, push.width);
+                    let kept_tile_index = (kept_tile_row * NEW_TILE_STRIDE + center_col) as usize;
+                    let kept = unsafe { *tile.index_unchecked(kept_tile_index) };
+                    let kept_pos = ((row ^ 1) * push.width + col) as usize;
+                    unsafe {
+                        *output.index_unchecked_mut(kept_pos) = kept;
+                    }
                 }
 
                 let decision = match lane {
@@ -396,7 +481,18 @@ pub fn nnedi3_prescreen_new_kernel(
                 };
                 if decision > 0.0 {
                     let sample_pos = row * push.width + col;
-                    let cubic = cubic_sample(input, push.width, push.height, parity, row as i32, col as i32);
+                    let sample_a =
+                        unsafe { *tile.index_unchecked((lid.y * NEW_TILE_STRIDE + center_col) as usize) };
+                    let sample_b = unsafe {
+                        *tile.index_unchecked(((lid.y + 1) * NEW_TILE_STRIDE + center_col) as usize)
+                    };
+                    let sample_c = unsafe {
+                        *tile.index_unchecked(((lid.y + 2) * NEW_TILE_STRIDE + center_col) as usize)
+                    };
+                    let sample_d = unsafe {
+                        *tile.index_unchecked(((lid.y + 3) * NEW_TILE_STRIDE + center_col) as usize)
+                    };
+                    let cubic = cubic_from_samples(sample_a, sample_b, sample_c, sample_d);
                     let bounds = OutputBounds {
                         clamp_limit: push.clamp_limit,
                         peak: push.peak,
@@ -412,43 +508,19 @@ pub fn nnedi3_prescreen_new_kernel(
     }
 
     let need_count = predict_mask.count_ones();
-    let count_slot = unsafe { wg_count.index_unchecked_mut(0) };
-    if lid.x == 0 {
+    let (local_slot, total) = hillis_steele_exclusive_scan::<NEW_WG_THREADS, NEW_SCAN_STEPS, NEW_SCAN_SIZE>(
+        scan, flat_lid, need_count,
+    );
+
+    if flat_lid == 0 && total > 0 {
+        let global_counter = unsafe { counter.index_unchecked_mut(0) };
+        let base = unsafe {
+            atomic_i_add::<u32, { Scope::Device as u32 }, { Semantics::NONE.bits() }>(global_counter, total)
+        };
         unsafe {
-            atomic_store::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(count_slot, 0);
+            *wg_base.index_unchecked_mut(0) = base;
         }
-    }
-
-    workgroup_memory_barrier_with_group_sync();
-
-    let mut local_slot = 0u32;
-    if need_count > 0 {
-        local_slot = unsafe {
-            atomic_i_add::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(
-                count_slot, need_count,
-            )
-        };
-    }
-
-    workgroup_memory_barrier_with_group_sync();
-
-    if lid.x == 0 {
-        let total = unsafe {
-            atomic_load::<u32, { Scope::Workgroup as u32 }, { Semantics::NONE.bits() }>(count_slot)
-        };
-        if total > 0 {
-            let global_counter = unsafe { counter.index_unchecked_mut(0) };
-            let base = unsafe {
-                atomic_i_add::<u32, { Scope::Device as u32 }, { Semantics::NONE.bits() }>(
-                    global_counter,
-                    total,
-                )
-            };
-            unsafe {
-                *wg_base.index_unchecked_mut(0) = base;
-            }
-            update_indirect_groups_x(counter, base, total, push.pixels_per_wg);
-        }
+        update_indirect_groups_x(counter, base, total, push.pixels_per_wg);
     }
 
     workgroup_memory_barrier_with_group_sync();
