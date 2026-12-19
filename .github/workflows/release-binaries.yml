@@ -47,13 +47,13 @@ jobs:
         include:
           - os: ubuntu-22.04
             platform: linux-x86
-            features: vulkan,static-ffms2,static-bestsource
+            features: vulkan,static-ffms2,static-bestsource,static-vship,vship-vulkan
             triplet: x64-linux-release
             archive: av-toolbox-linux-x86.tar.gz
             binary: av-toolbox
           - os: windows-latest
             platform: win64-x86
-            features: vulkan,static-ffms2,static-bestsource
+            features: vulkan,static-ffms2,static-bestsource,static-vship,vship-vulkan
             triplet: x64-windows-static-md-release
             archive: av-toolbox-win64-x86.zip
             binary: av-toolbox.exe
@@ -79,14 +79,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # nasm builds av-scenechange's assembly and clang backs ffms2-sys's bindgen. The rest is what vcpkg needs to
-      # build FFmpeg and dav1d.
+      # nasm builds av-scenechange's assembly, clang backs ffms2-sys's bindgen, and libvulkan-dev provides the Vulkan
+      # headers and loader for Vship. The rest is what vcpkg needs to build FFmpeg and dav1d.
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm clang libclang-dev pkg-config ninja-build
+          sudo apt-get install -y --no-install-recommends nasm clang libclang-dev libvulkan-dev pkg-config ninja-build
 
       - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
@@ -100,6 +100,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: '"LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append'
+
+      - name: Install Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        uses: humbletim/setup-vulkan-sdk@v1.2.1
+        with:
+          vulkan-query-version: '1.4.304.1'
+          vulkan-components: 'Vulkan-Headers, Vulkan-Loader'
+          vulkan-use-cache: true
 
       - name: Checkout vcpkg
         shell: bash
@@ -186,11 +194,27 @@ jobs:
             fi
           done
 
+      - name: Check Vship filters are built in
+        if: contains(matrix.features, 'static-vship')
+        shell: bash
+        env:
+          BINARY: target/release/${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          stages="$("${BINARY}" list-stages --kind filter)"
+          for stage in vship/ssimulacra2 vship/butteraugli vship/cvvdp; do
+            if ! echo "${stages}" | grep -q "^${stage} "; then
+              echo "::error::${BINARY} has no ${stage} filter"
+              exit 1
+            fi
+          done
+
       - name: Set up MSVC tools (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      # Fails if the binary still loads BestSource, ffms2, FFmpeg, dav1d or xxHash from the host.
+      # Fails if the binary still loads BestSource, ffms2, FFmpeg, dav1d, xxHash or Vship from the host.
+      # The system Vulkan loader (libvulkan / vulkan-1.dll) is intentionally allowed.
       - name: Check nothing is linked dynamically
         shell: bash
         env:
@@ -203,8 +227,8 @@ jobs:
             Windows) listing="$(dumpbin //dependents "${BINARY}")" ;;
           esac
           echo "${listing}"
-          if echo "${listing}" | grep -Ei 'bestsource|ffms2|avcodec|avformat|avutil|swscale|swresample|dav1d|xxhash'; then
-            echo "::error::${BINARY} links a codec library dynamically"
+          if echo "${listing}" | grep -Ei 'bestsource|ffms2|avcodec|avformat|avutil|swscale|swresample|dav1d|xxhash|vship'; then
+            echo "::error::${BINARY} links a bundled library dynamically"
             exit 1
           fi
 
