@@ -1805,32 +1805,7 @@ pub const NNEDI3_ASSEMBLE_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xdcaaf0067053760d,
-};
-
-pub const NNEDI3_CLEAR_COUNTER_KERNEL: KernelEntry = KernelEntry {
-    name: "nnedi3_clear_counter_kernel",
-    #[cfg(feature = "vulkan")]
-    entry: "nnedi3::prescreen::nnedi3_clear_counter_kernel",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/aa/nnedi3_clear_counter_kernel.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "nnedi3_prescreen_nnedi3_clear_counter_kernel",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/aa/nnedi3_clear_counter_kernel.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0],
-    writable_bindings: 0x00000001,
-    push_bytes: 0,
-    workgroup: [1, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0x4097f8d990e1b0d3,
+    source_hash: 0x1b8519e3a77b89ea,
 };
 
 pub const NNEDI3_MERGE_KERNEL: KernelEntry = KernelEntry {
@@ -1855,7 +1830,7 @@ pub const NNEDI3_MERGE_KERNEL: KernelEntry = KernelEntry {
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xfd8723d43ee8a793,
+    source_hash: 0xdba3a59c834cbe43,
 };
 
 pub const NNEDI3_PREDICT_16X4_KERNEL: KernelEntry = KernelEntry {
@@ -1872,15 +1847,15 @@ pub const NNEDI3_PREDICT_16X4_KERNEL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/aa/nnedi3_predict_16x4_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0],
+    spec_ids: &[0, 1],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000020,
-    push_bytes: 16,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x8121f257ee138049,
+    source_hash: 0x530e3cef8ababf64,
 };
 
 pub const NNEDI3_PREDICT_16X6_KERNEL: KernelEntry = KernelEntry {
@@ -1897,15 +1872,15 @@ pub const NNEDI3_PREDICT_16X6_KERNEL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/aa/nnedi3_predict_16x6_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0],
+    spec_ids: &[0, 1],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000020,
-    push_bytes: 16,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xe1a4b012f2f31e85,
+    source_hash: 0x13fbc1f98594bc59,
 };
 
 pub const NNEDI3_PREDICT_32X4_KERNEL: KernelEntry = KernelEntry {
@@ -1922,15 +1897,15 @@ pub const NNEDI3_PREDICT_32X4_KERNEL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/aa/nnedi3_predict_32x4_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0],
+    spec_ids: &[0, 1],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000020,
-    push_bytes: 16,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xe9ee4de7cfcaf9bf,
+    source_hash: 0x797c39a5f1c68fd9,
 };
 
 pub const NNEDI3_PREDICT_32X6_KERNEL: KernelEntry = KernelEntry {
@@ -1947,15 +1922,15 @@ pub const NNEDI3_PREDICT_32X6_KERNEL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/aa/nnedi3_predict_32x6_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0],
+    spec_ids: &[0, 1],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000020,
-    push_bytes: 16,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x318fbe42827b08c2,
+    source_hash: 0x2d429701f4daa9ce,
 };
 
 pub const NNEDI3_PREDICT_48X6_KERNEL: KernelEntry = KernelEntry {
@@ -1972,15 +1947,15 @@ pub const NNEDI3_PREDICT_48X6_KERNEL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/aa/nnedi3_predict_48x6_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0],
+    spec_ids: &[0, 1],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000020,
-    push_bytes: 16,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x201c56550f3d69b1,
+    source_hash: 0x159b25df9f6743f5,
 };
 
 pub const NNEDI3_PREDICT_8X4_KERNEL: KernelEntry = KernelEntry {
@@ -1997,15 +1972,15 @@ pub const NNEDI3_PREDICT_8X4_KERNEL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/aa/nnedi3_predict_8x4_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0],
+    spec_ids: &[0, 1],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000020,
-    push_bytes: 16,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xa5d7fbe03668efce,
+    source_hash: 0x38b281338637cf8e,
 };
 
 pub const NNEDI3_PREDICT_8X6_KERNEL: KernelEntry = KernelEntry {
@@ -2022,15 +1997,40 @@ pub const NNEDI3_PREDICT_8X6_KERNEL: KernelEntry = KernelEntry {
     msl: include_bytes!("../../shaders/aa/nnedi3_predict_8x6_kernel.msl.zst"),
     #[cfg(feature = "metal")]
     msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[0],
+    spec_ids: &[0, 1],
     bindings: &[0, 1, 2, 3, 4, 5],
     writable_bindings: 0x00000020,
-    push_bytes: 16,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x473169f52408ff4d,
+    source_hash: 0xbcfec1716e1d65f7,
+};
+
+pub const NNEDI3_PREPARE_INDIRECT_KERNEL: KernelEntry = KernelEntry {
+    name: "nnedi3_prepare_indirect_kernel",
+    #[cfg(feature = "vulkan")]
+    entry: "nnedi3::prescreen::nnedi3_prepare_indirect_kernel",
+    #[cfg(feature = "vulkan")]
+    spirv: include_bytes!("../../shaders/aa/nnedi3_prepare_indirect_kernel.spv.zst"),
+    #[cfg(feature = "vulkan")]
+    spirv_dict: Some(SPIRV_DICTIONARY),
+    #[cfg(feature = "metal")]
+    msl_entry: "nnedi3_prescreen_nnedi3_prepare_indirect_kernel",
+    #[cfg(feature = "metal")]
+    msl: include_bytes!("../../shaders/aa/nnedi3_prepare_indirect_kernel.msl.zst"),
+    #[cfg(feature = "metal")]
+    msl_dict: Some(MSL_DICTIONARY),
+    spec_ids: &[],
+    bindings: &[0],
+    writable_bindings: 0x00000001,
+    push_bytes: 8,
+    workgroup: [1, 1, 1],
+    #[cfg(feature = "vulkan")]
+    subgroup_size: None,
+    needs_f16: false,
+    source_hash: 0xb6ba3761a43cab17,
 };
 
 pub const NNEDI3_PRESCREEN_NEW_KERNEL: KernelEntry = KernelEntry {
@@ -2050,37 +2050,12 @@ pub const NNEDI3_PRESCREEN_NEW_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2, 3, 4],
     writable_bindings: 0x0000001c,
-    push_bytes: 24,
+    push_bytes: 28,
     workgroup: [64, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0x57c1791287a9ac08,
-};
-
-pub const NNEDI3_PRESCREEN_NONE_KERNEL: KernelEntry = KernelEntry {
-    name: "nnedi3_prescreen_none_kernel",
-    #[cfg(feature = "vulkan")]
-    entry: "nnedi3::prescreen::nnedi3_prescreen_none_kernel",
-    #[cfg(feature = "vulkan")]
-    spirv: include_bytes!("../../shaders/aa/nnedi3_prescreen_none_kernel.spv.zst"),
-    #[cfg(feature = "vulkan")]
-    spirv_dict: Some(SPIRV_DICTIONARY),
-    #[cfg(feature = "metal")]
-    msl_entry: "nnedi3_prescreen_nnedi3_prescreen_none_kernel",
-    #[cfg(feature = "metal")]
-    msl: include_bytes!("../../shaders/aa/nnedi3_prescreen_none_kernel.msl.zst"),
-    #[cfg(feature = "metal")]
-    msl_dict: Some(MSL_DICTIONARY),
-    spec_ids: &[],
-    bindings: &[0, 1],
-    writable_bindings: 0x00000003,
-    push_bytes: 24,
-    workgroup: [256, 1, 1],
-    #[cfg(feature = "vulkan")]
-    subgroup_size: None,
-    needs_f16: false,
-    source_hash: 0x1dee44df94d0a27c,
+    source_hash: 0x20d3ce2cb1ba1845,
 };
 
 pub const NNEDI3_PRESCREEN_OLD_KERNEL: KernelEntry = KernelEntry {
@@ -2100,12 +2075,12 @@ pub const NNEDI3_PRESCREEN_OLD_KERNEL: KernelEntry = KernelEntry {
     spec_ids: &[],
     bindings: &[0, 1, 2, 3, 4],
     writable_bindings: 0x0000001c,
-    push_bytes: 24,
+    push_bytes: 28,
     workgroup: [256, 1, 1],
     #[cfg(feature = "vulkan")]
     subgroup_size: None,
     needs_f16: false,
-    source_hash: 0xab4f7933934a3ac6,
+    source_hash: 0x8b55516108d4df94,
 };
 
 pub const PSCALE_BLEND_KERNEL: KernelEntry = KernelEntry {
@@ -2481,7 +2456,6 @@ pub const ALL: &[&KernelEntry] = &[
     &EEDI3_PERSISTENT_CHECKS_W512_KERNEL,
     &MERGE_FIELDS_KERNEL,
     &NNEDI3_ASSEMBLE_KERNEL,
-    &NNEDI3_CLEAR_COUNTER_KERNEL,
     &NNEDI3_MERGE_KERNEL,
     &NNEDI3_PREDICT_16X4_KERNEL,
     &NNEDI3_PREDICT_16X6_KERNEL,
@@ -2490,8 +2464,8 @@ pub const ALL: &[&KernelEntry] = &[
     &NNEDI3_PREDICT_48X6_KERNEL,
     &NNEDI3_PREDICT_8X4_KERNEL,
     &NNEDI3_PREDICT_8X6_KERNEL,
+    &NNEDI3_PREPARE_INDIRECT_KERNEL,
     &NNEDI3_PRESCREEN_NEW_KERNEL,
-    &NNEDI3_PRESCREEN_NONE_KERNEL,
     &NNEDI3_PRESCREEN_OLD_KERNEL,
     &PSCALE_BLEND_KERNEL,
     &SANGNOM_CHOOSE_BOTH_KERNEL,

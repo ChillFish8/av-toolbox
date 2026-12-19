@@ -531,3 +531,85 @@ fn predict_tails_and_narrow_widths_match_reference() {
 
     summary.assert_rates("predict_tails_and_narrow_widths");
 }
+
+#[test]
+fn all_cubic_flat_plane_runs_zero_indirect_predict_groups() {
+    let mut summary = Nnedi3MatchSummary::default();
+    let width = 65u32;
+    let height = 24u32;
+    let bits = 10u32;
+    let input = vec![512.0f32; (width * height) as usize];
+
+    for pscrn in [1u32, 4u32] {
+        let arguments = Nnedi3Arguments {
+            nsize: 0,
+            nns: 1,
+            qual: 1,
+            etype: 0,
+            pscrn,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0xF00 + u64::from(pscrn));
+
+        for offset in 0..=1 {
+            let reference =
+                reference_nnedi3_field(&input, width, height, offset, &prepared, Nnedi3Clamp::StoreLimit);
+            let (found_rebuilt, found_output) =
+                run_field_on_device(&input, width, height, offset, &prepared, Nnedi3Clamp::StoreLimit);
+            let label = format!("flat_plane field pscrn={pscrn} offset={offset}");
+            let case_summary =
+                assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+            summary.accumulate(case_summary);
+        }
+
+        let merge_ref = reference_nnedi3_fields(&input, width, height, &prepared);
+        let found_merged = run_fields_on_device(&input, width, height, &prepared);
+        let label = format!("flat_plane fields pscrn={pscrn}");
+        let merge_summary = assert_nnedi3_merge_matches(&found_merged, &merge_ref, width, &label);
+        summary.accumulate(merge_summary);
+    }
+
+    summary.assert_rates("all_cubic_flat_plane");
+}
+
+#[test]
+fn pscrn_zero_produces_exact_reference_without_prescreen_queue() {
+    let mut summary = Nnedi3MatchSummary::default();
+    let widths = [1u32, 7, 65, 193];
+    let height = 10u32;
+    let bits = 10u32;
+
+    for nsize in [0u32, 4, 6] {
+        let arguments = Nnedi3Arguments {
+            nsize,
+            nns: 0,
+            qual: if nsize == 0 { 2 } else { 1 },
+            etype: 0,
+            pscrn: 0,
+        };
+        let prepared = PreparedNnedi3Weights::synthetic(&arguments, bits, 0x1100 + u64::from(nsize));
+
+        for (width_index, &width) in widths.iter().enumerate() {
+            let seed = 0x1200 + u64::from(nsize) * 16 + width_index as u64;
+            let input = make_test_plane(width, height, bits, seed);
+
+            for offset in 0..=1 {
+                let reference =
+                    reference_nnedi3_field(&input, width, height, offset, &prepared, Nnedi3Clamp::StoreLimit);
+                let (found_rebuilt, found_output) =
+                    run_field_on_device(&input, width, height, offset, &prepared, Nnedi3Clamp::StoreLimit);
+                let label = format!("pscrn0 field nsize={nsize} {width}x{height} offset={offset}");
+                let case_summary =
+                    assert_nnedi3_field_matches(&found_rebuilt, &found_output, &reference, width, &label);
+                summary.accumulate(case_summary);
+            }
+
+            let merge_ref = reference_nnedi3_fields(&input, width, height, &prepared);
+            let found_merged = run_fields_on_device(&input, width, height, &prepared);
+            let label = format!("pscrn0 fields nsize={nsize} {width}x{height}");
+            let merge_summary = assert_nnedi3_merge_matches(&found_merged, &merge_ref, width, &label);
+            summary.accumulate(merge_summary);
+        }
+    }
+
+    summary.assert_rates("pscrn_zero_without_queue");
+}

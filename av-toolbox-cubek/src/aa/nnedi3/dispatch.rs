@@ -3,11 +3,10 @@ use bytemuck::{Pod, Zeroable};
 
 use super::weights::Nnedi3Weights;
 use crate::DevicePlane;
-use crate::dispatch::{launch_groups, launch_raw, row_stride_1d};
+use crate::dispatch::{launch_groups, launch_indirect, row_stride_1d};
 use crate::plane::{assert_holds, assert_plane};
 use crate::shaders::aa::{
     NNEDI3_ASSEMBLE_KERNEL,
-    NNEDI3_CLEAR_COUNTER_KERNEL,
     NNEDI3_MERGE_KERNEL,
     NNEDI3_PREDICT_8X4_KERNEL,
     NNEDI3_PREDICT_8X6_KERNEL,
@@ -16,8 +15,8 @@ use crate::shaders::aa::{
     NNEDI3_PREDICT_32X4_KERNEL,
     NNEDI3_PREDICT_32X6_KERNEL,
     NNEDI3_PREDICT_48X6_KERNEL,
+    NNEDI3_PREPARE_INDIRECT_KERNEL,
     NNEDI3_PRESCREEN_NEW_KERNEL,
-    NNEDI3_PRESCREEN_NONE_KERNEL,
     NNEDI3_PRESCREEN_OLD_KERNEL,
 };
 
@@ -54,6 +53,14 @@ struct Nnedi3PrescreenPush {
     row_step: u32,
     total_units: u32,
     row_stride: u32,
+    pixels_per_wg: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Nnedi3PrepareIndirectPush {
+    pixels_per_wg: u32,
+    group_stride: u32,
 }
 
 #[repr(C)]
@@ -63,6 +70,9 @@ struct Nnedi3PredictPush {
     height: u32,
     n_blocks: u32,
     group_stride: u32,
+    first_rebuilt: u32,
+    row_step: u32,
+    total_items: u32,
 }
 
 fn predict_kernel_for_nsize(nsize: u32) -> (&'static KernelEntry, u32) {
@@ -109,8 +119,20 @@ pub fn nnedi3_scratch(width: u32, height: u32, both_parities: bool) -> Nnedi3Scr
     Nnedi3ScratchSizes {
         rebuilt: samples.max(1) * size_of::<f32>(),
         queue: max_items.max(1) * size_of::<u32>(),
-        counter: size_of::<u32>(),
+        counter: 4 * size_of::<u32>(),
     }
+}
+
+fn indirect_dispatch_plan(max_items: usize, pixels_per_wg: u32, max_workgroups: [u32; 3]) -> (bool, u32) {
+    let max_groups = max_items.div_ceil(pixels_per_wg as usize);
+    let max_2d = (max_workgroups[0] as u128) * (max_workgroups[1] as u128);
+    assert!(
+        (max_groups as u128) <= max_2d,
+        "nnedi3 predict kernel requires a 2D workgroup dispatch"
+    );
+
+    let needs_prepare = max_groups > max_workgroups[0] as usize;
+    (needs_prepare, max_workgroups[0])
 }
 
 fn check_planes_and_scratch(
@@ -158,9 +180,62 @@ fn run_prescreen_and_predict(
     let max_items = (width as usize) * (rebuilt_rows as usize);
     let max_workgroups = client.properties().max_workgroups;
     let pscrn = weights.arguments().pscrn;
+    let (predict_kernel, pixels_per_wg) = predict_kernel_for_nsize(weights.arguments().nsize);
 
     if pscrn == 0 {
-        let workgroup_x = NNEDI3_PRESCREEN_NONE_KERNEL.workgroup[0];
+        let predict_groups = workgroups_1d(max_items, pixels_per_wg, max_workgroups);
+        assert_eq!(
+            predict_groups[2], 1,
+            "nnedi3 predict kernel requires a 2D workgroup dispatch"
+        );
+
+        let predict_push = Nnedi3PredictPush {
+            width,
+            height,
+            n_blocks: weights.neurons() / 4,
+            group_stride: predict_groups[0],
+            first_rebuilt,
+            row_step,
+            total_items: max_items as u32,
+        };
+        let predict_spec = [weights.arguments().qual, 0];
+        let dummy = client.dummy_buffer().whole();
+        let predict_bindings = [
+            input.range(),
+            weights.filters().whole(),
+            weights.biases().whole(),
+            dummy,
+            dummy,
+            scratch.rebuilt.whole(),
+        ];
+
+        return launch_groups(
+            client,
+            predict_kernel,
+            &predict_spec,
+            &predict_push,
+            &predict_bindings,
+            predict_groups,
+        );
+    }
+
+    client.write_small(scratch.counter, &[0u32, 0u32, 1u32, 1u32])?;
+
+    let (needs_prepare, group_stride) = indirect_dispatch_plan(max_items, pixels_per_wg, max_workgroups);
+    let prescreen_pixels_per_wg = if needs_prepare { 0 } else { pixels_per_wg };
+    let prescreener = weights
+        .prescreener()
+        .expect("prescreener buffer must be uploaded when pscrn != 0");
+    let bindings = [
+        input.range(),
+        prescreener.whole(),
+        scratch.rebuilt.whole(),
+        scratch.queue.whole(),
+        scratch.counter.whole(),
+    ];
+
+    if pscrn == 1 {
+        let workgroup_x = NNEDI3_PRESCREEN_OLD_KERNEL.workgroup[0];
         let (groups, row_stride) = row_stride_1d(max_items, workgroup_x, max_workgroups);
         let push = Nnedi3PrescreenPush {
             width,
@@ -169,95 +244,66 @@ fn run_prescreen_and_predict(
             row_step,
             total_units: max_items as u32,
             row_stride,
+            pixels_per_wg: prescreen_pixels_per_wg,
         };
-        let bindings = [scratch.queue.whole(), scratch.counter.whole()];
         launch_groups(
             client,
-            &NNEDI3_PRESCREEN_NONE_KERNEL,
+            &NNEDI3_PRESCREEN_OLD_KERNEL,
             &[],
             &push,
             &bindings,
             groups,
         )?;
     } else {
-        let counter_bindings = [scratch.counter.whole()];
-        launch_raw(
+        let groups_per_row = width.div_ceil(4) as usize;
+        let total_units = (rebuilt_rows as usize) * groups_per_row;
+        let workgroup_x = NNEDI3_PRESCREEN_NEW_KERNEL.workgroup[0];
+        let (groups, row_stride) = row_stride_1d(total_units, workgroup_x, max_workgroups);
+        let push = Nnedi3PrescreenPush {
+            width,
+            height,
+            first_rebuilt,
+            row_step,
+            total_units: total_units as u32,
+            row_stride,
+            pixels_per_wg: prescreen_pixels_per_wg,
+        };
+        launch_groups(
             client,
-            &NNEDI3_CLEAR_COUNTER_KERNEL,
+            &NNEDI3_PRESCREEN_NEW_KERNEL,
             &[],
+            &push,
+            &bindings,
+            groups,
+        )?;
+    }
+
+    if needs_prepare {
+        let prepare_push = Nnedi3PrepareIndirectPush {
+            pixels_per_wg,
+            group_stride,
+        };
+        let counter_bindings = [scratch.counter.whole()];
+        launch_groups(
+            client,
+            &NNEDI3_PREPARE_INDIRECT_KERNEL,
             &[],
+            &prepare_push,
             &counter_bindings,
             [1, 1, 1],
         )?;
-
-        let prescreener = weights
-            .prescreener()
-            .expect("prescreener buffer must be uploaded when pscrn != 0");
-        let bindings = [
-            input.range(),
-            prescreener.whole(),
-            scratch.rebuilt.whole(),
-            scratch.queue.whole(),
-            scratch.counter.whole(),
-        ];
-
-        if pscrn == 1 {
-            let workgroup_x = NNEDI3_PRESCREEN_OLD_KERNEL.workgroup[0];
-            let (groups, row_stride) = row_stride_1d(max_items, workgroup_x, max_workgroups);
-            let push = Nnedi3PrescreenPush {
-                width,
-                height,
-                first_rebuilt,
-                row_step,
-                total_units: max_items as u32,
-                row_stride,
-            };
-            launch_groups(
-                client,
-                &NNEDI3_PRESCREEN_OLD_KERNEL,
-                &[],
-                &push,
-                &bindings,
-                groups,
-            )?;
-        } else {
-            let groups_per_row = width.div_ceil(4) as usize;
-            let total_units = (rebuilt_rows as usize) * groups_per_row;
-            let workgroup_x = NNEDI3_PRESCREEN_NEW_KERNEL.workgroup[0];
-            let (groups, row_stride) = row_stride_1d(total_units, workgroup_x, max_workgroups);
-            let push = Nnedi3PrescreenPush {
-                width,
-                height,
-                first_rebuilt,
-                row_step,
-                total_units: total_units as u32,
-                row_stride,
-            };
-            launch_groups(
-                client,
-                &NNEDI3_PRESCREEN_NEW_KERNEL,
-                &[],
-                &push,
-                &bindings,
-                groups,
-            )?;
-        }
     }
-
-    let (predict_kernel, pixels_per_wg) = predict_kernel_for_nsize(weights.arguments().nsize);
-    let predict_groups = workgroups_1d(max_items, pixels_per_wg, max_workgroups);
-    assert_eq!(
-        predict_groups[2], 1,
-        "nnedi3 predict kernel requires a 2D workgroup dispatch"
-    );
 
     let predict_push = Nnedi3PredictPush {
         width,
         height,
         n_blocks: weights.neurons() / 4,
-        group_stride: predict_groups[0],
+        group_stride,
+        first_rebuilt,
+        row_step,
+        total_items: max_items as u32,
     };
-    let predict_spec = [weights.arguments().qual];
+    let predict_spec = [weights.arguments().qual, 1];
     let predict_bindings = [
         input.range(),
         weights.filters().whole(),
@@ -267,13 +313,14 @@ fn run_prescreen_and_predict(
         scratch.rebuilt.whole(),
     ];
 
-    launch_groups(
+    launch_indirect(
         client,
         predict_kernel,
         &predict_spec,
         &predict_push,
         &predict_bindings,
-        predict_groups,
+        scratch.counter,
+        size_of::<u32>() as u64,
     )
 }
 
@@ -338,4 +385,78 @@ pub fn nnedi3_fields(
     let bindings = [input.range(), scratch.rebuilt.whole(), output.range()];
 
     launch_groups(client, &NNEDI3_MERGE_KERNEL, &[], &push, &bindings, groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{indirect_dispatch_plan, nnedi3_scratch};
+
+    #[test]
+    fn nnedi3_scratch_allocates_four_u32_counter_words() {
+        let sizes = nnedi3_scratch(64, 32, false);
+        assert_eq!(sizes.counter, 4 * size_of::<u32>());
+    }
+
+    #[test]
+    fn indirect_dispatch_plan_selects_1d_or_2d_fallback() {
+        let (needs_1d, stride_1d) = indirect_dispatch_plan(128 * 65535, 128, [65535, 65535, 65535]);
+        assert!(!needs_1d);
+        assert_eq!(stride_1d, 65535);
+
+        let (needs_2d, stride_2d) = indirect_dispatch_plan(128 * 65535 + 1, 128, [65535, 65535, 65535]);
+        assert!(needs_2d);
+        assert_eq!(stride_2d, 65535);
+    }
+
+    #[cfg(all(feature = "gpu-tests", any(feature = "vulkan", feature = "metal")))]
+    #[test]
+    fn prepare_indirect_kernel_computes_1d_and_2d_counts() {
+        use av_toolbox_gpu::{Backend, test_device};
+
+        use super::{NNEDI3_PREPARE_INDIRECT_KERNEL, Nnedi3PrepareIndirectPush, launch_groups};
+
+        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let client = backend.client();
+        let counter = client
+            .alloc(4 * size_of::<u32>() as u64)
+            .expect("counter buffer should allocate");
+
+        let cases = [
+            (0u32, [0u32, 1, 1]),
+            (1u32, [1u32, 1, 1]),
+            (128u32, [1u32, 1, 1]),
+            (129u32, [2u32, 1, 1]),
+            (256u32, [2u32, 1, 1]),
+            (257u32, [2u32, 2, 1]),
+            (640u32, [2u32, 3, 1]),
+        ];
+
+        let push = Nnedi3PrepareIndirectPush {
+            pixels_per_wg: 128,
+            group_stride: 2,
+        };
+        let bindings = [counter.whole()];
+
+        for (count, expected) in cases {
+            client
+                .write_small(&counter, &[count, 99u32, 99u32, 99u32])
+                .expect("write_small should succeed");
+            launch_groups(
+                client,
+                &NNEDI3_PREPARE_INDIRECT_KERNEL,
+                &[],
+                &push,
+                &bindings,
+                [1, 1, 1],
+            )
+            .expect("prepare_indirect kernel should launch");
+
+            let words: Vec<u32> = client.read(&counter).expect("counter should read back");
+            assert_eq!(
+                &words[1..4],
+                &expected,
+                "prepare_indirect mismatch for count={count}"
+            );
+        }
+    }
 }

@@ -4,6 +4,7 @@ use spirv_std::arch::{
     atomic_i_add,
     atomic_load,
     atomic_store,
+    atomic_u_max,
     workgroup_memory_barrier_with_group_sync,
 };
 use spirv_std::glam::UVec3;
@@ -21,6 +22,14 @@ pub struct Nnedi3PrescreenPush {
     pub row_step: u32,
     pub total_units: u32,
     pub row_stride: u32,
+    pub pixels_per_wg: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Nnedi3PrepareIndirectPush {
+    pub pixels_per_wg: u32,
+    pub group_stride: u32,
 }
 
 #[inline(always)]
@@ -67,40 +76,45 @@ fn dot8_bias(
     acc + bias
 }
 
-#[spirv(compute(threads(1)))]
-pub fn nnedi3_clear_counter_kernel(
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] counter: &mut [u32],
-) {
-    unsafe {
-        *counter.index_unchecked_mut(0) = 0;
+#[inline(always)]
+#[expect(clippy::manual_checked_ops)]
+fn update_indirect_groups_x(counter: &mut [u32], base: u32, total: u32, pixels_per_wg: u32) {
+    if pixels_per_wg != 0 {
+        let needed = ((base + total) - 1) / pixels_per_wg + 1;
+        let groups_x = unsafe { counter.index_unchecked_mut(1) };
+        unsafe {
+            atomic_u_max::<u32, { Scope::Device as u32 }, { Semantics::NONE.bits() }>(groups_x, needed);
+        }
     }
 }
 
-#[spirv(compute(threads(256)))]
-pub fn nnedi3_prescreen_none_kernel(
-    #[spirv(global_invocation_id)] gid: UVec3,
-    #[spirv(push_constant)] push: &Nnedi3PrescreenPush,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] queue: &mut [u32],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] counter: &mut [u32],
+#[spirv(compute(threads(1)))]
+pub fn nnedi3_prepare_indirect_kernel(
+    #[spirv(push_constant)] push: &Nnedi3PrepareIndirectPush,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] counter: &mut [u32],
 ) {
-    let unit_index = linear_id_2d(gid.x, gid.y, push.row_stride);
-    if unit_index >= push.total_units {
+    let count = unsafe { *counter.index_unchecked(0) };
+    if count == 0 {
+        unsafe {
+            *counter.index_unchecked_mut(1) = 0;
+            *counter.index_unchecked_mut(2) = 1;
+            *counter.index_unchecked_mut(3) = 1;
+        }
         return;
     }
 
-    let field_row = unit_index / push.width;
-    let col = unit_index % push.width;
-    let row = push.first_rebuilt + push.row_step * field_row;
-    let sample_pos = row * push.width + col;
+    let total_groups = (count - 1) / push.pixels_per_wg + 1;
+    let (groups_x, groups_y) = if total_groups <= push.group_stride {
+        (total_groups, 1)
+    } else {
+        let rows = (total_groups - 1) / push.group_stride + 1;
+        (push.group_stride, rows)
+    };
 
     unsafe {
-        *queue.index_unchecked_mut(unit_index as usize) = sample_pos;
-    }
-
-    if unit_index == 0 {
-        unsafe {
-            *counter.index_unchecked_mut(0) = push.total_units;
-        }
+        *counter.index_unchecked_mut(1) = groups_x;
+        *counter.index_unchecked_mut(2) = groups_y;
+        *counter.index_unchecked_mut(3) = 1;
     }
 }
 
@@ -247,6 +261,7 @@ pub fn nnedi3_prescreen_old_kernel(
             unsafe {
                 *wg_base.index_unchecked_mut(0) = base;
             }
+            update_indirect_groups_x(counter, base, total, push.pixels_per_wg);
         }
     }
 
@@ -405,6 +420,7 @@ pub fn nnedi3_prescreen_new_kernel(
             unsafe {
                 *wg_base.index_unchecked_mut(0) = base;
             }
+            update_indirect_groups_x(counter, base, total, push.pixels_per_wg);
         }
     }
 

@@ -1,7 +1,9 @@
 use av_toolbox_gpu::{
     BufferRange,
+    GpuBuffer,
     GpuClient,
     GpuError,
+    IndirectLaunch,
     KernelEntry,
     Launch,
     workgroups_1d,
@@ -131,6 +133,71 @@ pub fn launch_groups<P: Pod>(
 ) -> Result<(), GpuError> {
     let bytes = bytemuck::bytes_of(push);
     launch_raw(client, kernel, spec, bytes, bindings, groups)
+}
+
+/// Dispatches `kernel` with raw push-constant bytes and workgroup counts from `indirect`.
+pub fn launch_indirect_raw(
+    client: &GpuClient,
+    kernel: &'static KernelEntry,
+    spec: &[u32],
+    push: &[u8],
+    bindings: &[BufferRange<'_>],
+    indirect: &GpuBuffer,
+    indirect_offset: u64,
+) -> Result<(), GpuError> {
+    debug_assert_eq!(
+        push.len(),
+        kernel.push_bytes as usize,
+        "push constant size mismatch for {}",
+        kernel.name,
+    );
+    debug_assert!(
+        bindings.len() <= MAX_BINDINGS,
+        "too many bindings ({}) for {}",
+        bindings.len(),
+        kernel.name,
+    );
+
+    let required = kernel.binding_slots() as usize;
+    if bindings.len() >= required {
+        let launch = IndirectLaunch {
+            kernel,
+            spec,
+            push,
+            bindings: &bindings[..required],
+            indirect,
+            indirect_offset,
+        };
+        return client.dispatch_indirect(&launch);
+    }
+
+    let dummy = client.dummy_buffer().whole();
+    let mut padded = [dummy; MAX_BINDINGS];
+    padded[..bindings.len()].copy_from_slice(bindings);
+
+    let launch = IndirectLaunch {
+        kernel,
+        spec,
+        push,
+        bindings: &padded[..required],
+        indirect,
+        indirect_offset,
+    };
+    client.dispatch_indirect(&launch)
+}
+
+/// Dispatches `kernel` with typed push constants and workgroup counts from `indirect`.
+pub fn launch_indirect<P: Pod>(
+    client: &GpuClient,
+    kernel: &'static KernelEntry,
+    spec: &[u32],
+    push: &P,
+    bindings: &[BufferRange<'_>],
+    indirect: &GpuBuffer,
+    indirect_offset: u64,
+) -> Result<(), GpuError> {
+    let bytes = bytemuck::bytes_of(push);
+    launch_indirect_raw(client, kernel, spec, bytes, bindings, indirect, indirect_offset)
 }
 
 #[cfg(test)]
