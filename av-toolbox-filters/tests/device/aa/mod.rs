@@ -2,6 +2,7 @@ mod based;
 mod based_supersamplers;
 mod eedi2;
 mod eedi3;
+mod nnedi3;
 mod sangnom;
 
 use av_toolbox_gpu::{ChromaLocation, Depth, FrameFormat, FrameLayout, SampleFormat, Subsampling};

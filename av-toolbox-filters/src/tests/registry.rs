@@ -19,6 +19,7 @@ fn every_filter_is_registered() {
     assert!(registered("aa/based"));
     assert!(registered("aa/eedi2"));
     assert!(registered("aa/eedi3"));
+    assert!(registered("aa/nnedi3"));
     assert!(registered("aa/sangnom"));
     assert!(registered("blend/masked"));
     assert!(registered("mask/to_frames"));
