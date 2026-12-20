@@ -172,10 +172,8 @@ fn chunk_is_finite(chunk: &GrainChunk) -> bool {
     let tables_finite = chunk.frame_tables.iter().all(|value| value.is_finite());
     let records_finite = chunk.frame_records.iter().all(|value| value.is_finite());
     let sigma_finite = chunk.frame_sigma.iter().all(|value| value.is_finite());
-    let noise_map_finite = chunk.frame_noise_map.iter().all(|value| value.is_finite());
-    let noise_finite = chunk.frame_noise.iter().all(|value| value.is_finite());
 
-    tables_finite && records_finite && sigma_finite && noise_map_finite && noise_finite
+    tables_finite && records_finite && sigma_finite
 }
 
 fn open_piece_writer(

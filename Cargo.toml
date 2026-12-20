@@ -32,7 +32,7 @@ overflow-checks = true
 [workspace.dependencies]
 arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
-av-gpu-client = { version = "0.7.0-alpha4", default-features = false }
+av-gpu-client = { version = "0.7.0-alpha5", default-features = false }
 bindgen = "0.73"
 bytemuck = { version = "1", features = ["derive"] }
 bytesize = "2.7"
@@ -85,4 +85,4 @@ avtbx-bestsource = { path = "thirdparty/bestsource", version = "0.5.0" }
 avtbx-vship = { path = "thirdparty/vship", version = "0.5.0" }
 
 av-scenechange = { version = "0.24", default-features = false, features = ["asm", "threading"] }
-av-denoise-core = { version = "0.7.0-alpha4", default-features = false, features = ["avds"] }
+av-denoise-core = { version = "0.7.0-alpha5", default-features = false, features = ["avds"] }

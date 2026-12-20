@@ -243,6 +243,8 @@ fn each_scene_hands_over_a_piece_starting_at_its_first_frame() {
     assert_eq!(rows.len(), 60);
     assert!(rows[0].table.is_some());
     assert!(rows[0].chroma_table.is_some());
+    assert_eq!(rows[0].frame_sigma.as_ref().map(Vec::len), Some(6));
+    assert_eq!(rows[0].chroma_sigma.as_ref().map(Vec::len), Some(12));
 }
 
 #[test]
@@ -285,6 +287,8 @@ fn a_grey_clip_exports_luma_only_grain_data() {
     assert_eq!(rows.len(), 30);
     assert!(rows[0].table.is_some());
     assert!(rows[0].chroma_table.is_none());
+    assert_eq!(rows[0].frame_sigma.as_ref().map(Vec::len), Some(6));
+    assert!(rows[0].chroma_sigma.is_none());
 }
 
 #[test]

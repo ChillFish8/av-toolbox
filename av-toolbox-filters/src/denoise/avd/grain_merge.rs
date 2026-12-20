@@ -248,20 +248,15 @@ fn merged_writer_properties(schema: &Schema, source_metadata: &[KeyValue]) -> Wr
     builder = encoded(builder, ColumnPath::from(FIRST_OF_SCENE_COLUMN), Encoding::RLE);
 
     for field in schema.fields().iter().skip(3) {
-        let (path, item_type) = match field.data_type() {
-            DataType::FixedSizeList(item, _) => {
+        let path = match field.data_type() {
+            DataType::FixedSizeList(_, _) => {
                 let parts = vec![field.name().clone(), "list".to_owned(), "item".to_owned()];
-                (ColumnPath::new(parts), item.data_type())
+                ColumnPath::new(parts)
             },
-            other => (ColumnPath::from(field.name().as_str()), other),
+            _ => ColumnPath::from(field.name().as_str()),
         };
 
-        builder = match item_type {
-            DataType::UInt32 => builder
-                .set_column_dictionary_enabled(path.clone(), true)
-                .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED),
-            _ => encoded(builder, path, Encoding::BYTE_STREAM_SPLIT),
-        };
+        builder = encoded(builder, path, Encoding::BYTE_STREAM_SPLIT);
     }
 
     builder.build()

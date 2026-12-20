@@ -245,9 +245,9 @@ dependencies = [
 
 [[package]]
 name = "av-denoise-core"
-version = "0.7.0-alpha4"
+version = "0.7.0-alpha5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a91d762fb6cd12d4bb8f45ae36561f1e19454c7e132b8b9901e5ae1c03b227b3"
+checksum = "5c52f5e357c5566103ebc1f946424ad1e6fdb6cabab1dc1b546a8b0c7c9523d7"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -266,9 +266,9 @@ dependencies = [
 
 [[package]]
 name = "av-gpu-client"
-version = "0.7.0-alpha4"
+version = "0.7.0-alpha5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1af3457f32b4a10b07f2e11ed36665094e35da999ff45eca7a883b3a031718ab"
+checksum = "f1456e8ebdd14af20532c019f52c93ca4b51a76c8d5617a9ac3d08b488e82aeb"
 dependencies = [
  "anyhow",
  "ash",

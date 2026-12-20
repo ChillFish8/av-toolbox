@@ -19,10 +19,21 @@ fn default_meta() -> GrainMeta {
     }
 }
 
+const LUMA_SIGMA_LEN: usize = 6;
+const CHROMA_SIGMA_LEN: usize = 12;
+
 fn valid_sigma_chunk(frames: u32, sigma: f32) -> GrainChunk {
     let mut chunk = GrainChunk::empty();
     chunk.frames = frames;
-    chunk.frame_sigma = vec![sigma; frames as usize];
+    chunk.frame_sigma = vec![sigma; frames as usize * LUMA_SIGMA_LEN];
+
+    chunk
+}
+
+fn valid_chroma_sigma_chunk(frames: u32, sigma: f32) -> GrainChunk {
+    let mut chunk = GrainChunk::empty();
+    chunk.frames = frames;
+    chunk.frame_sigma = vec![sigma; frames as usize * CHROMA_SIGMA_LEN];
 
     chunk
 }
@@ -87,10 +98,10 @@ fn a_piece_round_trips_through_parquet_to_the_same_rows() {
     assert_eq!(rows[0].frame, 0);
     assert_eq!(rows[0].scene, 0);
     assert!(rows[0].first_of_scene);
-    assert_eq!(rows[0].frame_sigma, Some(0.02));
+    assert_eq!(rows[0].frame_sigma, Some(vec![0.02; LUMA_SIGMA_LEN]));
     assert_eq!(rows[24].frame, 24);
     assert!(!rows[24].first_of_scene);
-    assert_eq!(rows[24].frame_sigma, Some(0.03));
+    assert_eq!(rows[24].frame_sigma, Some(vec![0.03; LUMA_SIGMA_LEN]));
 }
 
 #[test]
@@ -204,11 +215,11 @@ fn pieces_with_scenes_merge_to_an_ordered_avds_file() {
     assert_eq!(rows[0].frame, 0);
     assert_eq!(rows[0].scene, 0);
     assert!(rows[0].first_of_scene);
-    assert_eq!(rows[0].frame_sigma, Some(0.02));
+    assert_eq!(rows[0].frame_sigma, Some(vec![0.02; LUMA_SIGMA_LEN]));
     assert_eq!(rows[2].frame, 2);
     assert_eq!(rows[2].scene, 1);
     assert!(rows[2].first_of_scene);
-    assert_eq!(rows[2].frame_sigma, Some(0.04));
+    assert_eq!(rows[2].frame_sigma, Some(vec![0.04; LUMA_SIGMA_LEN]));
 }
 
 #[test]
@@ -374,4 +385,23 @@ fn incremental_keeps_within_one_scene_mark_only_the_first_row_as_first_of_scene(
     assert!(rows[0].first_of_scene);
     assert!(rows.iter().skip(1).all(|row| !row.first_of_scene));
     assert!(rows.iter().all(|row| row.scene == 0));
+}
+
+#[test]
+fn luma_and_chroma_sigma_chunks_round_trip_and_merge() {
+    let meta = default_meta();
+    let scenes = vec![SceneGrain {
+        first_frame: 0,
+        chunks: vec![valid_sigma_chunk(4, 0.02)],
+        chroma_chunks: vec![valid_chroma_sigma_chunk(4, 0.01)],
+    }];
+    let piece = piece_of(meta, &scenes);
+
+    let merged = merge_grain_data(vec![piece]).expect("merges");
+    let (avds_meta, rows) = decode_avds(merged);
+
+    assert_eq!(avds_meta.frames, 4);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].frame_sigma, Some(vec![0.02; LUMA_SIGMA_LEN]));
+    assert_eq!(rows[0].chroma_sigma, Some(vec![0.01; CHROMA_SIGMA_LEN]));
 }

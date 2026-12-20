@@ -29,7 +29,7 @@ type = "solid/fill"
 args.width = 64
 args.height = 32
 args.frames = 36
-args.fps = "25/1"
+args.frame_rate = [25, 1]
 args.colour = "#808080"
 
 [filter.denoise]
