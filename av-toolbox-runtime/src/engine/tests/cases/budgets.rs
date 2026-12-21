@@ -371,12 +371,7 @@ fn a_chain_of_single_worker_regions_after_a_source_inherits_its_budget() {
     let fresh = region_of(&graph, "fresh");
     let slow = region_of(&graph, "slow");
     let out = region_of(&graph, "out");
-    let expected = HashMap::from([
-        (provider, source),
-        (fresh, source),
-        (slow, source),
-        (out, source),
-    ]);
+    let expected = HashMap::from([(provider, source), (fresh, source), (slow, source), (out, source)]);
     assert_eq!(inherited, expected);
 }
 

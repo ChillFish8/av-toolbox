@@ -259,7 +259,10 @@ fn a_single_source_widened_worker_inherits_its_sources_budget() {
     ];
     let engine = build_engine(&specs, Settings::default());
 
-    run_with_watchdog(engine, "a_single_source_widened_worker_inherits_its_sources_budget");
+    run_with_watchdog(
+        engine,
+        "a_single_source_widened_worker_inherits_its_sources_budget",
+    );
 
     let had_budget = PASS_HAD_BUDGET
         .lock()
