@@ -232,3 +232,63 @@ fn a_source_parked_on_its_share_resumes_when_frames_return() {
     assert_eq!(report.frames, 3, "{property}: not every chunk reached the sink");
     engine::assert_every_thread_exited(property);
 }
+
+/// A widened filter that allocates fresh output frames (dropping its inputs) feeding a slower
+/// single-worker sink still charges the source's budget, so the source parks instead of letting
+/// the widened region pile up unbounded frames in the sink's inbound channel.
+#[test]
+fn a_widened_allocating_region_backpressures_the_source_behind_a_slow_sink() {
+    let property = "a_widened_allocating_region_backpressures_the_source_behind_a_slow_sink";
+    engine::SOURCE_BUDGET_PEAK.store(0, Ordering::SeqCst);
+
+    let (waiting_sender, waiting_receiver) = mpsc::channel();
+    let (got_sender, got_receiver) = mpsc::channel();
+    let (release_sender, release_receiver) = mpsc::channel();
+
+    *engine::SOURCE_WAITING.lock().expect("not poisoned") = Some(waiting_sender);
+    *engine::GATED_GOT.lock().expect("not poisoned") = Some(got_sender);
+    *engine::GATED_RELEASE.lock().expect("not poisoned") = Some(release_receiver);
+
+    let frame_bytes = one_frame_bytes();
+    let budget = 2 * frame_bytes;
+    let chunks: Vec<u64> = (0..16).collect();
+    let mut widened = engine::allocating_spec("allocating", "input");
+    widened.workers = Some(2);
+    let specs = vec![
+        engine::source_spec("input", &chunks, 0),
+        widened,
+        engine::gated_spec("out", "allocating"),
+    ];
+    let run_engine = engine::build_engine(
+        &specs,
+        Settings {
+            frame_budget: Some(budget),
+            ..Settings::default()
+        },
+    );
+
+    let report = engine::run_driven_with_watchdog(run_engine, property, |_cancel| {
+        got_receiver
+            .recv_timeout(engine::WATCHDOG)
+            .expect("the sink should receive the first frame");
+        waiting_receiver
+            .recv_timeout(engine::WATCHDOG)
+            .expect("the source should park on its budget while the sink holds frames");
+        release_sender.send(()).ok();
+
+        for _ in 1..chunks.len() {
+            got_receiver
+                .recv_timeout(engine::WATCHDOG)
+                .expect("releasing a frame should let the pipeline keep draining");
+            release_sender.send(()).ok();
+        }
+    })
+    .expect("the pipeline should finish once the slow sink drains");
+
+    assert_eq!(
+        report.frames,
+        chunks.len() as u64,
+        "{property}: not every chunk reached the sink"
+    );
+    engine::assert_every_thread_exited(property);
+}

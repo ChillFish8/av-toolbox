@@ -369,12 +369,19 @@ fn a_chain_of_single_worker_regions_after_a_source_inherits_its_budget() {
     let source = region_of(&graph, "input");
     let provider = region_of(&graph, "fixture-cuts(input)");
     let fresh = region_of(&graph, "fresh");
-    let expected = HashMap::from([(provider, source), (fresh, source)]);
+    let slow = region_of(&graph, "slow");
+    let out = region_of(&graph, "out");
+    let expected = HashMap::from([
+        (provider, source),
+        (fresh, source),
+        (slow, source),
+        (out, source),
+    ]);
     assert_eq!(inherited, expected);
 }
 
 #[test]
-fn a_region_after_a_disperse_does_not_inherit_a_budget() {
+fn a_dispersed_region_and_its_downstream_inherit_a_single_sources_budget() {
     let specs = vec![
         source_spec("input", &[0, 1], 0),
         slow_spec("slow", "input", 2),
@@ -388,7 +395,9 @@ fn a_region_after_a_disperse_does_not_inherit_a_budget() {
 
     let source = region_of(&graph, "input");
     let provider = region_of(&graph, "fixture-cuts(input)");
-    let expected = HashMap::from([(provider, source)]);
+    let slow = region_of(&graph, "slow");
+    let narrow = region_of(&graph, "narrow");
+    let expected = HashMap::from([(provider, source), (slow, source), (narrow, source)]);
     assert!(!share_a_region(&graph, "slow", "narrow"));
     assert_eq!(inherited, expected);
 }

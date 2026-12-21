@@ -22,6 +22,7 @@ use crate::engine::tests::specs::{
     host_pass_spec,
     host_sink_spec,
     host_source_spec,
+    join_spec,
     meta_sink_spec,
     pairing_spec,
     sink_spec,
@@ -248,12 +249,9 @@ fn a_source_gets_its_own_share_of_the_budget() {
 }
 
 #[test]
-fn a_worker_that_is_not_a_source_has_no_budget() {
+fn a_single_source_widened_worker_inherits_its_sources_budget() {
     *PASS_HAD_BUDGET.lock().expect("not poisoned") = None;
 
-    // Widened so the filter lands in a region of its own, separate from the source's, since a
-    // filter left at the source's own width would share its worker's context and therefore its
-    // budget, proving nothing about a non-source worker.
     let specs = vec![
         source_spec("input", &[], 0),
         filter_spec("filter", "input", Some(2)),
@@ -261,7 +259,30 @@ fn a_worker_that_is_not_a_source_has_no_budget() {
     ];
     let engine = build_engine(&specs, Settings::default());
 
-    run_with_watchdog(engine, "a_worker_that_is_not_a_source_has_no_budget");
+    run_with_watchdog(engine, "a_single_source_widened_worker_inherits_its_sources_budget");
+
+    let had_budget = PASS_HAD_BUDGET
+        .lock()
+        .expect("not poisoned")
+        .expect("the filter should have started");
+
+    assert!(had_budget);
+}
+
+#[test]
+fn a_worker_fed_by_two_sources_has_no_budget() {
+    *PASS_HAD_BUDGET.lock().expect("not poisoned") = None;
+
+    let specs = vec![
+        source_spec("left", &[], 0),
+        source_spec("right", &[], 1),
+        join_spec("join", "left", "right"),
+        filter_spec("filter", "join", None),
+        sink_spec("out", "filter"),
+    ];
+    let engine = build_engine(&specs, Settings::default());
+
+    run_with_watchdog(engine, "a_worker_fed_by_two_sources_has_no_budget");
 
     let had_budget = PASS_HAD_BUDGET
         .lock()

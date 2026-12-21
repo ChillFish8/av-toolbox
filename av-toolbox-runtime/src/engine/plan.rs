@@ -425,9 +425,10 @@ pub(super) fn source_budget(share: usize, deadline: Option<Duration>) -> Arc<Fra
 
 /// Maps every region that allocates against a source's budget to that source's region.
 ///
-/// A region without a disperse inherits when every input reaches it from one source region,
-/// directly or through other inheriting regions. A region with a disperse, or one fed by more than
-/// one source, allocates freely. `regions` must be in topological order, as a plan lists them.
+/// Any region whose inputs all reach it from one source region, directly or through other
+/// inheriting regions, inherits that source's budget and charges it without waiting. A region fed
+/// by more than one source allocates freely so neither source can starve the other. `regions` must
+/// be in topological order, as a plan lists them.
 pub(super) fn inherited_budgets(graph: &CompiledGraph, regions: &[Region]) -> HashMap<RegionId, RegionId> {
     let plan = graph
         .execution_plan()
@@ -437,10 +438,6 @@ pub(super) fn inherited_budgets(graph: &CompiledGraph, regions: &[Region]) -> Ha
     for region in regions {
         if is_source_region(graph, region) {
             owners.insert(region.id(), region.id());
-            continue;
-        }
-
-        if region.has_disperse() {
             continue;
         }
 

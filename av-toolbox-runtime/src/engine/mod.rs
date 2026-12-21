@@ -431,6 +431,10 @@ impl Engine {
                 work_receivers.push(work_receiver);
             }
 
+            let inherited_budget = inherited
+                .get(&region.id())
+                .and_then(|source| source_budgets.get(source));
+
             let mut worker_slots = Vec::with_capacity(width);
             let mut result_receivers = Vec::with_capacity(width);
             for (worker, (nodes, work_receiver)) in workers.into_iter().zip(work_receivers).enumerate() {
@@ -446,7 +450,10 @@ impl Engine {
                     .profiled(profiler.clone())
                     .collecting(artefacts.clone())
                     .with_async_unload(ASYNC_UNLOAD_DEPTH);
-                let context = make_context(region, worker);
+                let context = match inherited_budget {
+                    Some(budget) => make_context(region, worker).with_charged_budget(budget.clone()),
+                    None => make_context(region, worker),
+                };
                 let (result_sender, result_receiver) = mpsc::sync_channel(results_in_flight);
 
                 result_receivers.push(result_receiver);

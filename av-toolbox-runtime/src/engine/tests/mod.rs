@@ -32,6 +32,7 @@ pub(crate) use self::harness::{
     run_with_watchdog,
 };
 pub(crate) use self::specs::{
+    allocating_spec,
     artefacting_spec,
     collecting_spec,
     filter_spec,
