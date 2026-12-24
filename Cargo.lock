@@ -246,8 +246,7 @@ dependencies = [
 [[package]]
 name = "av-denoise-core"
 version = "0.7.0-alpha5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c52f5e357c5566103ebc1f946424ad1e6fdb6cabab1dc1b546a8b0c7c9523d7"
+source = "git+https://github.com/ChillFish8/av-denoise.git?rev=4e0c2bbc723d22ca6229ed437e0229d40a8963ad#4e0c2bbc723d22ca6229ed437e0229d40a8963ad"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -267,8 +266,7 @@ dependencies = [
 [[package]]
 name = "av-gpu-client"
 version = "0.7.0-alpha5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1456e8ebdd14af20532c019f52c93ca4b51a76c8d5617a9ac3d08b488e82aeb"
+source = "git+https://github.com/ChillFish8/av-denoise.git?rev=4e0c2bbc723d22ca6229ed437e0229d40a8963ad#4e0c2bbc723d22ca6229ed437e0229d40a8963ad"
 dependencies = [
  "anyhow",
  "ash",
@@ -1013,7 +1011,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2161,7 +2159,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2438,7 +2436,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2918,7 +2916,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

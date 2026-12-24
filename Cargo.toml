@@ -86,3 +86,7 @@ avtbx-vship = { path = "thirdparty/vship", version = "0.6.0" }
 
 av-scenechange = { version = "0.24", default-features = false, features = ["asm", "threading"] }
 av-denoise-core = { version = "0.7.0-alpha5", default-features = false, features = ["avds"] }
+
+[patch.crates-io]
+av-denoise-core = { git = "https://github.com/ChillFish8/av-denoise.git", rev = "4e0c2bbc723d22ca6229ed437e0229d40a8963ad" }
+av-gpu-client = { git = "https://github.com/ChillFish8/av-denoise.git", rev = "4e0c2bbc723d22ca6229ed437e0229d40a8963ad" }
