@@ -67,11 +67,11 @@ impl StabilizeStrength {
     pub(crate) fn core(self) -> Option<av_denoise_core::StabilizeStrength> {
         match self {
             Self::Off => None,
-            Self::VeryLow => Some(av_denoise_core::StabilizeStrength::VeryLow),
-            Self::Low => Some(av_denoise_core::StabilizeStrength::Low),
-            Self::Medium => Some(av_denoise_core::StabilizeStrength::Medium),
-            Self::High => Some(av_denoise_core::StabilizeStrength::High),
-            Self::VeryHigh => Some(av_denoise_core::StabilizeStrength::VeryHigh),
+            Self::VeryLow => Some(av_denoise_core::StabilizeStrength::VERY_LOW),
+            Self::Low => Some(av_denoise_core::StabilizeStrength::LOW),
+            Self::Medium => Some(av_denoise_core::StabilizeStrength::MEDIUM),
+            Self::High => Some(av_denoise_core::StabilizeStrength::HIGH),
+            Self::VeryHigh => Some(av_denoise_core::StabilizeStrength::VERY_HIGH),
         }
     }
 }

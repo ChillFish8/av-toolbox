@@ -401,13 +401,13 @@ fn nl4d_tuning_fields_default_and_override() {
 fn nl4d_stabilize_strength_variants_and_aliases() {
     let cases = [
         ("off", None),
-        ("verylow", Some(av_denoise_core::StabilizeStrength::VeryLow)),
-        ("very_low", Some(av_denoise_core::StabilizeStrength::VeryLow)),
-        ("low", Some(av_denoise_core::StabilizeStrength::Low)),
-        ("medium", Some(av_denoise_core::StabilizeStrength::Medium)),
-        ("high", Some(av_denoise_core::StabilizeStrength::High)),
-        ("veryhigh", Some(av_denoise_core::StabilizeStrength::VeryHigh)),
-        ("very_high", Some(av_denoise_core::StabilizeStrength::VeryHigh)),
+        ("verylow", Some(av_denoise_core::StabilizeStrength::VERY_LOW)),
+        ("very_low", Some(av_denoise_core::StabilizeStrength::VERY_LOW)),
+        ("low", Some(av_denoise_core::StabilizeStrength::LOW)),
+        ("medium", Some(av_denoise_core::StabilizeStrength::MEDIUM)),
+        ("high", Some(av_denoise_core::StabilizeStrength::HIGH)),
+        ("veryhigh", Some(av_denoise_core::StabilizeStrength::VERY_HIGH)),
+        ("very_high", Some(av_denoise_core::StabilizeStrength::VERY_HIGH)),
     ];
 
     for (raw, expected) in cases {
@@ -418,7 +418,7 @@ fn nl4d_stabilize_strength_variants_and_aliases() {
 
     let british: Nl4dArgs = parsed(json!({ "stabilise_strength": "high" }));
     let options = nl4d_options(&british, PlaneGroup::Luma);
-    assert_eq!(options.stabilize, Some(av_denoise_core::StabilizeStrength::High));
+    assert_eq!(options.stabilize, Some(av_denoise_core::StabilizeStrength::HIGH));
 
     let invalid: Result<Nl4dArgs, _> = serde_json::from_value(json!({ "stabilize_strength": "extreme" }));
     assert!(invalid.is_err());
