@@ -190,4 +190,73 @@ mod tests {
             serde_json::json!({ "accepts": null })
         );
     }
+
+    #[test]
+    fn nl4d_schema_exposes_stabilize_bounds_defs_and_british_pattern_aliases() {
+        let value = rendered("av-denoise/nl4d");
+        let schema = &value[0]["schema"];
+        let properties = schema["properties"].as_object().expect("schema properties");
+
+        let strength_branches = properties["stabilize_strength"]["anyOf"]
+            .as_array()
+            .expect("stabilize_strength anyOf");
+        assert_eq!(strength_branches.len(), 2);
+        assert!(
+            strength_branches.contains(&serde_json::json!({ "$ref": "#/$defs/StabilizeStrength" })),
+            "missing StabilizeStrength $ref: {strength_branches:?}"
+        );
+        assert!(
+            strength_branches.contains(&serde_json::json!({ "type": "null" })),
+            "missing null branch: {strength_branches:?}"
+        );
+
+        let smoothing_branches = properties["stabilize_smoothing"]["anyOf"]
+            .as_array()
+            .expect("stabilize_smoothing anyOf");
+        assert_eq!(smoothing_branches.len(), 2);
+        assert!(
+            smoothing_branches.contains(&serde_json::json!({ "$ref": "#/$defs/StabilizeSmoothing" })),
+            "missing StabilizeSmoothing $ref: {smoothing_branches:?}"
+        );
+        assert!(
+            smoothing_branches.contains(&serde_json::json!({ "type": "null" })),
+            "missing null branch: {smoothing_branches:?}"
+        );
+
+        let strength_def = schema["$defs"]["StabilizeStrength"]["anyOf"]
+            .as_array()
+            .expect("StabilizeStrength $def anyOf");
+        let strength_strings = strength_def
+            .iter()
+            .find(|branch| branch["type"] == "string")
+            .and_then(|branch| branch["enum"].as_array())
+            .expect("StabilizeStrength string enum");
+        assert!(strength_strings.contains(&serde_json::json!("very_low")));
+        assert!(strength_strings.contains(&serde_json::json!("very_high")));
+
+        let strength_integer = strength_def
+            .iter()
+            .find(|branch| branch["type"] == "integer")
+            .expect("StabilizeStrength integer branch");
+        assert_eq!(strength_integer["minimum"], 1);
+        assert_eq!(strength_integer["maximum"], 10);
+
+        let smoothing_def = schema["$defs"]["StabilizeSmoothing"]["anyOf"]
+            .as_array()
+            .expect("StabilizeSmoothing $def anyOf");
+        let smoothing_integer = smoothing_def
+            .iter()
+            .find(|branch| branch["type"] == "integer")
+            .expect("StabilizeSmoothing integer branch");
+        assert_eq!(smoothing_integer["minimum"], 0);
+        assert_eq!(smoothing_integer["maximum"], 10);
+
+        let patterns = schema["patternProperties"]
+            .as_object()
+            .expect("patternProperties");
+        assert!(patterns.contains_key("^stabilise_strength$"));
+        assert!(patterns.contains_key("^stabilise_smoothing$"));
+        assert!(!properties.contains_key("stabilise_strength"));
+        assert!(!properties.contains_key("stabilise_smoothing"));
+    }
 }

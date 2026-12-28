@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Display;
 
 use av_denoise_core::{
@@ -14,11 +15,13 @@ use av_denoise_core::{
     nlmeans_search_radius_for,
     nlmeans_temporal_radius_for,
     parse_prefilter,
+    validate_stabilize_options,
 };
 use av_toolbox_core::{ArtefactData, ArtefactDecl, ArtefactPiece, StageError, merge_single};
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 
 use super::grain::{ARTEFACTS, GRAIN_DATA, merge_grain_data};
 use super::planes::{PlaneGroup, PlaneGroups};
@@ -48,10 +51,9 @@ impl Preset {
     }
 }
 
-/// How strongly `av-denoise/nl4d` stabilizes low-frequency flicker across frames.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum StabilizeStrength {
+enum StabilizeLevelName {
     #[default]
     Off,
     #[serde(alias = "very_low")]
@@ -63,8 +65,8 @@ pub(crate) enum StabilizeStrength {
     VeryHigh,
 }
 
-impl StabilizeStrength {
-    pub(crate) fn core(self) -> Option<av_denoise_core::StabilizeStrength> {
+impl StabilizeLevelName {
+    fn strength(self) -> Option<av_denoise_core::StabilizeStrength> {
         match self {
             Self::Off => None,
             Self::VeryLow => Some(av_denoise_core::StabilizeStrength::VERY_LOW),
@@ -73,6 +75,141 @@ impl StabilizeStrength {
             Self::High => Some(av_denoise_core::StabilizeStrength::HIGH),
             Self::VeryHigh => Some(av_denoise_core::StabilizeStrength::VERY_HIGH),
         }
+    }
+
+    fn smoothing(self) -> av_denoise_core::StabilizeSmoothing {
+        match self {
+            Self::Off => av_denoise_core::StabilizeSmoothing::OFF,
+            Self::VeryLow => av_denoise_core::StabilizeSmoothing::VERY_LOW,
+            Self::Low => av_denoise_core::StabilizeSmoothing::LOW,
+            Self::Medium => av_denoise_core::StabilizeSmoothing::MEDIUM,
+            Self::High => av_denoise_core::StabilizeSmoothing::HIGH,
+            Self::VeryHigh => av_denoise_core::StabilizeSmoothing::VERY_HIGH,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StabilizeArgInput {
+    Named(StabilizeLevelName),
+    Level(u8),
+}
+
+fn stabilize_level_schema(description: &str, min_level: u8) -> Schema {
+    json_schema!({
+        "description": description,
+        "anyOf": [
+            {
+                "type": "string",
+                "enum": ["off", "verylow", "very_low", "low", "medium", "high", "veryhigh", "very_high"]
+            },
+            {
+                "type": "integer",
+                "minimum": min_level,
+                "maximum": 10
+            }
+        ]
+    })
+}
+
+/// How strongly `av-denoise/nl4d` stabilizes low-frequency flicker across frames.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default, Deserialize)]
+#[serde(try_from = "StabilizeArgInput")]
+pub(crate) struct StabilizeStrength(Option<av_denoise_core::StabilizeStrength>);
+
+impl StabilizeStrength {
+    pub(crate) fn core(self) -> Option<av_denoise_core::StabilizeStrength> {
+        self.0
+    }
+}
+
+impl TryFrom<StabilizeArgInput> for StabilizeStrength {
+    type Error = av_denoise_core::Error;
+
+    fn try_from(input: StabilizeArgInput) -> Result<Self, Self::Error> {
+        match input {
+            StabilizeArgInput::Named(name) => Ok(Self(name.strength())),
+            StabilizeArgInput::Level(level) => {
+                av_denoise_core::StabilizeStrength::new(level).map(|value| Self(Some(value)))
+            },
+        }
+    }
+}
+
+impl JsonSchema for StabilizeStrength {
+    fn schema_name() -> Cow<'static, str> {
+        "StabilizeStrength".into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        stabilize_level_schema(
+            "How strongly `av-denoise/nl4d` stabilizes low-frequency flicker across frames.",
+            1,
+        )
+    }
+}
+
+/// How strongly `av-denoise/nl4d` smooths temporal stabilization across frames.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Default, Deserialize)]
+#[serde(try_from = "StabilizeArgInput")]
+pub(crate) struct StabilizeSmoothing(av_denoise_core::StabilizeSmoothing);
+
+impl StabilizeSmoothing {
+    pub(crate) fn core(self) -> av_denoise_core::StabilizeSmoothing {
+        self.0
+    }
+}
+
+impl TryFrom<StabilizeArgInput> for StabilizeSmoothing {
+    type Error = av_denoise_core::Error;
+
+    fn try_from(input: StabilizeArgInput) -> Result<Self, Self::Error> {
+        match input {
+            StabilizeArgInput::Named(name) => Ok(Self(name.smoothing())),
+            StabilizeArgInput::Level(level) => av_denoise_core::StabilizeSmoothing::new(level).map(Self),
+        }
+    }
+}
+
+impl JsonSchema for StabilizeSmoothing {
+    fn schema_name() -> Cow<'static, str> {
+        "StabilizeSmoothing".into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        stabilize_level_schema(
+            "How strongly `av-denoise/nl4d` smooths temporal stabilization across frames.",
+            0,
+        )
+    }
+}
+
+fn allow_british_stabilize_aliases(schema: &mut Schema) {
+    let root = schema.ensure_object();
+    let Some(properties) = root.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+
+    let mut aliases = Map::new();
+    for (canonical, pattern) in [
+        ("stabilize_strength", "^stabilise_strength$"),
+        ("stabilize_smoothing", "^stabilise_smoothing$"),
+    ] {
+        if let Some(property) = properties.get(canonical) {
+            aliases.insert(pattern.to_owned(), property.clone());
+        }
+    }
+
+    if aliases.is_empty() {
+        return;
+    }
+
+    let entry = root
+        .entry("patternProperties")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(patterns) = entry.as_object_mut() {
+        patterns.extend(aliases);
     }
 }
 
@@ -175,6 +312,12 @@ pub(crate) fn engine_spec<A: AvdArgs>(
 
 fn bad_prefilter(stage: &str, error: impl Display) -> StageError {
     let message = format!("{stage} could not read its prefilter: {error}");
+
+    StageError::msg(message)
+}
+
+fn invalid_stabilize(stage: &str, error: impl Display) -> StageError {
+    let message = format!("{stage}: {error}");
 
     StageError::msg(message)
 }
@@ -419,6 +562,7 @@ impl AvdArgs for NlmeansHqArgs {
 /// Arguments for `av-denoise/nl4d`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = allow_british_stabilize_aliases)]
 pub(crate) struct Nl4dArgs {
     /// The planes denoised, every plane when not given. U and V are denoised together.
     #[serde(default)]
@@ -475,9 +619,14 @@ pub(crate) struct Nl4dArgs {
     /// av-denoise's default when not given.
     #[serde(default)]
     pub(crate) frame_spectrum: Option<bool>,
-    /// Stabilizes low-frequency flicker across frames, `off` when not given.
+    /// Stabilizes low-frequency flicker across frames (1..=10 or named level), `off` when not given.
     #[serde(default, alias = "stabilise_strength")]
     pub(crate) stabilize_strength: Option<StabilizeStrength>,
+    /// Smooths temporal stabilization across frames (0..=10 or named level), `off` when not given.
+    ///
+    /// Requires `stabilize_strength` to be enabled.
+    #[serde(default, alias = "stabilise_smoothing")]
+    pub(crate) stabilize_smoothing: Option<StabilizeSmoothing>,
 }
 
 impl Nl4dArgs {
@@ -530,6 +679,11 @@ impl AvdArgs for Nl4dArgs {
         )
         .unwrap_or(defaults.lambda_ht_scale);
         let stabilize = self.stabilize_strength.and_then(StabilizeStrength::core);
+        let stabilize_smoothing = self
+            .stabilize_smoothing
+            .map_or(defaults.stabilize_smoothing, StabilizeSmoothing::core);
+        validate_stabilize_options(stabilize, stabilize_smoothing)
+            .map_err(|error| invalid_stabilize(Self::STAGE, error))?;
 
         let options = Nl4dOptions {
             sigma: self.sigma,
@@ -543,6 +697,7 @@ impl AvdArgs for Nl4dArgs {
             kaiser_beta: self.kaiser_beta.unwrap_or(defaults.kaiser_beta),
             frame_spectrum: self.frame_spectrum.unwrap_or(defaults.frame_spectrum),
             stabilize,
+            stabilize_smoothing,
             ..defaults
         };
 

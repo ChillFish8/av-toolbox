@@ -8,9 +8,24 @@ use av_denoise_core::{
     NlmeansHqOptions,
     NlmeansOptions,
     PrefilterMode,
+    StabilizeSmoothing,
+    StabilizeStrength,
 };
-use av_toolbox_core::{Parallelism, StageDefinition};
+use av_toolbox_core::{
+    ArgsError,
+    BuildStageError,
+    FilterDefinition,
+    InputArgument,
+    Parallelism,
+    PipelineRegistry,
+    PreparedStage,
+    StageDefinition,
+    StageHandle,
+    StageKind,
+    StreamType,
+};
 use av_toolbox_gpu::{
+    Capabilities,
     ColourInfo,
     FrameFormat,
     FrameLayout,
@@ -18,6 +33,7 @@ use av_toolbox_gpu::{
     SampleFormat,
     StreamFormat,
     Subsampling,
+    default_accelerators,
 };
 use av_toolbox_providers::{SceneRequest, Scenes};
 use serde_json::json;
@@ -84,6 +100,24 @@ fn nl4d_options(args: &Nl4dArgs, group: PlaneGroup) -> av_denoise_core::Nl4dOpti
     };
 
     options
+}
+
+fn capabilities() -> Capabilities {
+    let accelerator = default_accelerators()[0];
+
+    Capabilities::builder(accelerator)
+        .subgroup_size(32)
+        .max_workgroup_invocations(1024)
+        .max_workgroups([65535, 65535, 65535])
+        .build()
+}
+
+fn prepare_nl4d(args: serde_json::Value) -> Result<PreparedStage, BuildStageError> {
+    let mut registry = PipelineRegistry::new();
+    crate::register(&mut registry).expect("built-in filters register");
+    let inputs = [InputArgument::positional(StageHandle::new(1), StreamType::Frames)];
+
+    registry.prepare(StageKind::Filter, "av-denoise/nl4d", &args, &inputs)
 }
 
 #[test]
@@ -384,6 +418,7 @@ fn nl4d_tuning_fields_default_and_override() {
     assert_eq!(default_options.kaiser_beta, defaults.kaiser_beta);
     assert_eq!(default_options.frame_spectrum, defaults.frame_spectrum);
     assert_eq!(default_options.stabilize, None);
+    assert_eq!(default_options.stabilize_smoothing, StabilizeSmoothing::OFF);
 
     let args: Nl4dArgs = parsed(json!({
         "c_min": 0.25,
@@ -422,6 +457,239 @@ fn nl4d_stabilize_strength_variants_and_aliases() {
 
     let invalid: Result<Nl4dArgs, _> = serde_json::from_value(json!({ "stabilize_strength": "extreme" }));
     assert!(invalid.is_err());
+}
+
+#[test]
+fn nl4d_stabilize_strength_numeric_levels_and_bounds() {
+    for level in 1..=10u8 {
+        let args: Nl4dArgs = parsed(json!({ "stabilize_strength": level }));
+        let options = nl4d_options(&args, PlaneGroup::Luma);
+        let expected = StabilizeStrength::new(level).expect("level in 1..=10 is valid");
+
+        assert_eq!(options.stabilize, Some(expected), "level {level}");
+    }
+
+    for bad in [
+        json!(0),
+        json!(11),
+        json!(-1),
+        json!("0"),
+        json!("6"),
+        json!("extreme"),
+    ] {
+        let invalid: Result<Nl4dArgs, _> = serde_json::from_value(json!({ "stabilize_strength": bad }));
+        assert!(invalid.is_err(), "expected {bad} to fail deserialization");
+    }
+}
+
+#[test]
+fn nl4d_stabilize_smoothing_variants_numeric_levels_and_aliases() {
+    let named_cases = [
+        ("off", StabilizeSmoothing::OFF),
+        ("verylow", StabilizeSmoothing::VERY_LOW),
+        ("very_low", StabilizeSmoothing::VERY_LOW),
+        ("low", StabilizeSmoothing::LOW),
+        ("medium", StabilizeSmoothing::MEDIUM),
+        ("high", StabilizeSmoothing::HIGH),
+        ("veryhigh", StabilizeSmoothing::VERY_HIGH),
+        ("very_high", StabilizeSmoothing::VERY_HIGH),
+    ];
+
+    for (raw, expected) in named_cases {
+        let args: Nl4dArgs = parsed(json!({
+            "stabilize_strength": "medium",
+            "stabilize_smoothing": raw,
+        }));
+        let options = nl4d_options(&args, PlaneGroup::Luma);
+
+        assert_eq!(options.stabilize_smoothing, expected, "variant {raw}");
+    }
+
+    for level in 0..=10u8 {
+        let args: Nl4dArgs = parsed(json!({
+            "stabilize_strength": "medium",
+            "stabilize_smoothing": level,
+        }));
+        let options = nl4d_options(&args, PlaneGroup::Luma);
+        let expected = StabilizeSmoothing::new(level).expect("level in 0..=10 is valid");
+
+        assert_eq!(options.stabilize_smoothing, expected, "level {level}");
+    }
+
+    let british: Nl4dArgs = parsed(json!({
+        "stabilise_strength": "medium",
+        "stabilise_smoothing": "high",
+    }));
+    let options = nl4d_options(&british, PlaneGroup::Luma);
+    assert_eq!(options.stabilize_smoothing, StabilizeSmoothing::HIGH);
+
+    for bad in [json!(11), json!(-1), json!("0"), json!("4"), json!("extreme")] {
+        let invalid: Result<Nl4dArgs, _> = serde_json::from_value(json!({ "stabilize_smoothing": bad }));
+        assert!(invalid.is_err(), "expected {bad} to fail deserialization");
+    }
+}
+
+#[test]
+fn nl4d_rejects_smoothing_when_stabilize_is_off_or_unset() {
+    let caps = capabilities();
+    let chosen = [Some(StreamFormat::Frames(yuv420()))];
+
+    let invalid_cases = [
+        json!({ "stabilize_smoothing": 1 }),
+        json!({ "stabilize_smoothing": "low" }),
+        json!({ "stabilize_strength": "off", "stabilize_smoothing": 1 }),
+        json!({ "stabilize_strength": "off", "stabilize_smoothing": "low" }),
+    ];
+
+    for case in invalid_cases {
+        let args: Nl4dArgs = parsed(case.clone());
+        let option_error = args
+            .options(PlaneGroup::Luma)
+            .expect_err("enabled smoothing without stabilization should fail");
+        assert!(
+            option_error.to_string().contains("av-denoise/nl4d"),
+            "{case}: {option_error}"
+        );
+
+        let produces_error = Denoise::<Nl4dArgs>::produces(&caps, &args, &chosen)
+            .expect_err("produces should reject enabled smoothing without stabilization");
+        assert!(
+            produces_error.to_string().contains("av-denoise/nl4d"),
+            "{case}: {produces_error}"
+        );
+    }
+
+    let valid_cases = [
+        json!({ "stabilize_smoothing": 0 }),
+        json!({ "stabilize_smoothing": "off" }),
+        json!({ "stabilize_strength": "off", "stabilize_smoothing": 0 }),
+        json!({ "stabilize_strength": "off", "stabilize_smoothing": "off" }),
+    ];
+
+    for case in valid_cases {
+        let args: Nl4dArgs = parsed(case.clone());
+        let options = nl4d_options(&args, PlaneGroup::Luma);
+        assert_eq!(options.stabilize, None, "{case}");
+        assert_eq!(options.stabilize_smoothing, StabilizeSmoothing::OFF, "{case}");
+
+        Denoise::<Nl4dArgs>::produces(&caps, &args, &chosen)
+            .unwrap_or_else(|error| panic!("expected {case} to pass produces: {error}"));
+    }
+}
+
+#[test]
+fn nl4d_stabilize_adds_temporal_radius_to_held_frames() {
+    let expected = engine_held(|geometry| {
+        let options = Nl4dOptions {
+            stabilize: Some(StabilizeStrength::MEDIUM),
+            ..Nl4dOptions::default()
+        };
+
+        EngineSpec::Nl4d {
+            luma: Some(options),
+            chroma: Some(options),
+            geometry,
+        }
+    });
+
+    let without_sigma: Nl4dArgs = parsed(json!({ "stabilize_strength": 6 }));
+    assert_eq!(held(&without_sigma), expected);
+    assert_eq!(held(&without_sigma), 17);
+
+    let with_sigma: Nl4dArgs = parsed(json!({ "sigma": 0.02, "stabilize_strength": 6 }));
+    assert_eq!(held(&with_sigma), 6);
+}
+
+#[test]
+fn nl4d_schema_accepts_numeric_named_and_british_aliases_via_registry() {
+    let valid_cases = [
+        json!({ "stabilize_strength": 1 }),
+        json!({ "stabilize_strength": 10 }),
+        json!({ "stabilize_strength": "off" }),
+        json!({ "stabilize_strength": "verylow" }),
+        json!({ "stabilize_strength": "very_low" }),
+        json!({ "stabilize_strength": "veryhigh" }),
+        json!({ "stabilize_strength": "very_high" }),
+        json!({ "stabilize_strength": null }),
+        json!({ "stabilise_strength": 1 }),
+        json!({ "stabilise_strength": 10 }),
+        json!({ "stabilise_strength": "off" }),
+        json!({ "stabilise_strength": "verylow" }),
+        json!({ "stabilise_strength": "very_low" }),
+        json!({ "stabilise_strength": "veryhigh" }),
+        json!({ "stabilise_strength": "very_high" }),
+        json!({ "stabilise_strength": null }),
+        json!({ "stabilize_smoothing": 0 }),
+        json!({ "stabilize_smoothing": 10 }),
+        json!({ "stabilize_smoothing": "off" }),
+        json!({ "stabilize_smoothing": "very_low" }),
+        json!({ "stabilize_smoothing": "very_high" }),
+        json!({ "stabilize_smoothing": null }),
+        json!({ "stabilise_smoothing": 0 }),
+        json!({ "stabilise_smoothing": 10 }),
+        json!({ "stabilise_smoothing": "off" }),
+        json!({ "stabilise_smoothing": "very_low" }),
+        json!({ "stabilise_smoothing": "very_high" }),
+        json!({ "stabilise_smoothing": null }),
+    ];
+
+    for case in valid_cases {
+        if let Err(error) = prepare_nl4d(case.clone()) {
+            panic!("expected {case} to prepare cleanly, got {error:?}");
+        }
+    }
+}
+
+#[test]
+fn nl4d_schema_and_serde_reject_invalid_bounds_floats_and_duplicate_aliases() {
+    let schema_violations = [
+        json!({ "stabilize_strength": 0 }),
+        json!({ "stabilize_strength": 11 }),
+        json!({ "stabilize_smoothing": 11 }),
+        json!({ "stabilise_strength": 0 }),
+        json!({ "stabilise_smoothing": 11 }),
+        json!({ "stabilize_strength": "extreme" }),
+        json!({ "unknown_field": true }),
+    ];
+
+    for case in schema_violations {
+        let error = prepare_nl4d(case.clone())
+            .err()
+            .unwrap_or_else(|| panic!("expected {case} to fail schema validation"));
+        assert!(
+            matches!(
+                error,
+                BuildStageError::InvalidArgs {
+                    source: ArgsError::SchemaViolations(_),
+                    ..
+                }
+            ),
+            "expected SchemaViolations for {case}, got {error:?}"
+        );
+    }
+
+    let deserialize_errors = [
+        json!({ "stabilize_strength": 6.0 }),
+        json!({ "stabilize_smoothing": 0.0 }),
+        json!({ "stabilize_strength": 6, "stabilise_strength": 6 }),
+        json!({ "stabilize_smoothing": 2, "stabilise_smoothing": 2 }),
+    ];
+
+    for case in deserialize_errors {
+        let error = prepare_nl4d(case.clone())
+            .err()
+            .unwrap_or_else(|| panic!("expected {case} to fail deserialization"));
+        assert!(
+            matches!(
+                error,
+                BuildStageError::InvalidArgs {
+                    source: ArgsError::Deserialize(_),
+                    ..
+                }
+            ),
+            "expected Deserialize for {case}, got {error:?}"
+        );
+    }
 }
 
 #[test]

@@ -435,4 +435,18 @@ mod tests {
         assert!(artefacts < arguments, "{drawn}");
         assert!(drawn.contains("  frame_rate  "), "{drawn}");
     }
+
+    #[test]
+    fn nl4d_describe_lists_stabilize_smoothing_without_duplicate_british_rows() {
+        let registry = av_toolbox_pipeline::registry().expect("the built-in stages register");
+        let stages = crate::describe::find(&registry, "av-denoise/nl4d").expect("registered");
+
+        let drawn = render(&stages, 100);
+
+        assert!(drawn.contains("stabilize_strength"), "{drawn}");
+        assert!(drawn.contains("stabilize_smoothing"), "{drawn}");
+        assert!(drawn.contains("integer, optional"), "{drawn}");
+        assert!(!drawn.contains("stabilise_strength"), "{drawn}");
+        assert!(!drawn.contains("stabilise_smoothing"), "{drawn}");
+    }
 }
