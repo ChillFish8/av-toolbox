@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::path::Path;
 
 use av_denoise_core::avds::{AvdsFrame, AvdsMeta, PlanesMeasured, read_avds};
 use av_denoise_core::{ChromaLayout, ChromaSiting};
@@ -13,6 +14,7 @@ use av_toolbox_gpu::{
     FrameRate,
     SampleFormat,
 };
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 
 use super::{float_of, noisy_clip, yuv420};
@@ -144,7 +146,23 @@ fn run_wanting(
     backend.build(stream)
 }
 
-fn merged_avds(pieces: Vec<ArtefactPiece>) -> (AvdsMeta, Vec<AvdsFrame>) {
+fn read_avds_version(path: &Path) -> String {
+    let file = File::open(path).expect("opens merged avds for metadata");
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).expect("reads parquet metadata");
+    let kv_metadata = builder
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .expect("parquet has key-value metadata");
+
+    kv_metadata
+        .iter()
+        .find(|entry| entry.key == "avds.version")
+        .and_then(|entry| entry.value.clone())
+        .expect("parquet metadata has avds.version")
+}
+
+fn merged_avds(pieces: Vec<ArtefactPiece>) -> (AvdsMeta, Vec<AvdsFrame>, String) {
     let mut registry = PipelineRegistry::new();
     av_toolbox_filters::register(&mut registry).expect("the filters register");
     let info = registry
@@ -157,9 +175,11 @@ fn merged_avds(pieces: Vec<ArtefactPiece>) -> (AvdsMeta, Vec<AvdsFrame>) {
         panic!("the grain data is backed by a temporary file");
     };
 
+    let version = read_avds_version(temp.path());
     let file = File::open(temp.path()).expect("opens merged avds");
+    let (meta, rows) = read_avds(file).expect("the avds file decodes");
 
-    read_avds(file).expect("the avds file decodes")
+    (meta, rows, version)
 }
 
 #[test]
@@ -229,8 +249,9 @@ fn each_scene_hands_over_a_piece_starting_at_its_first_frame() {
         });
     }
 
-    let (meta, rows) = merged_avds(pieces);
+    let (meta, rows, avds_version) = merged_avds(pieces);
 
+    assert_eq!(avds_version, "2.1");
     assert!(meta.writer.starts_with("av-toolbox "), "{}", meta.writer);
     assert_eq!(meta.frame_rate, (25, 1));
     assert_eq!(meta.width, 192);
@@ -245,6 +266,11 @@ fn each_scene_hands_over_a_piece_starting_at_its_first_frame() {
     assert!(rows[0].chroma_table.is_some());
     assert_eq!(rows[0].frame_sigma.as_ref().map(Vec::len), Some(6));
     assert_eq!(rows[0].chroma_sigma.as_ref().map(Vec::len), Some(12));
+    assert!(rows[0].frame_calm.is_some());
+    assert!(rows[0].removed_grain.is_some());
+    assert!(rows[0].chroma_removed_grain.is_some());
+    assert!(rows[0].spatial_table.is_some());
+    assert!(rows[0].chroma_spatial_table.is_some());
 }
 
 #[test]
@@ -275,8 +301,9 @@ fn a_grey_clip_exports_luma_only_grain_data() {
         chunk: Some(0),
         data: artefact.data,
     };
-    let (meta, rows) = merged_avds(vec![piece]);
+    let (meta, rows, avds_version) = merged_avds(vec![piece]);
 
+    assert_eq!(avds_version, "2.1");
     assert_eq!(meta.width, 192);
     assert_eq!(meta.height, 128);
     assert_eq!(meta.frame_rate, (25, 1));
@@ -289,6 +316,11 @@ fn a_grey_clip_exports_luma_only_grain_data() {
     assert!(rows[0].chroma_table.is_none());
     assert_eq!(rows[0].frame_sigma.as_ref().map(Vec::len), Some(6));
     assert!(rows[0].chroma_sigma.is_none());
+    assert!(rows[0].frame_calm.is_some());
+    assert!(rows[0].removed_grain.is_some());
+    assert!(rows[0].spatial_table.is_some());
+    assert!(rows[0].chroma_removed_grain.is_none());
+    assert!(rows[0].chroma_spatial_table.is_none());
 }
 
 #[test]
@@ -312,8 +344,9 @@ fn a_long_single_scene_drains_incrementally_past_the_drain_interval() {
         chunk: Some(0),
         data: artefact.data,
     };
-    let (meta, rows) = merged_avds(vec![piece]);
+    let (meta, rows, avds_version) = merged_avds(vec![piece]);
 
+    assert_eq!(avds_version, "2.1");
     assert_eq!(meta.frames, 260);
     assert_eq!(rows.len(), 260);
     assert!(rows[0].first_of_scene);

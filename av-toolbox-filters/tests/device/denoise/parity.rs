@@ -14,6 +14,8 @@ use av_denoise_core::{
     NlmeansAlgorithm,
     NlmeansHqOptions,
     NlmeansOptions,
+    StabilizeSmoothing,
+    StabilizeStrength,
     TuningConfig,
     TuningMode,
     build_engine,
@@ -392,6 +394,27 @@ fn nl4d_matches_the_engine_at_8_bit_420() {
 }
 
 #[test]
+fn nl4d_numeric_stabilize_and_smoothing_matches_the_engine() {
+    let format = yuv420(64, 32, SampleFormat::U8);
+    let clip = noisy_clip(&format, 8);
+    let options = ReferenceOptions::Nl4d(Nl4dOptions {
+        stabilize: Some(StabilizeStrength::MEDIUM),
+        stabilize_smoothing: StabilizeSmoothing::LOW,
+        ..base_nl4d()
+    });
+    let spec = spec_of(&format, Some(options), Some(options));
+    let args = json!({
+        "stabilize_strength": 6,
+        "stabilize_smoothing": 4,
+    });
+
+    let expected = reference(spec, &format, clip.clone());
+    let found = run("av-denoise/nl4d", args, format, vec![clip]);
+
+    assert_same("av-denoise/nl4d", &found, &expected);
+}
+
+#[test]
 fn nlmeans_hq_matches_the_engine_at_10_bit_420() {
     let ten_bit = SampleFormat::U16 { depth: Depth::TEN };
     let format = yuv420(64, 32, ten_bit);
@@ -535,11 +558,13 @@ fn colour_grain_clip(format: &FrameFormat, frames: u64) -> Vec<Input> {
 
 /// nl4d measures colour on luma from the chroma planes, so chroma it passes through must still be centred.
 #[test]
-fn a_float_nl4d_luma_selection_matches_the_full_selection_luma() {
+fn a_float_nl4d_luma_selection_matches_the_engine() {
     let format = yuv420(256, 128, SampleFormat::F32);
     let clip = colour_grain_clip(&format, 6);
+    let options = ReferenceOptions::Nl4d(base_nl4d());
+    let spec = spec_of(&format, Some(options), None);
 
-    let full = run("av-denoise/nl4d", json!({}), format, vec![clip.clone()]);
+    let expected = reference(spec, &format, clip.clone());
     let luma_only = run(
         "av-denoise/nl4d",
         json!({ "planes": ["y"] }),
@@ -547,8 +572,12 @@ fn a_float_nl4d_luma_selection_matches_the_full_selection_luma() {
         vec![clip.clone()],
     );
 
-    assert_plane_matches(&luma_only, &full, 0);
-    for (output, input) in luma_only.iter().zip(&clip) {
+    assert_eq!(luma_only.len(), expected.len());
+    for (index, ((output, expected_planes), input)) in luma_only.iter().zip(&expected).zip(&clip).enumerate()
+    {
+        let found_luma = float_samples(&output.planes[0]);
+        let label = format!("frame {index} luma");
+        assert_codes_within(&found_luma, &expected_planes[0], 1e-5, &label);
         assert_eq!(output.planes[1], input.planes[1]);
         assert_eq!(output.planes[2], input.planes[2]);
     }
