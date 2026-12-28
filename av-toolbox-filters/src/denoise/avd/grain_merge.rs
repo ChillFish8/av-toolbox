@@ -3,8 +3,8 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Schema};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt64Array, new_null_array};
+use arrow_schema::{DataType, Field, Schema};
 use av_denoise_core::avds::PlanesMeasured;
 use av_toolbox_core::{ArtefactData, ArtefactPiece, StageError, TempArtefact};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -31,6 +31,7 @@ const ROW_GROUP_FRAMES: usize = 1024;
 const MERGE_BATCH_FRAMES: usize = 256;
 const ZSTD_LEVEL: i32 = 3;
 
+const AVDS_VERSION_KEY: &str = "avds.version";
 const WRITER_KEY: &str = "avds.writer";
 const FRAME_RATE_KEY: &str = "frame_rate";
 const WIDTH_KEY: &str = "width";
@@ -45,6 +46,18 @@ const FRAME_COLUMN: &str = "frame";
 const SCENE_COLUMN: &str = "scene";
 const FIRST_OF_SCENE_COLUMN: &str = "first_of_scene";
 
+struct AvdsVersion {
+    minor: u32,
+    has_dot: bool,
+    raw: String,
+}
+
+impl AvdsVersion {
+    fn rank(&self) -> (u32, bool) {
+        (self.minor, self.has_dot)
+    }
+}
+
 struct InspectedPiece {
     first_frame: Option<u64>,
     original_index: usize,
@@ -54,7 +67,6 @@ struct InspectedPiece {
 
 struct FirstPieceTemplate {
     meta: GrainMeta,
-    schema: Arc<Schema>,
     metadata: Vec<KeyValue>,
 }
 
@@ -65,6 +77,8 @@ pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactDat
     }
 
     let mut template: Option<FirstPieceTemplate> = None;
+    let mut resolved_version: Option<AvdsVersion> = None;
+    let mut schemas = Vec::with_capacity(pieces.len());
     let mut inspected = Vec::with_capacity(pieces.len());
 
     for (original_index, piece) in pieces.into_iter().enumerate() {
@@ -74,9 +88,12 @@ pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactDat
 
         let file = File::open(temp.path()).map_err(unreadable_piece)?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(unreadable_piece)?;
+        let schema = builder.schema().clone();
+        validate_identity_columns(&schema)?;
+
         let file_metadata = builder.metadata().file_metadata();
         let pairs = file_metadata.key_value_metadata().map_or(&[][..], Vec::as_slice);
-        let (piece_meta, first_frame) = parse_piece_metadata(pairs)?;
+        let (piece_meta, first_frame, piece_version) = parse_piece_metadata(pairs)?;
 
         match &template {
             Some(first) if first.meta != piece_meta => {
@@ -84,18 +101,24 @@ pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactDat
             },
             Some(_) => {},
             None => {
-                let schema = builder.schema().clone();
                 let metadata = pairs.to_vec();
                 template = Some(FirstPieceTemplate {
                     meta: piece_meta,
-                    schema,
                     metadata,
                 });
             },
         }
 
+        if resolved_version
+            .as_ref()
+            .is_none_or(|current| piece_version.rank() > current.rank())
+        {
+            resolved_version = Some(piece_version);
+        }
+
         drop(builder);
 
+        schemas.push(schema);
         inspected.push(InspectedPiece {
             first_frame,
             original_index,
@@ -105,6 +128,9 @@ pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactDat
     }
 
     let template = template.expect("pieces was checked non-empty");
+    let resolved_version = resolved_version.expect("pieces was checked non-empty");
+    let target_schema = merge_schemas(&schemas)?;
+
     inspected.sort_by_key(|piece| {
         (
             piece.first_frame.unwrap_or(u64::MAX),
@@ -113,7 +139,7 @@ pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactDat
         )
     });
 
-    let properties = merged_writer_properties(&template.schema, &template.metadata);
+    let properties = merged_writer_properties(&target_schema, &template.metadata, &resolved_version.raw);
     let out_temp = tempfile::Builder::new()
         .prefix("avtb-grain-merged-")
         .suffix(".avds")
@@ -121,7 +147,7 @@ pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactDat
         .map_err(avds_error)?;
     let buffered = BufWriter::new(out_temp);
     let mut writer =
-        ArrowWriter::try_new(buffered, template.schema.clone(), Some(properties)).map_err(avds_error)?;
+        ArrowWriter::try_new(buffered, target_schema.clone(), Some(properties)).map_err(avds_error)?;
 
     let mut queue = VecDeque::from(inspected);
     let mut next_frame = 0u64;
@@ -130,7 +156,7 @@ pub(crate) fn merge_grain_data(pieces: Vec<ArtefactPiece>) -> Result<ArtefactDat
     while let Some(piece) = queue.pop_front() {
         stream_piece(
             &piece.temp,
-            &template.schema,
+            &target_schema,
             &mut writer,
             &mut next_frame,
             &mut scene_cursor,
@@ -184,6 +210,9 @@ fn stream_piece(
             .as_any()
             .downcast_ref::<BooleanArray>()
             .ok_or_else(|| unreadable_piece("first_of_scene column is not boolean"))?;
+        if firsts.null_count() > 0 {
+            return Err(unreadable_piece("first_of_scene column contains nulls"));
+        }
 
         let frame_start = *next_frame;
         let frame_end = frame_start + row_count as u64;
@@ -202,12 +231,10 @@ fn stream_piece(
         }
 
         let scene_array = UInt64Array::from(scenes);
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
         arrays.push(Arc::new(frame_array));
         arrays.push(Arc::new(scene_array));
-        for column in &batch.columns()[2..] {
-            arrays.push(Arc::clone(column));
-        }
+        append_measurement_columns(&batch, schema, &mut arrays);
 
         let rewritten = RecordBatch::try_new(schema.clone(), arrays).map_err(avds_error)?;
         writer.write(&rewritten).map_err(avds_error)?;
@@ -216,15 +243,133 @@ fn stream_piece(
     Ok(())
 }
 
-fn merged_writer_properties(schema: &Schema, source_metadata: &[KeyValue]) -> WriterProperties {
-    let mut metadata = Vec::with_capacity(source_metadata.len());
+fn append_measurement_columns(batch: &RecordBatch, target_schema: &Schema, arrays: &mut Vec<ArrayRef>) {
+    if batch.schema().fields() == target_schema.fields() {
+        for column in &batch.columns()[2..] {
+            arrays.push(Arc::clone(column));
+        }
+
+        return;
+    }
+
+    arrays.push(Arc::clone(batch.column(2)));
+
+    let batch_schema = batch.schema();
+    let row_count = batch.num_rows();
+    for field in target_schema.fields().iter().skip(3) {
+        let column = match batch_schema.index_of(field.name()) {
+            Ok(index) => Arc::clone(batch.column(index)),
+            Err(_) => new_null_array(field.data_type(), row_count),
+        };
+        arrays.push(column);
+    }
+}
+
+fn validate_identity_columns(schema: &Schema) -> Result<(), StageError> {
+    let expected = [
+        (FRAME_COLUMN, DataType::UInt64),
+        (SCENE_COLUMN, DataType::UInt64),
+        (FIRST_OF_SCENE_COLUMN, DataType::Boolean),
+    ];
+    if schema.fields().len() < expected.len() {
+        return Err(unreadable_piece("missing identity columns"));
+    }
+
+    for (index, (name, data_type)) in expected.iter().enumerate() {
+        let field = schema.field(index);
+        if field.name() != name || field.data_type() != data_type || field.is_nullable() {
+            return Err(unreadable_piece(format!(
+                "invalid identity column at index {index}: {}",
+                field.name()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn merge_schemas(schemas: &[Arc<Schema>]) -> Result<Arc<Schema>, StageError> {
+    if schemas
+        .iter()
+        .all(|schema| schema.fields() == schemas[0].fields())
+    {
+        return Ok(Arc::clone(&schemas[0]));
+    }
+
+    let widest = schemas
+        .iter()
+        .max_by_key(|schema| schema.fields().len())
+        .expect("schemas is non-empty");
+    let mut merged_fields: Vec<Field> = widest
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+
+    for schema in schemas {
+        for incoming in schema.fields().iter().skip(3) {
+            if let Some(position) = merged_fields
+                .iter()
+                .position(|existing| existing.name() == incoming.name())
+            {
+                if position < 3 {
+                    return Err(unreadable_piece(format!(
+                        "measurement column {} collides with identity column",
+                        incoming.name()
+                    )));
+                }
+
+                let existing = &mut merged_fields[position];
+                if existing.data_type() != incoming.data_type() {
+                    return Err(unreadable_piece(format!(
+                        "conflicting data type for column {}",
+                        incoming.name()
+                    )));
+                }
+
+                if !existing.is_nullable() && incoming.is_nullable() {
+                    *existing = existing.clone().with_nullable(true);
+                }
+            } else {
+                merged_fields.push(incoming.as_ref().clone());
+            }
+        }
+    }
+
+    for field in merged_fields.iter().skip(3) {
+        let absent_somewhere = schemas
+            .iter()
+            .any(|schema| schema.index_of(field.name()).is_err());
+        if absent_somewhere && !field.is_nullable() {
+            return Err(unreadable_piece(format!(
+                "missing non-nullable column {}",
+                field.name()
+            )));
+        }
+    }
+
+    Ok(Arc::new(Schema::new(merged_fields)))
+}
+
+fn merged_writer_properties(
+    schema: &Schema,
+    source_metadata: &[KeyValue],
+    version: &str,
+) -> WriterProperties {
+    let mut metadata = Vec::with_capacity(source_metadata.len() + 1);
     for pair in source_metadata {
-        if pair.key == ARROW_SCHEMA_META_KEY || pair.key == FRAMES_KEY || pair.key == WRITER_KEY {
+        if pair.key == ARROW_SCHEMA_META_KEY
+            || pair.key == FRAMES_KEY
+            || pair.key == WRITER_KEY
+            || pair.key == AVDS_VERSION_KEY
+        {
             continue;
         }
 
         metadata.push(pair.clone());
     }
+
+    metadata.push(KeyValue::new(AVDS_VERSION_KEY.to_owned(), version.to_owned()));
 
     let writer_value = format!("av-toolbox {}", env!("CARGO_PKG_VERSION"));
     metadata.push(KeyValue::new(WRITER_KEY.to_owned(), writer_value));
@@ -249,8 +394,8 @@ fn merged_writer_properties(schema: &Schema, source_metadata: &[KeyValue]) -> Wr
 
     for field in schema.fields().iter().skip(3) {
         let path = match field.data_type() {
-            DataType::FixedSizeList(_, _) => {
-                let parts = vec![field.name().clone(), "list".to_owned(), "item".to_owned()];
+            DataType::FixedSizeList(item, _) => {
+                let parts = vec![field.name().clone(), "list".to_owned(), item.name().clone()];
                 ColumnPath::new(parts)
             },
             _ => ColumnPath::from(field.name().as_str()),
@@ -272,7 +417,38 @@ fn encoded(
         .set_column_encoding(path, encoding)
 }
 
-fn parse_piece_metadata(pairs: &[KeyValue]) -> Result<(GrainMeta, Option<u64>), StageError> {
+fn parse_avds_version(pairs: &[KeyValue]) -> Result<AvdsVersion, StageError> {
+    let raw = value_of(pairs, AVDS_VERSION_KEY)?;
+    if raw == "2" {
+        return Ok(AvdsVersion {
+            minor: 0,
+            has_dot: false,
+            raw: raw.to_owned(),
+        });
+    }
+
+    let Some(minor_text) = raw.strip_prefix("2.") else {
+        return Err(unreadable_piece(format!("unsupported {AVDS_VERSION_KEY} {raw}")));
+    };
+
+    if minor_text.is_empty() || !minor_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(unreadable_piece(format!("unsupported {AVDS_VERSION_KEY} {raw}")));
+    }
+
+    let minor = minor_text
+        .parse::<u32>()
+        .map_err(|_| unreadable_piece(format!("unsupported {AVDS_VERSION_KEY} {raw}")))?;
+
+    Ok(AvdsVersion {
+        minor,
+        has_dot: true,
+        raw: raw.to_owned(),
+    })
+}
+
+fn parse_piece_metadata(pairs: &[KeyValue]) -> Result<(GrainMeta, Option<u64>, AvdsVersion), StageError> {
+    let version = parse_avds_version(pairs)?;
+
     let writer = value_of(pairs, WRITER_KEY)?;
     let Some(suffix) = writer.strip_prefix(PIECE_WRITER_PREFIX) else {
         return Err(unreadable_piece(format!("unexpected piece writer {writer}")));
@@ -314,7 +490,7 @@ fn parse_piece_metadata(pairs: &[KeyValue]) -> Result<(GrainMeta, Option<u64>), 
         planes_measured,
     };
 
-    Ok((meta, first_frame))
+    Ok((meta, first_frame, version))
 }
 
 fn value_of<'a>(pairs: &'a [KeyValue], key: &str) -> Result<&'a str, StageError> {

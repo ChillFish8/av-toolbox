@@ -169,11 +169,19 @@ impl GrainMeta {
 }
 
 fn chunk_is_finite(chunk: &GrainChunk) -> bool {
-    let tables_finite = chunk.frame_tables.iter().all(|value| value.is_finite());
     let records_finite = chunk.frame_records.iter().all(|value| value.is_finite());
-    let sigma_finite = chunk.frame_sigma.iter().all(|value| value.is_finite());
+    let f32_fields_finite = [
+        chunk.frame_tables.as_slice(),
+        chunk.frame_sigma.as_slice(),
+        chunk.frame_calm.as_slice(),
+        chunk.frame_removed.as_slice(),
+        chunk.frame_spatial_tables.as_slice(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|value| value.is_finite());
 
-    tables_finite && records_finite && sigma_finite
+    records_finite && f32_fields_finite
 }
 
 fn open_piece_writer(
