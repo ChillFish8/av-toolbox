@@ -29,7 +29,7 @@ impl Default for BackendOptions {
         Self {
             accelerators: default_accelerators(),
             device: Device::Default,
-            tuning: Tuning::Cached,
+            tuning: Tuning::default(),
             retune: Retune::No,
             requested_queues: 0,
         }

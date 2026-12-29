@@ -22,7 +22,7 @@ use av_toolbox::{
     StreamHandle,
     Subsampling,
 };
-use av_toolbox_gpu::{Backend, test_device};
+use av_toolbox_gpu::{Backend, Tuning, test_device};
 
 const SIZE: u32 = 64;
 
@@ -69,7 +69,9 @@ fn format() -> FrameFormat {
 }
 
 fn backend() -> Backend {
-    Backend::open_default(test_device()).expect("opens the test device")
+    Backend::open_default(test_device())
+        .expect("opens the test device")
+        .with_tuning(Tuning::Off)
 }
 
 fn text_input(text: &str) -> PipelineInput {

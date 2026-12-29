@@ -65,7 +65,7 @@ pub(crate) struct Args {
     #[arg(
         long,
         env = "AVTB_TUNE",
-        default_value = "cached",
+        default_value = "auto",
         value_parser = tuning_parser(),
         global = true
     )]
@@ -439,9 +439,9 @@ mod tests {
     }
 
     #[test]
-    fn tune_defaults_to_cached_and_parses_every_mode() {
+    fn tune_defaults_to_auto_and_parses_every_mode() {
         let defaulted = Args::try_parse_from(["av-toolbox", "list-devices"]).expect("should parse");
-        assert_eq!(defaulted.tune, Tuning::Cached);
+        assert_eq!(defaulted.tune, Tuning::Auto);
 
         let modes = [
             ("auto", Tuning::Auto),

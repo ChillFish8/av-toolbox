@@ -5,9 +5,9 @@ use strum_macros::{Display, EnumString};
 #[strum(serialize_all = "snake_case")]
 pub enum Tuning {
     /// Uses stored results and times the candidates that have none.
+    #[default]
     Auto,
     /// Uses stored results only. A kernel without one runs its baseline.
-    #[default]
     Cached,
     /// Always runs the baseline.
     Off,
@@ -47,7 +47,7 @@ mod tests {
             assert_eq!(parsed, mode, "{spelling}");
         }
 
-        assert_eq!(Tuning::default(), Tuning::Cached);
+        assert_eq!(Tuning::default(), Tuning::Auto);
     }
 
     #[test]

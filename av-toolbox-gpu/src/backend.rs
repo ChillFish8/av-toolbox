@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn a_backend_hands_its_tuning_to_the_context() {
         let backend = Backend::open(TEST_ACCELERATOR, test_device()).expect("should open");
-        assert_eq!(backend.context().tuning(), Tuning::Cached);
+        assert_eq!(backend.context().tuning(), Tuning::Auto);
 
         let tuned = backend.with_tuning(Tuning::Off);
         assert_eq!(tuned.context().tuning(), Tuning::Off);

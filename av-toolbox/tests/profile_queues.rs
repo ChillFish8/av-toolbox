@@ -221,6 +221,8 @@ inputs = ["denoise"]
             .args([
                 "--color",
                 "never",
+                "--tune",
+                "off",
                 "profile",
                 pipeline_str,
                 "--frames",

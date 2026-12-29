@@ -34,6 +34,7 @@ use av_toolbox_gpu::{
     StreamItem,
     StreamTemplate,
     Subsampling,
+    Tuning,
     test_device,
 };
 
@@ -56,7 +57,9 @@ pub(crate) use self::float::{
 };
 
 pub(crate) fn backend() -> Backend {
-    Backend::open_default(test_device()).expect("a backend should open")
+    Backend::open_default(test_device())
+        .expect("a backend should open")
+        .with_tuning(Tuning::Off)
 }
 
 pub(crate) fn read_plane_bytes(build: &BuildContext, plane: &av_toolbox_gpu::Plane) -> Vec<u8> {

@@ -168,67 +168,42 @@ fn a_panicking_tuning_pass_is_reported_as_skipped() {
 }
 
 #[test]
-fn cached_tuning_prefers_primary_store_when_tuned() {
-    let primary = tempfile::tempdir().expect("primary dir");
-    let fallback = tempfile::tempdir().expect("fallback dir");
-    let primary_path = primary.path().to_path_buf();
-    let fallback_path = fallback.path().to_path_buf();
+fn cached_tuning_uses_primary_store_when_tuned() {
+    let store = tempfile::tempdir().expect("store dir");
+    let store_path = store.path().join("av-denoise-tune");
 
     let (config, warned) = resolve_cached_tuning(
         "av-denoise/nl4d",
         "primary-hit-test-key",
-        Some(primary_path.clone()),
-        Some(fallback_path),
-        |store| store.as_deref() == Some(primary_path.as_path()),
+        Some(store_path.clone()),
+        |candidate| candidate.as_deref() == Some(store_path.as_path()),
     );
 
     assert_eq!(config.mode, TuningMode::Cached);
-    assert_eq!(config.store, Some(primary_path));
-    assert!(!warned);
-}
-
-#[test]
-fn cached_tuning_falls_back_to_legacy_dir_on_primary_miss() {
-    let primary = tempfile::tempdir().expect("primary dir");
-    let fallback = tempfile::tempdir().expect("fallback dir");
-    let primary_path = primary.path().to_path_buf();
-    let fallback_path = fallback.path().to_path_buf();
-
-    let (config, warned) = resolve_cached_tuning(
-        "av-denoise/nl4d",
-        "fallback-hit-test-key",
-        Some(primary_path),
-        Some(fallback_path.clone()),
-        |store| store.as_deref() == Some(fallback_path.as_path()),
-    );
-
-    assert_eq!(config.mode, TuningMode::Cached);
-    assert_eq!(config.store, Some(fallback_path));
+    assert_eq!(config.store, Some(store_path));
     assert!(!warned);
 }
 
 #[test]
 fn cached_tuning_deduplicates_miss_warnings_per_key() {
-    let primary = tempfile::tempdir().expect("primary dir");
-    let primary_path = primary.path().to_path_buf();
+    let store = tempfile::tempdir().expect("store dir");
+    let store_path = store.path().join("av-denoise-tune");
 
     let (first_config, first_warned) = resolve_cached_tuning(
         "av-denoise/nl4d",
         "dedup-miss-test-key",
-        Some(primary_path.clone()),
-        None,
+        Some(store_path.clone()),
         |_| false,
     );
     let (second_config, second_warned) = resolve_cached_tuning(
         "av-denoise/nl4d",
         "dedup-miss-test-key",
-        Some(primary_path.clone()),
-        None,
+        Some(store_path.clone()),
         |_| false,
     );
 
-    assert_eq!(first_config.store, Some(primary_path.clone()));
-    assert_eq!(second_config.store, Some(primary_path));
+    assert_eq!(first_config.store, Some(store_path.clone()));
+    assert_eq!(second_config.store, Some(store_path));
     assert!(first_warned);
     assert!(!second_warned);
 }

@@ -5,7 +5,7 @@ mod support;
 use std::fs;
 use std::path::Path;
 
-use av_toolbox_gpu::{Backend, test_device};
+use av_toolbox_gpu::{Backend, Tuning, test_device};
 use av_toolbox_pipeline::{DiskFiles, Pipeline, Supplied};
 use av_toolbox_runtime::Settings;
 
@@ -176,7 +176,9 @@ fn run_pipeline(template: &str, clip: &[u8]) -> RunOutput {
 
     let registry = av_toolbox_pipeline::registry().expect("the built-in stages register");
     let pipeline = Pipeline::build(&registry, &specs).expect("should build");
-    let backend = Backend::open_default(test_device()).expect("should open a device");
+    let backend = Backend::open_default(test_device())
+        .expect("should open a device")
+        .with_tuning(Tuning::Off);
     let compiled = pipeline.compile(&backend).expect("should compile");
     let settings = Settings::default();
     let engine = compiled.engine(settings).expect("should build the engine");
@@ -383,7 +385,9 @@ fn a_scene_split_runs_in_its_scores_region() {
         av_toolbox_pipeline::load(&pipeline_path, &DiskFiles, &supplied).expect("the pipeline loads");
     let registry = av_toolbox_pipeline::registry().expect("the built-in stages register");
     let pipeline = Pipeline::build(&registry, &loaded.specs).expect("should build");
-    let backend = Backend::open_default(test_device()).expect("should open a device");
+    let backend = Backend::open_default(test_device())
+        .expect("should open a device")
+        .with_tuning(Tuning::Off);
     let compiled = pipeline.compile(&backend).expect("should compile");
 
     let graph = compiled.graph();

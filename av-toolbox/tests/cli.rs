@@ -1074,7 +1074,7 @@ args.directory = "{}"
         let profile_path = profile_path.to_str().expect("utf-8 path");
 
         let profiled = Command::new(env!("CARGO_BIN_EXE_av-toolbox"))
-            .args(["--color", "never", "profile", pipeline_path])
+            .args(["--color", "never", "--tune", "off", "profile", pipeline_path])
             .args(["--frames", "4", "--warmup", "2", "--output", profile_path])
             .output()
             .expect("the binary runs");
@@ -1105,7 +1105,7 @@ args.directory = "{}"
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_av-toolbox"));
         command
-            .args(["--color", "never", "execute", path])
+            .args(["--color", "never", "--tune", "off", "execute", path])
             .args(var_args)
             .args(["--var", &output_var]);
 
@@ -1217,7 +1217,7 @@ inputs = ["resize"]
         let profile_path = profile_path.to_str().expect("utf-8 path");
 
         let profiled = Command::new(env!("CARGO_BIN_EXE_av-toolbox"))
-            .args(["--color", "never", "profile", pipeline_path])
+            .args(["--color", "never", "--tune", "off", "profile", pipeline_path])
             .args(["--frames", "4", "--warmup", "2", "--output", profile_path])
             .output()
             .expect("the binary runs");

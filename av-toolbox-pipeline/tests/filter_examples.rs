@@ -21,7 +21,7 @@ use av_toolbox_cubek::testing::{
     reference_pp7,
     reference_qed,
 };
-use av_toolbox_gpu::{Backend, test_device};
+use av_toolbox_gpu::{Backend, Tuning, test_device};
 use av_toolbox_models::Store;
 use av_toolbox_pipeline::{DiskFiles, Pipeline, Supplied};
 use av_toolbox_runtime::Settings;
@@ -249,7 +249,9 @@ fn run_example_counted(name: &str, extra_flags: &[(&str, &str)], clip: &[u8]) ->
 
     let registry = av_toolbox_pipeline::registry().expect("the built-in stages register");
     let pipeline = Pipeline::build(&registry, &specs).expect("should build");
-    let backend = Backend::open_default(test_device()).expect("should open a device");
+    let backend = Backend::open_default(test_device())
+        .expect("should open a device")
+        .with_tuning(Tuning::Off);
     let compiled = pipeline.compile(&backend).expect("should compile");
     let settings = Settings::default();
     let engine = compiled.engine(settings).expect("should build the engine");

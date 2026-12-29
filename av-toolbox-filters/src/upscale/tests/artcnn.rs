@@ -320,6 +320,7 @@ mod device_tests {
         HostPool,
         HostStreamItem,
         ResolvedFormats,
+        Tuning,
         test_device,
     };
 
@@ -357,8 +358,14 @@ mod device_tests {
         loaded.expect("R8F64 loads")
     }
 
+    fn backend() -> Backend {
+        Backend::open_default(test_device())
+            .expect("a backend should open")
+            .with_tuning(Tuning::Off)
+    }
+
     fn loaded_tile(width: u32, height: u32) -> u32 {
-        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let backend = backend();
         let task = Loaded { width, height };
 
         let tile = backend.build(task);
@@ -427,7 +434,7 @@ mod device_tests {
 
     #[test]
     fn the_loaded_supersampler_warms_up_every_body_layer() {
-        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let backend = backend();
         let task = LoadedPlan {
             width: 64,
             height: 48,
@@ -442,7 +449,7 @@ mod device_tests {
 
     #[test]
     fn a_fixed_plan_runs_every_body_convolution_on_that_candidate() {
-        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let backend = backend();
         let task = LoadedPlan {
             width: 64,
             height: 48,
@@ -532,7 +539,7 @@ mod device_tests {
         let parsed = Weights::parse(bytes, model.features(), model.blocks());
         let weights = parsed.expect("the builtin weights parse");
         let expected = reference_artcnn(&plane, 24, 20, &weights);
-        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let backend = backend();
         let task = LoadedFrame {
             plane,
             width: 24,
@@ -617,7 +624,7 @@ mod device_tests {
 
     /// Upscales `planes` of `input` into F32, and reads every output plane back as 16-bit codes.
     fn upscaled_codes(input: FrameFormat, args: &serde_json::Value, planes: Vec<Vec<u8>>) -> Vec<Vec<f32>> {
-        let backend = Backend::open_default(test_device()).expect("a backend should open");
+        let backend = backend();
         let mut registry = PipelineRegistry::new();
         crate::register(&mut registry).expect("the filters register");
 

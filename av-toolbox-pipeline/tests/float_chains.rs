@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use av_toolbox_core::{PipelineRegistry, StageKind};
-use av_toolbox_gpu::{Backend, SampleFormat, test_device};
+use av_toolbox_gpu::{Backend, SampleFormat, Tuning, test_device};
 use av_toolbox_pipeline::{CompiledPipeline, DiskFiles, Pipeline, Supplied};
 use av_toolbox_runtime::Settings;
 use serde_json::json;
@@ -186,7 +186,9 @@ fn assert_runs_to_ten_bit(stages: impl Fn(&str, &str) -> String, clip: Clip, fra
     let output_path = utf8(&output);
     let text = stages(input_path, output_path);
     let registry = av_toolbox_pipeline::registry().expect("the built-in stages register");
-    let backend = Backend::open_default(test_device()).expect("should open a device");
+    let backend = Backend::open_default(test_device())
+        .expect("should open a device")
+        .with_tuning(Tuning::Off);
     let compiled = compiled(&text, &registry, &backend, folder.path());
 
     assert_nothing_narrows_between_stages(&compiled);
